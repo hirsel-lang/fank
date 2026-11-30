@@ -1,2 +1,714 @@
-// git smart-HTTP v2 fetch, pack parse, tree diff (SPEC D13).
-// Lane 10006 fills this module.
+// git smart-HTTP protocol v2 `fetch`, pack parse and tree diff (docs/SPEC.md D13).
+//
+// `Fetch` sends at most three requests to `POST <git_url>/git-upload-pack` with
+// `Git-Protocol: version=2`: `ls_refs_request` when the ref has no sha yet, `fetch_request`
+// for the head and base commits and their trees (shallow, `filter blob:none`), and
+// `fetch_request` again for the pipeline blob by object id. `packfile` takes the pack out of
+// a response, `unpack` resolves its objects, and `commit`, `changed` and `lookup` read them.
+pub type GitError = Protocol(String) | Remote(String) | Pack(String) | Missing(String)
+
+// ---- pkt-line ---------------------------------------------------------------------------------
+fn pkt(mut out: Bytes, line: String) {
+    let n: u64 = string.byte_len(line) + 5
+    let hexdigits = "0123456789abcdef"
+    for k in 0u64 .. 4 {
+        list.push(mut out, string.as_bytes(hexdigits)[(n >> (12 - 4 * k)) & 15])
+    }
+    list.append(mut out, string.as_bytes(line))
+    list.push(mut out, b'\n')
+}
+
+fn command(mut out: Bytes, name: String) {
+    pkt(mut out, "command=\(name)")
+    pkt(mut out, "object-format=sha1")
+    list.append(mut out, string.as_bytes("0001"))
+}
+
+fn flush(mut out: Bytes) {
+    list.append(mut out, string.as_bytes("0000"))
+}
+
+/// `ls-refs` for one ref name: a full `refs/...` name, a branch, a tag, or `HEAD`.
+pub fn ls_refs_request(ref_name: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    command(mut out, "ls-refs")
+    pkt(mut out, "peel")
+    pkt(mut out, "symrefs")
+    if ref_name == "HEAD" || string.starts_with(ref_name, "refs/") {
+        pkt(mut out, "ref-prefix \(ref_name)")
+    } else {
+        pkt(mut out, "ref-prefix refs/heads/\(ref_name)")
+        pkt(mut out, "ref-prefix refs/tags/\(ref_name)")
+    }
+    flush(mut out)
+    out
+}
+
+/// `fetch` of `wants`. `commits` asks for the commits and their trees only, one deep;
+/// otherwise the wants are blobs fetched by object id.
+pub fn fetch_request(wants: List[plan.Sha], commits: bool) -> Bytes {
+    let mut out: Bytes = list.new()
+    command(mut out, "fetch")
+    pkt(mut out, "ofs-delta")
+    pkt(mut out, "no-progress")
+    if commits {
+        pkt(mut out, "deepen 1")
+        pkt(mut out, "filter blob:none")
+    }
+    for w in wants {
+        pkt(mut out, "want \(plan.sha_hex(w))")
+    }
+    pkt(mut out, "done")
+    flush(mut out)
+    out
+}
+
+type Line = Data(u64, u64) | Flush | Delim | End
+
+fn next_line(b: Bytes, at: u64) -> Result[(Line, u64), GitError] {
+    let n = list.len(b)
+    if at == n {
+        return Ok((End, at))
+    }
+    if at + 4 > n {
+        return Error(Protocol("truncated pkt-line length"))
+    }
+    let Some(raw) = std.hex.decode(list.slice(b, at, at + 4)) else {
+        return Error(Protocol("bad pkt-line length"))
+    }
+    let len = wide(raw[0]) * 256 + wide(raw[1])
+    if len == 0 {
+        return Ok((Flush, at + 4))
+    }
+    if len == 1 || len == 2 {
+        return Ok((Delim, at + 4))
+    }
+    if len < 4 || at + len > n {
+        return Error(Protocol("bad pkt-line length"))
+    }
+    Ok((Data(at + 4, at + len), at + len))
+}
+
+fn text_of(b: Bytes, lo: u64, hi: u64) -> String {
+    let mut end = hi
+    if end > lo && b[end - 1] == b'\n' {
+        end -= 1
+    }
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, list.slice(b, lo, end))
+    match string.from_utf8(take raw) {
+        Ok(take s) => take s,
+        Error(_) => string.from("<binary>"),
+    }
+}
+
+/// Resolves `ref_name` from an `ls-refs` response: the exact name, else `refs/heads/<name>`,
+/// else `refs/tags/<name>` (its peeled commit when the tag is annotated).
+pub fn resolve_ref(resp: Bytes, ref_name: String) -> Result[plan.Sha, GitError] {
+    let mut best: Option[(u8, plan.Sha)] = None
+    let mut at = 0u64
+    loop {
+        let (line, next) = next_line(resp, at)?
+        at = next
+        let (lo, hi) = match line {
+            Data(lo, hi) => (lo, hi),
+            Flush => break,
+            End => break,
+            Delim => continue,
+        }
+        let text = text_of(resp, lo, hi)
+        if string.starts_with(text, "ERR ") {
+            return Error(Remote(take text))
+        }
+        let Some((oid, rest)) = string.split_once(text, " ") else {
+            return Error(Protocol("bad ls-refs line"))
+        }
+        let (name, attrs) = match string.split_once(rest, " ") {
+            Some((n, a)) => (n, a),
+            None => (rest, ""),
+        }
+        let rank: u8 = if name == ref_name {
+            0
+        } else if name == "refs/heads/\(ref_name)" {
+            1
+        } else if name == "refs/tags/\(ref_name)" {
+            2
+        } else {
+            continue
+        }
+        let mut target = string.from(oid)
+        if let Some((_, peeled)) = string.split_once(attrs, "peeled:") {
+            target = string.from(string.slice(peeled, 0, order.min(40, string.byte_len(peeled))))
+        }
+        let Some(sha) = plan.sha(target) else {
+            return Error(Protocol("bad object id in ls-refs"))
+        }
+        let better = match best {
+            Some((r, _)) => rank < r,
+            None => true,
+        }
+        if better {
+            best = Some((rank, take sha))
+        }
+    }
+    match best {
+        Some((_, take sha)) => Ok(take sha),
+        None => Error(Missing("no ref \(ref_name)")),
+    }
+}
+
+/// The pack bytes of a `fetch` response: the sections before `packfile` (acknowledgments,
+/// shallow-info, wanted-refs) are skipped, then band 1 is the pack, band 2 progress and band 3
+/// a fatal remote error.
+pub fn packfile(resp: Bytes) -> Result[Bytes, GitError] {
+    let mut pack: Bytes = list.new()
+    let mut inside = false
+    let mut at = 0u64
+    loop {
+        let (line, next) = next_line(resp, at)?
+        at = next
+        let (lo, hi) = match line {
+            Data(lo, hi) => (lo, hi),
+            Flush => if inside {
+                break
+            } else {
+                continue
+            },
+            End => break,
+            Delim => continue,
+        }
+        if !inside {
+            let text = text_of(resp, lo, hi)
+            if string.starts_with(text, "ERR ") {
+                return Error(Remote(take text))
+            }
+            inside = text == "packfile"
+            continue
+        }
+        if hi == lo {
+            return Error(Protocol("empty sideband line"))
+        }
+        match resp[lo] {
+            1 => list.append(mut pack, list.slice(resp, lo + 1, hi)),
+            2 => {},
+            3 => return Error(Remote(text_of(resp, lo + 1, hi))),
+            _ => return Error(Protocol("unknown sideband")),
+        }
+    }
+    if !inside {
+        return Error(Protocol("no packfile section"))
+    }
+    Ok(pack)
+}
+
+fn wide(b: u8) -> u64 {
+    int.widen(b)
+}
+
+// ---- Objects ---------------------------------------------------------------------------------
+pub type Kind: key = Commit | Tree | Blob | Tag
+
+pub type Object {
+    kind: Kind,
+    data: Bytes
+}
+
+/// Resolved objects by lowercase hex object id.
+pub type Objects {
+    by_id: Map[String, Object]
+}
+
+pub fn get(objects: Objects, oid: String) -> Option[View[Object]] in objects {
+    map.get(objects.by_id, oid)
+}
+
+fn kind_name(k: Kind) -> String {
+    match k {
+        Commit => "commit",
+        Tree => "tree",
+        Blob => "blob",
+        Tag => "tag",
+    }
+}
+
+fn hex20(sum: Inline[u8, 20]) -> String {
+    let mut raw: Bytes = list.new()
+    for i in 0u64 .. 20 {
+        list.push(mut raw, sum[i])
+    }
+    std.hex.encode(raw)
+}
+
+/// The git object id: SHA-1 of `<kind> <len>\0<data>`.
+pub fn object_id(kind: Kind, data: Bytes) -> String {
+    let mut s = std.sha1.start()
+    let head = "\(kind_name(kind)) \(list.len(data))"
+    std.sha1.add(mut s, string.as_bytes(head), 0, string.byte_len(head))
+    std.sha1.add_byte(mut s, 0)
+    std.sha1.add(mut s, data, 0, list.len(data))
+    hex20(std.sha1.finish(s))
+}
+
+type Base = Whole(Kind) | Offset(u64) | Ref(String)
+
+type Entry {
+    at: u64,
+    base: Base,
+    data: Bytes
+}
+
+fn inflate(pack: Bytes, at: u64, end: u64, size: u64) -> Result[(Bytes, u64), GitError] {
+    let mut d = std.flate.decoder(Zlib)
+    let mut out: Bytes = list.with_capacity(size + 1)
+    let mut pos = at
+    loop {
+        let step = match std.flate.decode_step(mut d, pack, pos, end, mut out) {
+            Ok(s) => s,
+            Error(_) => return Error(Pack("corrupt zlib stream")),
+        }
+        pos += step.consumed
+        match step.stop {
+            Done => break,
+            NeedInput => return Error(Pack("truncated object")),
+            NeedOutput => return Error(Pack("object larger than its header")),
+        }
+    }
+    if list.len(out) != size {
+        return Error(Pack("object size differs from its header"))
+    }
+    Ok((out, pos))
+}
+
+/// Parses and resolves a version 2 or 3 pack, checking its SHA-1 trailer. Deltas resolve
+/// against any object in the pack, whichever comes first; a thin pack's outside base is
+/// `Missing`.
+pub fn unpack(pack: Bytes) -> Result[Objects, GitError] {
+    let n = list.len(pack)
+    if n < 32 || list.slice(pack, 0, 4) != string.as_bytes("PACK") {
+        return Error(Pack("not a pack"))
+    }
+    let version = be32(pack, 4)
+    if version != 2 && version != 3 {
+        return Error(Pack("unsupported pack version"))
+    }
+    let count = be32(pack, 8)
+    let end = n - 20
+    let mut s = std.sha1.start()
+    std.sha1.add(mut s, pack, 0, end)
+    let sum = std.sha1.finish(s)
+    for i in 0u64 .. 20 {
+        if sum[i] != pack[end + i] {
+            return Error(Pack("pack checksum mismatch"))
+        }
+    }
+    let mut entries: List[Entry] = list.new()
+    let mut at = 12u64
+    for _ in 0u64 .. count {
+        let start = at
+        if at >= end {
+            return Error(Pack("truncated pack"))
+        }
+        let mut c = pack[at]
+        at += 1
+        let code = (c >> 4) & 7
+        let mut size: u64 = wide(c & 15)
+        let mut shift = 4u64
+        while c & 0x80 != 0 {
+            if at >= end || shift > 57 {
+                return Error(Pack("bad object header"))
+            }
+            c = pack[at]
+            at += 1
+            size = size | wide(c & 0x7f) << shift
+            shift += 7
+        }
+        let base = match code {
+            1 => Whole(Commit),
+            2 => Whole(Tree),
+            3 => Whole(Blob),
+            4 => Whole(Tag),
+            6 => {
+                if at >= end {
+                    return Error(Pack("truncated offset"))
+                }
+                let mut b = pack[at]
+                at += 1
+                let mut off: u64 = wide(b & 0x7f)
+                while b & 0x80 != 0 {
+                    if at >= end || off > 0x00ffffffffffffff {
+                        return Error(Pack("bad delta offset"))
+                    }
+                    b = pack[at]
+                    at += 1
+                    off = (off + 1) << 7 | wide(b & 0x7f)
+                }
+                if off == 0 || off > start {
+                    return Error(Pack("delta offset outside the pack"))
+                }
+                Offset(start - off)
+            },
+            7 => {
+                if at + 20 > end {
+                    return Error(Pack("truncated base id"))
+                }
+                let mut raw: Bytes = list.new()
+                list.append(mut raw, list.slice(pack, at, at + 20))
+                at += 20
+                Ref(std.hex.encode(raw))
+            },
+            _ => return Error(Pack("bad object type")),
+        }
+        let (data, next) = inflate(pack, at, end, size)?
+        at = next
+        list.push(mut entries, Entry(at: start, base, data: take data))
+    }
+    if at != end {
+        return Error(Pack("trailing bytes before the checksum"))
+    }
+    resolve(take entries)
+}
+
+fn be32(b: Bytes, at: u64) -> u64 {
+    wide(b[at]) << 24 | wide(b[at + 1]) << 16 | wide(b[at + 2]) << 8 | wide(b[at + 3])
+}
+
+fn resolve(take entries: List[Entry]) -> Result[Objects, GitError] {
+    let count = list.len(entries)
+    let mut by_offset: Map[u64, u64] = map.new()
+    for i in 0u64 .. count {
+        map.insert(mut by_offset, entries[i].at, i)
+    }
+    let mut kinds: List[Option[Kind]] = list.new()
+    let mut ids: List[String] = list.new()
+    let mut objects = Objects(by_id: map.new())
+    let mut left = count
+    for _ in 0u64 .. count {
+        list.push(mut kinds, None)
+        list.push(mut ids, string.new())
+    }
+    loop {
+        let mut progress = false
+        for i in 0u64 .. count {
+            if let Some(_) = kinds[i] {
+                continue
+            }
+            let resolved: Option[(Kind, Bytes)] = match entries[i].base {
+                Whole(k) => {
+                    let mut whole: Bytes = list.new()
+                    list.append(mut whole, entries[i].data)
+                    Some((k, take whole))
+                },
+                Offset(off) => {
+                    let Some(j) = map.get(by_offset, off) else {
+                        return Error(Pack("delta base offset is not an object"))
+                    }
+                    let base_index = option.copied(Some(j))
+                    let Some(bi) = base_index else {
+                        return Error(Pack("delta base"))
+                    }
+                    match kinds[bi] {
+                        Some(k) => {
+                            let Some(obj) = map.get(objects.by_id, ids[bi]) else {
+                                return Error(Pack("delta base lost"))
+                            }
+                            Some((k, apply_delta(obj.data, entries[i].data)?))
+                        },
+                        None => None,
+                    }
+                },
+                Ref(oid) => match map.get(objects.by_id, oid) {
+                    Some(obj) => Some((obj.kind, apply_delta(obj.data, entries[i].data)?)),
+                    None => None,
+                },
+            }
+            if let Some((k, take data)) = take resolved {
+                let id = object_id(k, data)
+                kinds[i] = Some(k)
+                ids[i] = string.from(id)
+                map.insert(mut objects.by_id, take id, Object(kind: k, data: take data))
+                left -= 1
+                progress = true
+            }
+        }
+        if left == 0 {
+            return Ok(objects)
+        }
+        if !progress {
+            return Error(Missing("delta base not in the pack"))
+        }
+    }
+}
+
+fn varint(d: Bytes, mut at: u64) -> Result[u64, GitError] {
+    let mut v = 0u64
+    let mut shift = 0u64
+    loop {
+        if at >= list.len(d) || shift > 63 {
+            return Error(Pack("bad delta header"))
+        }
+        let c = d[at]
+        at += 1
+        v = v | wide(c & 0x7f) << shift
+        shift += 7
+        if c & 0x80 == 0 {
+            return Ok(v)
+        }
+    }
+}
+
+/// Applies a git delta: a source size, a result size, then copy and insert instructions.
+pub fn apply_delta(src: Bytes, delta: Bytes) -> Result[Bytes, GitError] {
+    let mut at = 0u64
+    let src_size = varint(delta, mut at)?
+    let dst_size = varint(delta, mut at)?
+    if src_size != list.len(src) {
+        return Error(Pack("delta source size mismatch"))
+    }
+    let mut out: Bytes = list.with_capacity(dst_size)
+    let n = list.len(delta)
+    while at < n {
+        let op = delta[at]
+        at += 1
+        if op & 0x80 != 0 {
+            let mut off = 0u64
+            let mut len = 0u64
+            for bit in 0u64 .. 4 {
+                if op & (1u8 << int.narrow(bit)) != 0 {
+                    if at >= n {
+                        return Error(Pack("truncated copy"))
+                    }
+                    off = off | wide(delta[at]) << (8 * bit)
+                    at += 1
+                }
+            }
+            for bit in 0u64 .. 3 {
+                if op & (0x10u8 << int.narrow(bit)) != 0 {
+                    if at >= n {
+                        return Error(Pack("truncated copy"))
+                    }
+                    len = len | wide(delta[at]) << (8 * bit)
+                    at += 1
+                }
+            }
+            if len == 0 {
+                len = 0x10000
+            }
+            if off > list.len(src) || len > list.len(src) - off || len > dst_size - list.len(out) {
+                return Error(Pack("copy outside the source"))
+            }
+            list.append(mut out, list.slice(src, off, off + len))
+        } else if op != 0 {
+            let len: u64 = wide(op)
+            if at + len > n || len > dst_size - list.len(out) {
+                return Error(Pack("truncated insert"))
+            }
+            list.append(mut out, list.slice(delta, at, at + len))
+            at += len
+        } else {
+            return Error(Pack("reserved delta opcode"))
+        }
+    }
+    if list.len(out) != dst_size {
+        return Error(Pack("delta result size mismatch"))
+    }
+    Ok(out)
+}
+
+// ---- Commits and trees -----------------------------------------------------------------------
+pub type CommitInfo {
+    tree: String,
+    author_email: String
+}
+
+/// The tree and the author email of a commit.
+pub fn commit(objects: Objects, oid: String) -> Result[CommitInfo, GitError] {
+    let Some(obj) = get(objects, oid) else {
+        return Error(Missing("commit \(oid)"))
+    }
+    let Commit = obj.kind else {
+        return Error(Pack("\(oid) is not a commit"))
+    }
+    let Some(text) = string.view_utf8(obj.data) else {
+        return Error(Pack("commit is not UTF-8"))
+    }
+    let mut tree: Option[String] = None
+    let mut email = string.new()
+    let mut at = 0u64
+    loop {
+        let Some((line, next)) = std.string.next_line(text, at) else {
+            break
+        }
+        at = next
+        if string.byte_len(line) == 0 {
+            break
+        }
+        if let Some(t) = string.strip_prefix(line, "tree ") {
+            tree = Some(string.from(t))
+        } else if let Some(a) = string.strip_prefix(line, "author ") {
+            if let Some((_, rest)) = string.split_once(a, "<") {
+                if let Some((e, _)) = string.split_once(rest, ">") {
+                    email = string.from(e)
+                }
+            }
+        }
+    }
+    match tree {
+        Some(take t) => Ok(CommitInfo(tree: take t, author_email: take email)),
+        None => Error(Pack("commit without a tree")),
+    }
+}
+
+pub type TreeEntry {
+    mode: String,
+    name: String,
+    oid: String
+}
+
+fn is_dir(e: TreeEntry) -> bool {
+    e.mode == "40000"
+}
+
+/// The entries of a tree object, in the tree's own order.
+pub fn tree_entries(objects: Objects, oid: String) -> Result[List[TreeEntry], GitError] {
+    let Some(obj) = get(objects, oid) else {
+        return Error(Missing("tree \(oid)"))
+    }
+    let Tree = obj.kind else {
+        return Error(Pack("\(oid) is not a tree"))
+    }
+    let d = obj.data
+    let n = list.len(d)
+    let mut out: List[TreeEntry] = list.new()
+    let mut at = 0u64
+    while at < n {
+        let mut sp = at
+        while sp < n && d[sp] != b' ' {
+            sp += 1
+        }
+        let mut nul = sp + 1
+        while nul < n && d[nul] != 0 {
+            nul += 1
+        }
+        if sp >= n || nul >= n || nul + 21 > n {
+            return Error(Pack("truncated tree entry"))
+        }
+        let mut mode_raw: Bytes = list.new()
+        list.append(mut mode_raw, list.slice(d, at, sp))
+        let mut name_raw: Bytes = list.new()
+        list.append(mut name_raw, list.slice(d, sp + 1, nul))
+        let mut id_raw: Bytes = list.new()
+        list.append(mut id_raw, list.slice(d, nul + 1, nul + 21))
+        let Ok(take mode) = string.from_utf8(take mode_raw) else {
+            return Error(Pack("bad tree mode"))
+        }
+        let Ok(take name) = string.from_utf8(take name_raw) else {
+            return Error(Pack("tree entry name is not UTF-8"))
+        }
+        list.push(mut out, TreeEntry(mode: take mode, name: take name, oid: std.hex.encode(id_raw)))
+        at = nul + 21
+    }
+    Ok(out)
+}
+
+/// git's tree order: names compare bytewise, a directory as if it ended in `/`.
+fn order_key(e: TreeEntry) -> Bytes {
+    let mut k: Bytes = list.new()
+    list.append(mut k, string.as_bytes(e.name))
+    if is_dir(e) {
+        list.push(mut k, b'/')
+    }
+    k
+}
+
+/// The paths that differ between two trees, as `git diff-tree -r --name-only --no-renames`
+/// lists them: every added, deleted or modified file, mode change or type change, in git's
+/// order. A submodule is one path.
+pub fn changed(objects: Objects, base_tree: String, head_tree: String) -> Result[List[String],
+    GitError] {
+    let mut out: List[String] = list.new()
+    diff(objects, Some(string.from(base_tree)), Some(string.from(head_tree)), "", mut out)?
+    Ok(out)
+}
+
+fn entries_of(objects: Objects, oid: Option[String]) -> Result[List[TreeEntry], GitError] {
+    match oid {
+        Some(o) => tree_entries(objects, o),
+        None => Ok(list.new()),
+    }
+}
+
+fn diff(objects: Objects, a: Option[String], b: Option[String], prefix: String, mut out: List[
+    String]) -> Result[(), GitError] {
+    let xs = entries_of(objects, a)?
+    let ys = entries_of(objects, b)?
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(xs) || j < list.len(ys) {
+        let take_left = j == list.len(ys) || i < list.len(xs) && order_key(xs[i]) < order_key(ys[j])
+        let take_right = i == list.len(xs) || j < list.len(ys) && order_key(ys[j]) < order_key(
+            xs[i])
+        if take_left {
+            one_side(objects, xs[i], prefix, mut out)?
+            i += 1
+        } else if take_right {
+            one_side(objects, ys[j], prefix, mut out)?
+            j += 1
+        } else {
+            let x = xs[i]
+            let y = ys[j]
+            if x.oid != y.oid || x.mode != y.mode {
+                if is_dir(x) {
+                    diff(objects, Some(string.from(x.oid)), Some(string.from(y.oid)),
+                        "\(prefix)\(x.name)/", mut out)?
+                } else {
+                    list.push(mut out, "\(prefix)\(x.name)")
+                }
+            }
+            i += 1
+            j += 1
+        }
+    }
+    Ok(())
+}
+
+fn one_side(objects: Objects, e: TreeEntry, prefix: String, mut out: List[String]) -> Result[(),
+    GitError] {
+    if is_dir(e) {
+        diff(objects, None, Some(string.from(e.oid)), "\(prefix)\(e.name)/", mut out)
+    } else {
+        list.push(mut out, "\(prefix)\(e.name)")
+        Ok(())
+    }
+}
+
+/// The object id at `path` (`a/b/c`) under a tree, or `None`.
+pub fn lookup(objects: Objects, root: String, path: String) -> Result[Option[String], GitError] {
+    let mut at = string.from(root)
+    let mut rest = string.from(path)
+    loop {
+        let (head, tail) = match string.split_once(rest, "/") {
+            Some((h, t)) => (string.from(h), Some(string.from(t))),
+            None => (string.from(rest), None),
+        }
+        let entries = tree_entries(objects, at)?
+        let mut found: Option[(String, bool)] = None
+        for e in entries {
+            if e.name == head {
+                found = Some((string.from(e.oid), is_dir(e)))
+            }
+        }
+        let Some((take oid, dir)) = take found else {
+            return Ok(None)
+        }
+        match take tail {
+            None => return Ok(Some(take oid)),
+            Some(take t) => {
+                if !dir {
+                    return Ok(None)
+                }
+                at = take oid
+                rest = take t
+            },
+        }
+    }
+}

@@ -1,0 +1,330 @@
+// Laws of the git reader (docs/SPEC.md D13, §8.2). The packs were written by `git pack-objects`
+// (one with `--delta-base-offset`, one without, so both delta kinds occur); the responses were
+// captured from github.com for requests built by `fetch_request` and `ls_refs_request`. Every
+// expected value was recorded beside them from `git` itself: `git rev-parse` and
+// `git diff-tree -r --name-only --no-renames`.
+fn unhex(text: String) -> Bytes {
+    let mut digits: Bytes = list.new()
+    for c in string.as_bytes(text) {
+        if c != b'\n' {
+            list.push(mut digits, c)
+        }
+    }
+    match std.hex.decode(digits) {
+        Some(take b) => take b,
+        None => fail("bad fixture hex"),
+    }
+}
+
+fn ofs_pack() -> Bytes {
+    unhex(
+        #|5041434b000000020000000c930b789c6dca410ac2301005d07d4e91bd203349334940a457499b3f56b0b684283d
+        #|bee2dacd5bbdde003bd75c1c66559e346af5ec73cd7ee2e444048448947c4e62f6d2f0ecd631a362524a9029844c
+        #|2221003ac43824527671e0ead899f2eacbd6acda4bc57bc451d6fd81f3d66e57cb51a2674744f6f485ccbcadebbd
+        #|77fcba8ec79f6216946a3e1cb631a29707789c7dca3d0e80200c40e19d53747729e57730c6ab502cd1819020261e
+        #|5f4ee05bbee58d2e02d11326ce9e58c8baa21d1f91d1225b6d62319429459caaf48cb37528b096fddd40071f889c
+        #|478405672ab75aaf31e467519c6e511fb68f1f85ae07789c3331000205bdb4c4bc6c06a73559d34da35d045ed89c
+        #|ffbdfceafeb6b52b44654dc0f241ae8e2ebeae0c07e7cf9cc0b42af1f5ef4b352752dcef67f01de5dc005190929f
+        #|5cccb044e2c0f592b9fad513ca2f86eaecf73dd7f4a1b41d225d5c94cc30f19983a9adf5f3035e2db2ba33789b77
+        #|6bb6f72903005ef232edab02789c3334303033315128c82c48cdc9cc4bd5cbc82c2a4ecd61607f53f28ad97dfa65
+        #|6f9fb0cba52e09365aee8b960200432d102da102789c33343030333151c8cccb4b2d62a83c6a19fabe355fec9340
+        #|89db9e22998eca857bf500be890cc4a002789c3334303033315148d4cb4d61f03effb22f85a7a9255058288d7f47
+        #|c16cae5f1d7d00a2f50b7faf58789c45d37d301b661cc0f178db8c2e4ae6a56891e9a1ca82786928d1c4cb5a9578
+        #|29a3e865e879592f728ab25da88a54a7adb7b6ce4bbd34eaadf5b663bb4cd19b545d47854ebc378d86056931af89
+        #|26dbe5b93c7bfefedcf37b7edfbb078bf9ef98c7c5c7a7204eb169c7230c515be5f7fe50593f71b2fca650cdd201
+        #|8371c162cd2f3bd85fbd7615e142359493e9e266fa3bc2bb36fa6ea967f05e2514180519faa183109b5cc1f441dc
+        #|7af046033990830f488204dce266ff97c7bdd9e5d8891e6377e96fa82a8d7a5c20248e0a62ba3a50b2dc34fa592a
+        #|17410d25791c8b2a42da41e2a4205efd76cda91750414b34cdb7451a138d29ad01f990601584bdd074378b17bdb2
+        #|9223105fd38cc8bb9855520b89b38290bf1fd13a7cecb9d9a3b9cf33e290ad1235663313121705991ec15527305a
+        #|22b4a304525f895bee4374fc3c24ae0a82ed2aef8bbcd3b07373f535a62363061dc8f8ea6b48dc14a4a210f75e92
+        #|a7536d50949ce3c2cfb765278ee842724a416ef5b6779f7ff641f605afe6a81e7edbaf87bba2a224208b849323ca
+        #|b9913d7386587b4748e0f35b0c36055080fe49c8d1bba33299c113a6a8aec5cb51a47de3650a24a0bf1dae74d021
+        #|d681883b6321be3c39e4be3f172887040ceaf6dee878ffa087fd2a5158381282546b63a9722001fd2f3e5e6a58b3
+        #|b6571d1f9bc0f3926dacb4d2677b2101fd17760e3338fc70f535c6c4750b4fc7d430da841924a03f8e9471619f85
+        #|4f0b0aabb74c9ce2180f9aee1b4302facfe826607195f55b4182ed81d33ebf367239ed219080febc59f9c9039fad
+        #|acf3bff8ce5276f458d9724b5f4840ff2dcda77f1306d5e3fd1388c83c76b6c762a3edff04f4c7ef95f1c70fa28f
+        #|306d465135b9356d16ad33a54a02769e2388f313c74c856e04c181b595d1aa704acf110ad03f2e6511fdf6faf04f
+        #|94b40f631f1df2171ba30d3f4202fa6b119328f4bced2eaa95d44fe705c264b367261312d03f9244ae9823d73ee9
+        #|a7a8684a1f659ae5f6e1fa20016f49372ca17eba12fca5331d39aa4d6993cd3338344840ff6113bdfb6ba9ace68d
+        #|aae9a562af7eaee16dce3024a0bfaa945ce9cfabe8ad8aeac257895024a6eb91124840ff585d93fec2f598262ee7
+        #|f4648ab3a6167f2a601b12d09f7c3430ca18d3f97437c3b6a99332591afe490ebf8813e8ff9d805aeb71e8f1a54b
+        #|629478cf62382db380f40d24a0bfbe5cbd563fdf7bfadcd9d0e274b434240111fca7928085ce59d6453bed37143c
+        #|f7542355c72ce96fe20fa54301facb5c5fa28bfd8821cbd62f28611b9decd4b2f06f2101fd3dd3d2c35ebbac3538
+        #|b909cdb9d8fb38e26ee99e92802ae3530d753a2d3f07d387b797dc6d44a2447f83574a01a294850ed27e5f9404b4
+        #|779b9944fe134e60cfafb394023489a9177b539f9d0de843ff98263b1ecd9324bf99540a90c4a84047bd2fa2d988
+        #|65bf40b8d23384a0d9dc5efe17d34b369ca002789c33343030333151a8d02b2a6648ac609fa1d42bbe5ed7e4cf93
+        #|f37b3f878635ab140100a6c90c4ca006789c3331000205bdb4c4bc6c06b179372658ca4df09c2af3c1f3cfed8266
+        #|fd9f73b20d0d0ccc4c4c14825c1d5d7c5d19f64bc9dffb6553efcdd8b03c6aaadcd49234adee132660138a8b9219
+        #|caa362eaf7b44c5daacff363428a2ddfae83afbed40100aa9e25d1ab02789c3334303033315128c82c48cdc9cc4b
+        #|d5cbc82c2a4ecd61082f5a93ebce6dd3b22248e4507ba77fade409efc50039130fcae8068871789c01680097ff8f
+        #|0b8e0b1f3430303030206465657000d2318ec5c868ddfce1fef3207a820f2aa1292bb6b11fcd04930f054a14ba44
+        #|3188659e9da92f72ce8f22c00a7f15aa0c3a936d0522223130303634342066392e7478740092de33e3b36909bc63
+        #|79297b46307afe5b84c9994f702925a002789c33343030333151a8d02b2a66a89821a99468adf53b419545ffdbde
+        #|f6ae8333fd5a019c2b0b90301ee57af0c9b9b8708d41ebd525b2af63210379
+    )
+}
+
+fn ref_pack() -> Bytes {
+    unhex(
+        #|5041434b000000020000000c930b789c6dca410ac2301005d07d4e91bd203349334940a457499b3f56b0b684283d
+        #|bee2dacd5bbdde003bd75c1c66559e346af5ec73cd7ee2e444048448947c4e62f6d2f0ecd631a362524a9029844c
+        #|2221003ac43824527671e0ead899f2eacbd6acda4bc57bc451d6fd81f3d66e57cb51a2674744f6f485ccbcadebbd
+        #|77fcba8ec79f6216946a3e1cb631a29707789c7dca3d0e80200c40e19d53747729e57730c6ab502cd1819020261e
+        #|5f4ee05bbee58d2e02d11326ce9e58c8baa21d1f91d1225b6d62319429459caaf48cb37528b096fddd40071f889c
+        #|478405672ab75aaf31e467519c6e511fb68f1f85ae07789c3331000205bdb4c4bc6c06a73559d34da35d045ed89c
+        #|ffbdfceafeb6b52b44654dc0f241ae8e2ebeae0c07e7cf9cc0b42af1f5ef4b352752dcef67f01de5dc005190929f
+        #|5cccb044e2c0f592b9fad513ca2f86eaecf73dd7f4a1b41d225d5c94cc30f19983a9adf5f3035e2db2ba33789b77
+        #|6bb6f72903005ef232edab02789c3334303033315128c82c48cdc9cc4bd5cbc82c2a4ecd61607f53f28ad97dfa65
+        #|6f9fb0cba52e09365aee8b960200432d102da102789c33343030333151c8cccb4b2d62a83c6a19fabe355fec9340
+        #|89db9e22998eca857bf500be890cc4a002789c3334303033315148d4cb4d61f03effb22f85a7a9255058288d7f47
+        #|c16cae5f1d7d00a2f50b7faf58789c45d37d301b661cc0f178db8c2e4ae6a56891e9a1ca82786928d1c4cb5a9578
+        #|29a3e865e879592f728ab25da88a54a7adb7b6ce4bbd34eaadf5b663bb4cd19b545d47854ebc378d86056931af89
+        #|26dbe5b93c7bfefedcf37b7edfbb078bf9ef98c7c5c7a7204eb169c7230c515be5f7fe50593f71b2fca650cdd201
+        #|8371c162cd2f3bd85fbd7615e142359493e9e266fa3bc2bb36fa6ea967f05e2514180519faa183109b5cc1f441dc
+        #|7af046033990830f488204dce266ff97c7bdd9e5d8891e6377e96fa82a8d7a5c20248e0a62ba3a50b2dc34fa592a
+        #|17410d25791c8b2a42da41e2a4205efd76cda91750414b34cdb7451a138d29ad01f990601584bdd074378b17bdb2
+        #|9223105fd38cc8bb9855520b89b38290bf1fd13a7cecb9d9a3b9cf33e290ad1235663313121705991ec15527305a
+        #|22b4a304525f895bee4374fc3c24ae0a82ed2aef8bbcd3b07373f535a62363061dc8f8ea6b48dc14a4a210f75e92
+        #|a7536d50949ce3c2cfb765278ee842724a416ef5b6779f7ff641f605afe6a81e7edbaf87bba2a224208b849323ca
+        #|b9913d7386587b4748e0f35b0c36055080fe49c8d1bba33299c113a6a8aec5cb51a47de3650a24a0bf1dae74d021
+        #|d681883b6321be3c39e4be3f172887040ceaf6dee878ffa087fd2a5158381282546b63a9722001fd2f3e5e6a58b3
+        #|b6571d1f9bc0f3926dacb4d2677b2101fd17760e3338fc70f535c6c4750b4fc7d430da841924a03f8e9471619f85
+        #|4f0b0aabb74c9ce2180f9aee1b4302facfe826607195f55b4182ed81d33ebf367239ed219080febc59f9c9039fad
+        #|acf3bff8ce5276f458d9724b5f4840ff2dcda77f1306d5e3fd1388c83c76b6c762a3edff04f4c7ef95f1c70fa28f
+        #|306d465135b9356d16ad33a54a02769e2388f313c74c856e04c181b595d1aa704acf110ad03f2e6511fdf6faf04f
+        #|94b40f631f1df2171ba30d3f4202fa6b119328f4bced2eaa95d44fe705c264b367261312d03f9244ae9823d73ee9
+        #|a7a8684a1f659ae5f6e1fa20016f49372ca17eba12fca5331d39aa4d6993cd3338344840ff6113bdfb6ba9ace68d
+        #|aae9a562af7eaee16dce3024a0bfaa945ce9cfabe8ad8aeac257895024a6eb91124840ff585d93fec2f598262ee7
+        #|f4648ab3a6167f2a601b12d09f7c3430ca18d3f97437c3b6a99332591afe490ebf8813e8ff9d805aeb71e8f1a54b
+        #|629478cf62382db380f40d24a0bfbe5cbd563fdf7bfadcd9d0e274b434240111fca7928085ce59d6453bed37143c
+        #|f7542355c72ce96fe20fa54301facb5c5fa28bfd8821cbd62f28611b9decd4b2f06f2101fd3dd3d2c35ebbac3538
+        #|b909cdb9d8fb38e26ee99e92802ae3530d753a2d3f07d387b797dc6d44a2447f83574a01a294850ed27e5f9404b4
+        #|779b9944fe134e60cfafb394023489a9177b539f9d0de843ff98263b1ecd9324bf99540a90c4a84047bd2fa2d988
+        #|65bf40b8d23384a0d9dc5efe17d34b369ca002789c33343030333151a8d02b2a6648ac609fa1d42bbe5ed7e4cf93
+        #|f37b3f878635ab140100a6c90c4ca006789c3331000205bdb4c4bc6c06b179372658ca4df09c2af3c1f3cfed8266
+        #|fd9f73b20d0d0ccc4c4c14825c1d5d7c5d19f64bc9dffb6553efcdd8b03c6aaadcd49234adee132660138a8b9219
+        #|caa362eaf7b44c5daacff363428a2ddfae83afbed40100aa9e25d1ab02789c3334303033315128c82c48cdc9cc4b
+        #|d5cbc82c2a4ecd61082f5a93ebce6dd3b22248e4507ba77fade409efc50039130fcaf80691e640353d3be7c04a84
+        #|1d2d980d83bb29878e23789c01680097ff8f0b8e0b1f3430303030206465657000d2318ec5c868ddfce1fef3207a
+        #|820f2aa1292bb6b11fcd04930f054a14ba443188659e9da92f72ce8f22c00a7f15aa0c3a936d0522223130303634
+        #|342066392e7478740092de33e3b36909bc6379297b46307afe5b84c9994f702925a002789c33343030333151a8d0
+        #|2b2a66a89821a99468adf53b419545ffdbdef6ae8333fd5a019c2b0b9063343c206fba8649781766e4365189448e
+        #|7c460f
+    )
+}
+
+fn github_fetch() -> Bytes {
+    unhex(
+        #|303031317368616c6c6f772d696e666f0a303033347368616c6c6f77203766643161363062303166393162333134
+        #|663539393535613465346434653830643865646631316430303031303030647061636b66696c650a303032330245
+        #|6e756d65726174696e67206f626a656374733a20322c20646f6e652e0a3030363302436f756e74696e67206f626a
+        #|656374733a20203530252028312f32290d436f756e74696e67206f626a656374733a20313030252028322f32290d
+        #|436f756e74696e67206f626a656374733a20313030252028322f32292c20646f6e652e0a30313330015041434b00
+        #|000002000000029d14789c9d8d4b6ac3301445e75ec5838e933efd2d08a51b683b6837a0cf556cb02d5751c8f66b
+        #|28dd406797c33d9cde008a1a48a1041f218b64b609223af6d98ec645766c7dd496c7610f0d5b27635492ec5c61e4
+        #|a4b2c9c964e1a495c586a0fd087ba865c4dfdf59e9b55062048485f139c418521451b3f6475acac259b11ac2bd4f
+        #|b5d1d704fa48bda6d0e9527fc7eb561f131acea9ae2f249412ec8c144c271e998783ae73eff8973cbca15d41fb7d
+        #|59a8e1fb8e5ba7274ba5d5953ef790709deaad3fefa1a7e92486e11d0f5ae60d7424b065aa85cabce0fc03546666
+        #|7fa202789c3334303033315108727574f1756598c1c51b2fb9ccdbdb6045ad13dbaa7b1145d9098f019a380afe49
+        #|970b573e43b5ca0c9e13ee575f8202b7a5e93030343302546f74616c2032202864656c74612030292c2072657573
+        #|65642032202864656c74612030292c207061636b2d7265757365642030202866726f6d2030290a30303036017d30
+        #|303030
+    )
+}
+
+fn github_blob() -> Bytes {
+    unhex(
+        #|303030647061636b66696c650a30303361015041434b00000002000000013d789cf348cdc9c95708cf2fca4951e4
+        #|020020910448bcdc439cebd3ad4afc54a34855053cb54afdbd30303036010830303030
+    )
+}
+
+fn github_ls_refs() -> Bytes {
+    unhex(
+        #|30303366376664316136306230316639316233313466353939353561346534643465383064386564663131642072
+        #|6566732f68656164732f6d61737465720a30303030
+    )
+}
+
+fn fixture_objects() -> List[String] {
+    let mut xs: List[String] = list.new()
+    list.push(mut xs, "f97eea523cf61246d92d4fc231bb587c18510e8f")
+    list.push(mut xs, "211edebf08e6b55906655eef477480f12741d212")
+    list.push(mut xs, "cd9a2ecff1bf7fd3139d93b182666e0e70083986")
+    list.push(mut xs, "42ac6a97355b4410e83ccffba7d5bf86ada8151d")
+    list.push(mut xs, "c19f999002aa61ebfbd27cc86447df680ec509b0")
+    list.push(mut xs, "a418c0d7749d2f7b9077d1552cbf4dce82f07587")
+    list.push(mut xs, "91e640353d3be7c04a841d2d980d83bb29878e23")
+    list.push(mut xs, "39ba7125591713f49895c301f02a2c9888e50324")
+    list.push(mut xs, "8620abc62be245f15bd8b040b4138f32c2a80f32")
+    list.push(mut xs, "169ed890391e9049951cf049fcdb70832ff99c6b")
+    list.push(mut xs, "775a5c7fbc8495a52f0cf890643d0ebac1eaf47e")
+    list.push(mut xs, "d2318ec5c868ddfce1fef3207a820f2aa1292bb6")
+    xs
+}
+
+fn fixture_diff() -> List[String] {
+    let mut xs: List[String] = list.new()
+    list.push(mut xs, ".fank/pipeline.hirsel")
+    list.push(mut xs, "README")
+    list.push(mut xs, "README/inner")
+    list.push(mut xs, "docs/a.md")
+    list.push(mut xs, "src/deep/x.rs")
+    list.push(mut xs, "src/f41.txt")
+    list.push(mut xs, "src/f7.txt")
+    list.push(mut xs, "src/f9.txt")
+    xs
+}
+
+fn sha_of(text: String) -> plan.Sha {
+    match plan.sha(text) {
+        Some(take s) => take s,
+        None => fail("bad sha literal"),
+    }
+}
+
+fn expect_path(objects: Objects, root: String, path: String, oid: String) {
+    match lookup(objects, root, path) {
+        Ok(Some(found)) => if found != oid {
+            fail("lookup \(path) gave \(found), git says \(oid)")
+        },
+        Ok(None) => fail("lookup \(path) found nothing"),
+        Error(_) => fail("lookup \(path) failed"),
+    }
+}
+
+fn check_fixture(pack: Bytes) {
+    let Ok(objects) = unpack(pack) else {
+        fail("a pack written by git did not unpack")
+    }
+    for oid in fixture_objects() {
+        let Some(_) = get(objects, oid) else {
+            fail("object \(oid) missing or resolved to other content")
+        }
+    }
+    let Ok(head) = commit(objects, "f97eea523cf61246d92d4fc231bb587c18510e8f") else {
+        fail("head commit unreadable")
+    }
+    let Ok(base) = commit(objects, "211edebf08e6b55906655eef477480f12741d212") else {
+        fail("base commit unreadable")
+    }
+    if head.tree != "cd9a2ecff1bf7fd3139d93b182666e0e70083986" || base.tree !=
+        "8620abc62be245f15bd8b040b4138f32c2a80f32" || head.author_email != "dev@example.org" {
+        fail("commit fields differ from git rev-parse")
+    }
+    let Ok(paths) = changed(objects, base.tree, head.tree) else {
+        fail("tree diff failed")
+    }
+    if paths != fixture_diff() {
+        fail("tree diff differs from git diff-tree")
+    }
+    expect_path(objects, head.tree, ".fank/pipeline.hirsel",
+        "07ec74ea034797d34b4c56d37544603c2a47a2a5")
+    expect_path(objects, head.tree, "src/deep/x.rs", "61780798228d17af2d34fce4cfbdf35556832472")
+    expect_path(objects, head.tree, "src", "91e640353d3be7c04a841d2d980d83bb29878e23")
+    expect_path(objects, base.tree, ".fank/pipeline.hirsel",
+        "5772ac6d470b3c84a85214c287894f7d19c84ba3")
+    match lookup(objects, head.tree, "src/f7.txt/x") {
+        Ok(None) => {},
+        _ => fail("a path through a file resolved"),
+    }
+}
+
+// Oracle: `git rev-parse` and `git diff-tree` on the repository the packs came from. Catches a
+// wrong OFS_DELTA offset or REF_DELTA base (an object id comes out different or missing), a
+// delta base that follows its delta, a tree diff out of git's order (`README` the file sorts
+// before `README/` the directory it became), a type change reported once, and a skipped pack
+// checksum.
+@test
+fn pack_and_tree_diff_match_git() -> Result[(), ()] {
+    check_fixture(ofs_pack())
+    check_fixture(ref_pack())
+    let mut bad = ofs_pack()
+    let last = list.len(bad) - 1
+    bad[last] = bad[last] ^ 1
+    match unpack(bad) {
+        Error(Pack(_)) => {},
+        _ => fail("a pack with a wrong checksum was accepted"),
+    }
+    Ok(())
+}
+
+// Oracle: the octocat/Hello-World repository as github.com served it (commit, tree and README
+// ids from the same capture's `git` view). Catches a sideband demux that keeps progress or
+// section lines in the pack, a missed `shallow-info` section, and an `ls-refs` reader that
+// takes the symref line's attributes as part of the id.
+@test
+fn github_capture_reads_commit_tree_and_blob() -> Result[(), ()] {
+    let Ok(pack) = packfile(github_fetch()) else {
+        fail("no pack in the captured fetch")
+    }
+    let Ok(objects) = unpack(pack) else {
+        fail("the captured pack did not unpack")
+    }
+    let Ok(c) = commit(objects, "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d") else {
+        fail("captured commit unreadable")
+    }
+    if c.tree != "b4eecafa9be2f2006ce1b709d6857b07069b4608" || c.author_email !=
+        "octocat@nowhere.com" {
+        fail("captured commit fields wrong")
+    }
+    expect_path(objects, c.tree, "README", "980a0d5f19a64b4b30a87d4206aade58726b60e3")
+    let Ok(blob_pack) = packfile(github_blob()) else {
+        fail("no pack in the captured blob fetch")
+    }
+    let Ok(blobs) = unpack(blob_pack) else {
+        fail("the captured blob pack did not unpack")
+    }
+    let Some(readme) = get(blobs, "980a0d5f19a64b4b30a87d4206aade58726b60e3") else {
+        fail("the fetched blob has another id")
+    }
+    let Blob = readme.kind else {
+        fail("the fetched blob is not a blob")
+    }
+    match resolve_ref(github_ls_refs(), "master") {
+        Ok(s) => if plan.sha_hex(s) != "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d" {
+            fail("ls-refs resolved master wrong")
+        },
+        Error(_) => fail("ls-refs did not resolve master"),
+    }
+    let err = string.as_bytes("000dpackfile\n0018\u{3}upload-pack: boom\n0000")
+    match packfile(err) {
+        Error(Remote(_)) => {},
+        _ => fail("a band-3 error was not reported"),
+    }
+    Ok(())
+}
+
+// Oracle: the request bytes github.com accepted for these captures, built by a separate
+// pkt-line writer. Catches a pkt length that leaves out the 4 length bytes or the newline, and
+// a missing delimiter or flush.
+@test
+fn requests_match_accepted_bytes() -> Result[(), ()] {
+    let mut wants: List[plan.Sha] = list.new()
+    list.push(mut wants, sha_of("7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"))
+    if fetch_request(wants, true) != unhex(
+        #|30303132636f6d6d616e643d66657463680a303031376f626a6563742d666f726d61743d736861310a3030303130
+        #|3030656f66732d64656c74610a303031306e6f2d70726f67726573730a3030306464656570656e20310a30303135
+        #|66696c74657220626c6f623a6e6f6e650a3030333277616e74203766643161363062303166393162333134663539
+        #|39353561346534643465383064386564663131640a30303039646f6e650a30303030
+    ) {
+        fail("commit fetch request differs")
+    }
+    let mut blobs: List[plan.Sha] = list.new()
+    list.push(mut blobs, sha_of("980a0d5f19a64b4b30a87d4206aade58726b60e3"))
+    if fetch_request(blobs, false) != unhex(
+        #|30303132636f6d6d616e643d66657463680a303031376f626a6563742d666f726d61743d736861310a3030303130
+        #|3030656f66732d64656c74610a303031306e6f2d70726f67726573730a3030333277616e74203938306130643566
+        #|31396136346234623330613837643432303661616465353837323662363065330a30303039646f6e650a30303030
+    ) {
+        fail("blob fetch request differs")
+    }
+    if ls_refs_request("master") != unhex(
+        #|30303134636f6d6d616e643d6c732d726566730a303031376f626a6563742d666f726d61743d736861310a303030
+        #|31303030397065656c0a3030306373796d726566730a303032317265662d70726566697820726566732f68656164
+        #|732f6d61737465720a303032307265662d70726566697820726566732f746167732f6d61737465720a30303030
+    ) {
+        fail("ls-refs request differs")
+    }
+    Ok(())
+}
