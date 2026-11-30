@@ -1,0 +1,2 @@
+// Pipeline evaluation: compile_module under bounds, validate, authority, admit, diff (SPEC §2).
+// Lane 10004 fills this module.

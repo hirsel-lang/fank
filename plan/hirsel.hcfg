@@ -1,0 +1,10 @@
+pkg_v1.Package(
+    name: "hirsel.ai/fank_plan",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("plan.hirsel", "fank_plan")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    tests: Some(Tests(sources: [("laws.hirsel", "fank_plan")], root_limit: None, grants: [], runs: [])),
+)

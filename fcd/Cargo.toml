@@ -1,0 +1,9 @@
+[package]
+name = "fank-fcd"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Minimal privileged Firecracker daemon for fank (docs/SPEC.md §4.4)"
+publish = false
+
+[dependencies]

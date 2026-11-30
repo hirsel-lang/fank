@@ -1,0 +1,2 @@
+// Offset-addressed log table: append, resume read, cap, retention (SPEC §5.1–5.2).
+// Lane 10003 fills this module.

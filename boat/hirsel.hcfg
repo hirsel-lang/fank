@@ -1,0 +1,9 @@
+pkg_v1.Package(
+    name: "hirsel.ai/boat",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("boat.hirsel", "boat")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+)

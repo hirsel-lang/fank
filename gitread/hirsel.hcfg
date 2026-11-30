@@ -1,0 +1,10 @@
+pkg_v1.Package(
+    name: "hirsel.ai/fank/gitread",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("gitread.hirsel", "gitread")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../plan", authority: [])),
+    ],
+)

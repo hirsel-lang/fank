@@ -1,0 +1,2 @@
+// Signed webhook intake: HMAC-SHA256, delivery-id keys, push and PR body parse (SPEC §3.3).
+// Lane 10006 fills this module.

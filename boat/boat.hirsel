@@ -1,0 +1,2 @@
+// boat.dev client lifted from Fleet's harbour/boat_api: OAuth, create, find by label, delete, deletion operations, limits (SPEC §4.3). Published as hirsel.ai/boat@1.
+// Lane 10005 fills this module.

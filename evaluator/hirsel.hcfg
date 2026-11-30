@@ -1,0 +1,10 @@
+pkg_v1.Package(
+    name: "hirsel.ai/fank/evaluator",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("evaluator.hirsel", "evaluator")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../plan", authority: [])),
+    ],
+)

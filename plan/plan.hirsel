@@ -1,0 +1,85 @@
+// hirsel.ai/fank_plan: the pipeline SDK (docs/SPEC.md §2.3). Lane 10004 owns Event, Plan
+// and Step; this file holds the shared primitives the wire types in `iface` name.
+
+/// Text that came from outside (a ref name, a title, a login). There is no function from
+/// `Forge` to `String`, so it can never enter an argv (§2.3).
+pub opaque type Forge: codec + send via String(to: forge_text, from: forge_admit) {
+    text: String
+}
+
+fn forge_text(f: Forge) -> View[String] in f {
+    view f.text
+}
+
+fn forge_admit(take s: String) -> Result[Forge, String] {
+    Ok(Forge(text: s))
+}
+
+pub fn forge(take s: String) -> Forge {
+    Forge(text: s)
+}
+
+pub fn forge_eq(f: Forge, s: String) -> bool {
+    f.text == s
+}
+
+pub fn forge_starts_with(f: Forge, prefix: String) -> bool {
+    string.starts_with(f.text, prefix)
+}
+
+/// A git object id: 40 or 64 lowercase hex digits. Allowed in argv.
+pub opaque type Sha: codec + send via String(to: sha_text, from: sha_admit) {
+    hex: String
+}
+
+fn sha_text(s: Sha) -> View[String] in s {
+    view s.hex
+}
+
+fn sha_admit(take s: String) -> Result[Sha, String] {
+    match sha(s) {
+        Some(v) => Ok(v),
+        None => Error(s)
+    }
+}
+
+pub fn sha(s: String) -> Option[Sha] {
+    let n = string.byte_len(s)
+    if n != 40 && n != 64 {
+        return None
+    }
+    for b in string.as_bytes(s) {
+        if !(int.is_ascii_digit(b) || b >= b'a' && b <= b'f') {
+            return None
+        }
+    }
+    Some(Sha(hex: string.from(s)))
+}
+
+pub fn sha_hex(s: Sha) -> View[String] in s {
+    view s.hex
+}
+
+/// SHA-256 digest of canonical bytes.
+pub type Digest: codec + send {
+    sha256: Bytes
+}
+
+pub type Driver: codec + send = Boat(String) | Firecracker(u32, u32) | Host(String)
+
+pub type Method: codec + send = Get | Head | Post | Put | Patch | Delete
+
+/// An egress destination: a host name or `*.suffix`, and a port.
+pub type Dest: codec + send {
+    host: String,
+    port: u16
+}
+
+pub type Inject: codec + send = Bearer | Basic(String) | Header(String) | SigV4(String, String)
+
+pub type Route: codec + send {
+    host: String,
+    methods: List[Method],
+    paths: List[String],
+    inject: Inject
+}

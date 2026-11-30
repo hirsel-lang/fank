@@ -1,0 +1,9 @@
+pkg_v1.Package(
+    name: "hirsel.ai/redact",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("redact.hirsel", "redact")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+)

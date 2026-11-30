@@ -1,0 +1,97 @@
+# hirsel.lock: written by hirsel; do not edit.
+version = 2
+
+[[package]]
+id = "hirsel.ai/boat@1"
+version = "1.0.0"
+source = "member:boat"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/agent@1"
+version = "1.0.0"
+source = "member:agent"
+edges = ["hirsel.ai/fank/iface@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/broker@1"
+version = "1.0.0"
+source = "member:broker"
+edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank_plan@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/cli@1"
+version = "1.0.0"
+source = "member:cli"
+edges = ["hirsel.ai/fank/iface@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/directory_kernel@1"
+version = "1.0.0"
+source = "member:kernel/directory"
+edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank_plan@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/evaluator@1"
+version = "1.0.0"
+source = "member:evaluator"
+edges = ["hirsel.ai/fank_plan@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/gitread@1"
+version = "1.0.0"
+source = "member:gitread"
+edges = ["hirsel.ai/fank_plan@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/iface@1"
+version = "1.0.0"
+source = "member:iface"
+edges = ["hirsel.ai/fank_plan@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/laws@1"
+version = "1.0.0"
+source = "member:laws"
+edges = ["hirsel.ai/fank/directory_kernel@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank/repo_kernel@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/logs@1"
+version = "1.0.0"
+source = "member:logs"
+edges = ["hirsel.ai/fank/iface@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/repo_kernel@1"
+version = "1.0.0"
+source = "member:kernel/repo"
+edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank_plan@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/ui@1"
+version = "1.0.0"
+source = "member:ui"
+edges = ["hirsel.ai/fank/iface@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank/webhook@1"
+version = "1.0.0"
+source = "member:webhook"
+edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank_plan@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fank_plan@1"
+version = "1.0.0"
+source = "member:plan"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/redact@1"
+version = "1.0.0"
+source = "member:redact"
+edges = ["std@1"]
+
+[[package]]
+id = "std@1"
+source = "toolchain"
+edges = []

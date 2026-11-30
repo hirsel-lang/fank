@@ -1,0 +1,30 @@
+// A `Sha` may enter argv (§2.3), so the parser is the only guard between webhook text and a
+// command line. Oracle: the definition in §2.3 (40 or 64 lowercase hex digits), by hand.
+fn admitted(s: String) -> bool {
+    match sha(s) {
+        Some(_) => true,
+        None => false
+    }
+}
+
+@test
+fn sha_admits_only_object_ids() -> Result[(), ()] {
+    if !admitted("0123456789abcdef0123456789abcdef01234567") ||
+        !admitted("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {
+        fail("refused a valid object id")
+    }
+    let mut bad: List[String] = list.new()
+    list.push(mut bad, "")
+    list.push(mut bad, "0123456789ABCDEF0123456789abcdef01234567")
+    list.push(mut bad, "0123456789abcdef0123456789abcdef0123456")
+    list.push(mut bad, "0123456789abcdef0123456789abcdef012345678")
+    list.push(mut bad, "0123456789abcdef0123456789abcdef0123456;")
+    list.push(mut bad, "$(rm -rf /)0123456789abcdef0123456789abcd")
+    list.push(mut bad, "refs/heads/main")
+    for s in bad {
+        if admitted(s) {
+            fail("admitted text that is not an object id")
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,44 @@
+# fank's bootstrap CI, until fank runs its own pipeline (docs/SPEC.md §8.5).
+name: laws
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hirsel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hirsel
+          key: hirsel-${{ runner.os }}-${{ hashFiles('HIRSEL-PIN') }}
+      - name: Install the pinned Hirsel
+        run: |
+          if [[ -x "$RUNNER_TEMP/hirsel/hirsel" ]]; then
+            printf 'HIRSEL=%s\n' "$RUNNER_TEMP/hirsel/hirsel" >> "$GITHUB_ENV"
+          else
+            ci/install-hirsel.sh
+          fi
+      - name: Check and run laws
+        run: ci/laws.sh
+
+  fcd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --manifest-path fcd/Cargo.toml --locked
