@@ -28,6 +28,8 @@ Lane 10000 proved the scaffold with the toolchain at `HIRSEL-PIN` built by Buck2
 
 **Module names.** A source reaches a dependency's item as `alias.Name` only in the dependency's module whose name is the last component of its package name (`hirsel.ai/fank_plan` → module `fank_plan`); any other module is `alias.module.Name`. Every member keeps its public surface in that module, and its test sources join the same module.
 
+**Publishing.** The registry trusts exactly one workflow of this repository (id 1478556712) to publish `hirsel.ai/fank_plan`, `hirsel.ai/boat` and `hirsel.ai/redact`: `.github/workflows/publish.yml` running on `refs/heads/main` (Verification lane 5139). Do not rename that file or publish from another ref.
+
 `fcd/` is a plain Rust crate and not a workspace member. CI runs `cargo test --manifest-path fcd/Cargo.toml --locked`.
 
 ## Package map
