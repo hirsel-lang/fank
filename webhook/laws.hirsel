@@ -1,0 +1,223 @@
+// Laws of the signed webhook intake (docs/SPEC.md §3.3, §8.2).
+
+fn key_of(text: String) -> Secret {
+    let mut b: Bytes = list.new()
+    list.append(mut b, string.as_bytes(text))
+    match secret.seal(take b, "mac") {
+        Ok(take s) => take s,
+        Error(_) => fail("seal refused an HMAC key"),
+    }
+}
+
+fn bytes_of(text: String) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.append(mut b, string.as_bytes(text))
+    b
+}
+
+fn headers(signature: String, id: String) -> List[Field] {
+    let mut fs: List[Field] = list.new()
+    list.push(mut fs, Field(name: "x-hub-signature-256", value: bytes_of(signature)))
+    list.push(mut fs, Field(name: "X-GitHub-Delivery", value: bytes_of(id)))
+    fs
+}
+
+// Oracle: GitHub's published example ("Validating webhook deliveries"): secret
+// "It's a Secret to Everybody", payload "Hello, World!", and its signature. Catches an HMAC
+// over anything but the raw body, a wrong key encoding, and a hex or prefix misparse.
+@test
+fn github_signature_vector() -> Result[(), ()] {
+    let key = key_of("It's a Secret to Everybody")
+    let good = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    if !signed(key, headers(good, "d1"), bytes_of("Hello, World!")) {
+        fail("refused GitHub's published signature")
+    }
+    if signed(key, headers(good, "d1"), bytes_of("Hello, World?")) {
+        fail("accepted the signature over a different body")
+    }
+    if signed(key_of("It's a Secret to Everybodx"), headers(good, "d1"), bytes_of("Hello, World!")) {
+        fail("accepted the signature under a different key")
+    }
+    if signed(key, headers("757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
+        "d1"), bytes_of("Hello, World!")) {
+        fail("accepted a signature without the sha256= prefix")
+    }
+    Ok(())
+}
+
+fn hex_tag(key: Bytes, body: Bytes) -> String {
+    let tag = std.hmac.sha256(key, body)
+    let mut raw: Bytes = list.new()
+    for i in 0u64 .. 32 {
+        list.push(mut raw, tag[i])
+    }
+    let mut s = string.from("sha256=")
+    string.push(mut s, std.hex.encode(raw))
+    s
+}
+
+type Tamper = Body(u64, u8) | Tag(u64) | Missing | Key(u8)
+
+fn tamper_gen() -> std.prop.Gen[Tamper] {
+    std.prop.make(fn(mut s: std.prop.Source) -> Tamper {
+        match std.prop.below(mut s, 4) {
+            0 => Body(std.prop.word(mut s), int.narrow(1 + std.prop.below(mut s, 255))),
+            1 => Tag(std.prop.below(mut s, 64)),
+            2 => Missing,
+            _ => Key(int.narrow(1 + std.prop.below(mut s, 255))),
+        }
+    }, fn(t: Tamper, mut out: String) {
+        match t {
+            Body(at, x) => string.push(mut out, "Body(\(at), \(x))"),
+            Tag(at) => string.push(mut out, "Tag(\(at))"),
+            Missing => string.push(mut out, "Missing"),
+            Key(x) => string.push(mut out, "Key(\(x))"),
+        }
+    })
+}
+
+type Case {
+    key: Bytes,
+    body: Bytes,
+    tamper: Tamper
+}
+
+fn case_gen() -> std.prop.Gen[Case] {
+    std.prop.make(fn(mut s: std.prop.Source) -> Case {
+        let key = std.prop.draw(mut s, std.prop.bytes_of(1, 80))
+        let body = std.prop.draw(mut s, std.prop.bytes_of(1, 300))
+        let tamper = std.prop.draw(mut s, tamper_gen())
+        Case(key: take key, body: take body, tamper)
+    }, fn(c: Case, mut out: String) {
+        string.push(mut out, "key \(std.hex.encode(c.key)) body \(std.hex.encode(c.body)) ")
+        match c.tamper {
+            Body(at, x) => string.push(mut out, "Body(\(at), \(x))"),
+            Tag(at) => string.push(mut out, "Tag(\(at))"),
+            Missing => string.push(mut out, "Missing"),
+            Key(x) => string.push(mut out, "Key(\(x))"),
+        }
+    })
+}
+
+fn flip_hex(c: u8) -> u8 {
+    if c == b'0' {
+        b'1'
+    } else {
+        b'0'
+    }
+}
+
+// Over generated keys, bodies and one tamper each: the untampered delivery is accepted, and
+// every tampered one is `Unauthorized`, the only outcome that writes nothing. Oracle: `std.hmac`
+// (a separate SHA-256 HMAC from the runtime's sealed-key verifier) and the rule of §3.3.
+// Catches a verifier that compares a prefix of the tag, skips the body, or trusts a missing
+// header.
+@test
+fn bad_signature_writes_nothing() -> Result[(), ()] {
+    std.prop.check(std.prop.config(), case_gen(), fn(c: Case) -> Result[(), String] {
+        let good = hex_tag(c.key, c.body)
+        let mut k: Bytes = list.new()
+        list.append(mut k, c.key)
+        let sealed = match secret.seal(take k, "mac") {
+            Ok(take s) => take s,
+            Error(_) => return Error("seal refused"),
+        }
+        if status(intake(sealed, headers(good, "d"), c.body, 0)) == 401 {
+            return Error("refused a correctly signed delivery")
+        }
+        let mut body: Bytes = list.new()
+        list.append(mut body, c.body)
+        let mut sig = string.from(good)
+        let mut fs = headers(sig, "d")
+        let mut key: Bytes = list.new()
+        list.append(mut key, c.key)
+        match c.tamper {
+            Body(at, x) => {
+                let i = at % list.len(body)
+                body[i] = body[i] ^ x
+            },
+            Tag(at) => {
+                let mut raw = string.into_bytes(take sig)
+                let i = 7 + at
+                raw[i] = flip_hex(raw[i])
+                fs = list.new()
+                list.push(mut fs, Field(name: "X-Hub-Signature-256", value: take raw))
+                list.push(mut fs, Field(name: "X-GitHub-Delivery", value: bytes_of("d")))
+            },
+            Missing => {
+                fs = list.new()
+                list.push(mut fs, Field(name: "X-GitHub-Delivery", value: bytes_of("d")))
+            },
+            Key(x) => {
+                key[0] = key[0] ^ x
+            },
+        }
+        let other = match secret.seal(take key, "mac") {
+            Ok(take s) => take s,
+            Error(_) => return Error("seal refused"),
+        }
+        match intake(other, fs, body, 0) {
+            Unauthorized => Ok(()),
+            _ => Error("a tampered delivery passed verification"),
+        }
+    })
+}
+
+fn pr(i: Intake) -> Option[View[iface.PrBody]] in i {
+    if let Event(e) = i {
+        if let PullRequest(p) = e.body {
+            return Some(p)
+        }
+    }
+    None
+}
+
+fn signed_intake(body: String) -> Intake {
+    let key = key_of("k")
+    let b = bytes_of(body)
+    intake(key, headers(hex_tag(bytes_of("k"), b), "abc-123"), b, 7)
+}
+
+// Oracle: the field paths of GitHub's and Gitea's `pull_request` payloads, read by hand. A PR
+// from a fork must not be `same_repo` (§2.5 would class it as a member's push), and the head,
+// base and number must come from `pull_request`, not from the repository.
+@test
+fn pull_request_maps_head_base_and_fork() -> Result[(), ()] {
+    let fork = signed_intake(
+        #|{"action":"synchronize","number":12,
+        #| "pull_request":{"title":"t","user":{"login":"mallory"},
+        #|   "head":{"sha":"1111111111111111111111111111111111111111","ref":"feat","repo":{"id":9}},
+        #|   "base":{"sha":"2222222222222222222222222222222222222222","ref":"main","repo":{"id":5}}},
+        #| "repository":{"id":5}}
+    )
+    let Some(p) = pr(fork) else {
+        fail("a synchronize delivery was not a PullRequest event")
+    }
+    if let Synchronize = p.action {} else {
+        fail("synchronize mapped to another action")
+    }
+    if p.same_repo || p.number != 12 ||
+        plan.sha_hex(p.head) != "1111111111111111111111111111111111111111" ||
+        plan.sha_hex(p.base) != "2222222222222222222222222222222222222222" ||
+        !plan.forge_eq(p.base_ref, "main") || !plan.forge_eq(p.author, "mallory") {
+        fail("pull_request fields mapped wrong")
+    }
+    let own = signed_intake(
+        #|{"action":"opened","number":3,
+        #| "pull_request":{"title":"t","user":{"login":"a"},
+        #|   "head":{"sha":"1111111111111111111111111111111111111111","ref":"f","repo":{"id":5}},
+        #|   "base":{"sha":"2222222222222222222222222222222222222222","ref":"main","repo":{"id":5}}},
+        #| "repository":{"id":5}}
+    )
+    let Some(q) = pr(own) else {
+        fail("an opened delivery was not a PullRequest event")
+    }
+    if !q.same_repo {
+        fail("a same-repository PR was classed as a fork")
+    }
+    match signed_intake("{\"action\":\"labeled\",\"number\":3,\"pull_request\":{}}") {
+        Ignored(_) => {},
+        _ => fail("a labeled PR event was not ignored"),
+    }
+    Ok(())
+}

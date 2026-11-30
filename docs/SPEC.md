@@ -61,7 +61,7 @@ Each names the `/wholehog` option. All are reversible until M1 ships unless mark
 | F3 | A granted trigger attempt inside a Place can hold a waiting 3953 `claim` against another Place | Law in 3953 (§3.5 addendum e). |
 | F4 | Wire entry argument bound of at least 131,136 B for `append` | Runner entry registration; lane 10010. |
 | F5 | Bucket request rate of a `Repo` Place on `objects@1` at 20 running attempts (§5.1) | Request log under `std.sim.s3`, then one real run; lane 10001. |
-| F7 | `http_client` streams a request body through to an upstream and a response body back without buffering | Lane 10006 first slice. |
+| F7 | `http_client` streams a request body through to an upstream and a response body back without buffering | **Answered (lane 10006, Hirsel `152d2c33`): yes.** A request with `body: Fixed(n)` or `Chunked` sends only its head at `start` (a `Protected` header goes out in that one `tls.send_secret` message); the body follows in caller-sized `write` calls. On the response side `read(mut c, mut into)` decodes one span into the caller's bounded buffer per call, and payload bytes land in `into` without staging; only the head is held, in `http1.HEAD_MAX` (32 KiB). `relay_fields`/`relay_body` relay a head and body unbuffered. So the broker's memory per request is the head bound plus its own copy buffer, whatever the body size. |
 
 ---
 
@@ -323,7 +323,7 @@ There are three trigger sources and one intake path.
 
 **Signed webhook.**
 
-1. `POST /hooks/<repo id>` on `FleetDirectory` is a keyed HTTP operation (`http.md` K-1..K-3 **[main]**). The claim function takes the key from the delivery-id header (`X-GitHub-Delivery`, `X-Gitea-Delivery` or `X-Forgejo-Delivery`, the first present, ≤ 64 B) and checks `X-Hub-Signature-256: sha256=<hex>`, HMAC-SHA256 over the raw body, with `secret.verify_hmac_sha256` (`core/core/secret.hirsel:35`, constant-time) against the repository's own webhook secret (`repos.webhook_secret`, unwrapped with `uses = "hmac"`). A missing or bad signature is `401` and writes nothing. Any forge that signs this way is accepted; nothing else about the sender is trusted.
+1. `POST /hooks/<repo id>` on `FleetDirectory` is a keyed HTTP operation (`http.md` K-1..K-3 **[main]**). The claim function takes the key from the delivery-id header (`X-GitHub-Delivery`, `X-Gitea-Delivery` or `X-Forgejo-Delivery`, the first present, ≤ 64 B) and checks `X-Hub-Signature-256: sha256=<hex>`, HMAC-SHA256 over the raw body, with `secret.verify_hmac_sha256` (`core/core/secret.hirsel:35`, constant-time) against the repository's own webhook secret (`repos.webhook_secret`, unwrapped with `uses = "mac"`). A missing or bad signature is `401` and writes nothing. Any forge that signs this way is accepted; nothing else about the sender is trusted.
 2. The body is parsed for the push shape (`ref`, `before`, `after`, `pusher`) or the pull-request shape (`action`, `number`, `pull_request.head.sha`, `.base.sha`, `.base.ref`, `.head.ref`, whether `head.repo` is the repository itself, `title`, author login), which github.com, Gitea and Forgejo share. Any other event is `204` and writes only the `deliveries` row.
 3. The operation body, `transact_recovered`, inserts `deliveries[Delivery(id)]` and writes an `AfterCommit` trigger `forward(key)`. It returns `202`. A redelivery with the same id returns the committed reply and writes nothing.
 

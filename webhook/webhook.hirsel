@@ -1,2 +1,219 @@
-// Signed webhook intake: HMAC-SHA256, delivery-id keys, push and PR body parse (SPEC §3.3).
-// Lane 10006 fills this module.
+// Signed webhook intake (docs/SPEC.md §3.3): HMAC-SHA256 over the raw body, the delivery id
+// as the idempotency key, and the push and pull-request body shapes github.com, Gitea and
+// Forgejo share, mapped into one `iface.ForgeEvent`. `intake` is a pure function of the
+// request; `FleetDirectory`'s keyed `POST /hooks/<repo id>` operation calls it and writes the
+// `deliveries` row only for `Event` and `Ignored`.
+
+/// One request header as received: the name in any case, the raw value bytes.
+pub type Field {
+    name: String,
+    value: Bytes
+}
+
+/// What the keyed operation does with a delivery.
+pub type Intake = Unauthorized | NoDelivery | Malformed(Bytes) | Ignored(Bytes) | Event(
+    iface.ForgeEvent)
+
+/// The longest delivery id kept as a key (§3.3 step 1).
+pub const DELIVERY_MAX: u64 = 64
+
+/// The reply status of each outcome: `401` writes nothing, `204` writes only the
+/// `deliveries` row, `202` also forwards the event.
+pub fn status(i: Intake) -> u16 {
+    match i {
+        Unauthorized => 401,
+        NoDelivery => 400,
+        Malformed(_) => 400,
+        Ignored(_) => 204,
+        Event(_) => 202,
+    }
+}
+
+fn field(fields: List[Field], name: String) -> Option[View[Bytes]] in fields {
+    for f in fields {
+        if string.eq_ignore_case(f.name, name) {
+            return Some(view f.value)
+        }
+    }
+    None
+}
+
+/// The delivery id: the first of `X-GitHub-Delivery`, `X-Gitea-Delivery` and
+/// `X-Forgejo-Delivery` that is present, nonempty and at most `DELIVERY_MAX` bytes.
+pub fn delivery(fields: List[Field]) -> Option[Bytes] {
+    for name in ["X-GitHub-Delivery", "X-Gitea-Delivery", "X-Forgejo-Delivery"] {
+        if let Some(v) = field(fields, name) {
+            let n = list.len(v)
+            if n == 0 || n > DELIVERY_MAX {
+                return None
+            }
+            let mut id: Bytes = list.with_capacity(n)
+            list.append(mut id, v)
+            return Some(take id)
+        }
+    }
+    None
+}
+
+/// Whether `X-Hub-Signature-256: sha256=<hex>` is the HMAC-SHA256 of `body` under `key`.
+/// The tag comparison is constant-time in the runtime (`secret.verify_hmac_sha256`).
+pub fn signed(key: Secret, fields: List[Field], body: Bytes) -> bool {
+    let Some(value) = field(fields, "X-Hub-Signature-256") else {
+        return false
+    }
+    let Some(text) = string.view_utf8(value) else {
+        return false
+    }
+    let Some(digits) = string.strip_prefix(text, "sha256=") else {
+        return false
+    }
+    if string.byte_len(digits) != 64 {
+        return false
+    }
+    let Some(tag) = std.hex.decode(string.as_bytes(digits)) else {
+        return false
+    }
+    match secret.verify_hmac_sha256(key, body, tag) {
+        Ok(ok) => ok,
+        Error(_) => false,
+    }
+}
+
+/// Verifies, keys and parses one delivery. A bad or missing signature is `Unauthorized`
+/// before anything else is read, so it never reaches the `deliveries` row.
+pub fn intake(key: Secret, fields: List[Field], body: Bytes, received_ms: u64) -> Intake {
+    if !signed(key, fields, body) {
+        return Unauthorized
+    }
+    let Some(take id) = delivery(fields) else {
+        return NoDelivery
+    }
+    let Some(text) = string.view_utf8(body) else {
+        return Malformed(take id)
+    }
+    match parse(text) {
+        Parsed(take b) => Event(iface.ForgeEvent(key: Delivery(take id), received_ms, body: take b)),
+        Other => Ignored(take id),
+        Bad => Malformed(take id),
+    }
+}
+
+type Parse = Parsed(iface.EventBody) | Other | Bad
+
+fn text_at(j: std.json.Json, path: String) -> Option[String] {
+    let Some(v) = std.json.pointer(j, path) else {
+        return None
+    }
+    let Some(s) = std.json.as_text(v) else {
+        return None
+    }
+    Some(string.from(s))
+}
+
+fn sha_at(j: std.json.Json, path: String) -> Option[plan.Sha] {
+    let Some(s) = text_at(j, path) else {
+        return None
+    }
+    plan.sha(s)
+}
+
+fn forge_at(j: std.json.Json, path: String) -> Option[plan.Forge] {
+    let Some(take s) = text_at(j, path) else {
+        return None
+    }
+    Some(plan.forge(take s))
+}
+
+/// The first of several spellings of one field (GitHub `pusher.name`, Gitea `pusher.login`).
+fn forge_first(j: std.json.Json, a: String, b: String) -> Option[plan.Forge] {
+    if let Some(take f) = forge_at(j, a) {
+        return Some(take f)
+    }
+    forge_at(j, b)
+}
+
+fn action(s: String) -> Option[iface.PrAction] {
+    if s == "opened" {
+        Some(Opened)
+    } else if s == "synchronize" || s == "synchronized" {
+        Some(Synchronize)
+    } else if s == "reopened" {
+        Some(Reopened)
+    } else if s == "closed" {
+        Some(Closed)
+    } else {
+        None
+    }
+}
+
+fn same_repo(j: std.json.Json) -> bool {
+    let Some(head) = std.json.pointer(j, "/pull_request/head/repo/id") else {
+        return false
+    }
+    let Some(own) = std.json.pointer(j, "/repository/id") else {
+        return false
+    }
+    match (std.json.as_u64(head), std.json.as_u64(own)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn parse(text: String) -> Parse {
+    region r {
+        let Ok(j) = std.json.parse(r, text) else {
+            return Bad
+        }
+        if let Some(_) = std.json.pointer(j, "/pull_request") {
+            let Some(take verb) = text_at(j, "/action") else {
+                return Bad
+            }
+            let Some(act) = action(verb) else {
+                return Other
+            }
+            let Some(nv) = std.json.pointer(j, "/number") else {
+                return Bad
+            }
+            let Some(number) = std.json.as_u64(nv) else {
+                return Bad
+            }
+            let Some(n) = (int.try_narrow(number) : Option[u32]) else {
+                return Bad
+            }
+            let Some(head) = sha_at(j, "/pull_request/head/sha") else {
+                return Bad
+            }
+            let Some(base) = sha_at(j, "/pull_request/base/sha") else {
+                return Bad
+            }
+            let Some(take base_ref) = forge_at(j, "/pull_request/base/ref") else {
+                return Bad
+            }
+            let Some(take head_ref) = forge_at(j, "/pull_request/head/ref") else {
+                return Bad
+            }
+            let Some(take title) = forge_at(j, "/pull_request/title") else {
+                return Bad
+            }
+            let Some(take author) = forge_at(j, "/pull_request/user/login") else {
+                return Bad
+            }
+            return Parsed(PullRequest(iface.PrBody(action: act, number: n, head, base,
+                base_ref: take base_ref, head_ref: take head_ref, same_repo: same_repo(j),
+                title: take title, author: take author)))
+        }
+        let Some(take ref_name) = forge_at(j, "/ref") else {
+            return Other
+        }
+        let Some(after) = sha_at(j, "/after") else {
+            return Other
+        }
+        let Some(before) = sha_at(j, "/before") else {
+            return Bad
+        }
+        let Some(take pusher) = forge_first(j, "/pusher/name", "/pusher/login") else {
+            return Bad
+        }
+        Parsed(Push(iface.PushBody(ref_name: take ref_name, before, after, pusher: take pusher)))
+    }
+}
