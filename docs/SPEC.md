@@ -28,7 +28,7 @@ Markers: **[main]** verified on `origin/main` today; **[flight]** a lane is buil
 | Topology | repo Place + pool Place | hub + repo Places; single Place is a stepping stone, lead's call | Lead ruled: no stepping stone | `FleetDirectory` + one `Repo` Place per repository (§1) |
 | 3953 | — | brief not read | Not launched (queued behind 3947, which is running). Brief rules claim, session lease, fenced completion, release. It rules no renewal, no dynamic queue names, no dead-letter. | Four addenda go into 3953's design note before launch (§3.5) |
 | Login | — | not verified | `exchange.hirsel:40` `exchange_oidc` posts the code and PKCE verifier as sealed segments and returns only `id_token`; `oidc.hirsel` `finish_oidc` verifies it against the cached JWKS (RS256/ES256/EdDSA, `iss`, `aud`, nonce) and returns `Identity{issuer, subject}`. Google is a standard OIDC provider with an ID token. | Google sign-in through `cache_provider` → `begin_oidc` → `exchange_oidc` → `finish_oidc` → `auth.create`, unchanged (§6.5). No new `auth` lane. |
-| Boat REST fields | confirm | — | `boat new --help` today lists `--network open\|deny\|allow\|environment`, `--allow` (≤100), `--inbound open\|boat-only`, `--fail-fast`, `--no-monitoring`, `--no-snapshots`, `--file` (256 KB total, `/home/user` or `/tmp`), `--setup-file` (64 KB). Fleet's client sends only `{"type","noEnv","ttlSeconds",…}`. Deletion is verified in code: `DELETE /sandboxes/{id}?org=` with `X-Ascii-Confirm-Delete: <id>` → 202 `{"operation":{"id","kind":"sandbox","targetId","status"}}`, then `GET /deletion-operations/{id}?org=` until `completed` (`oauth.hirsel:523–553`). | REST body names for the new flags are an M0 capture (§0.3 F1) |
+| Boat REST fields | confirm | — | `boat new --help` today lists `--network open\|deny\|allow\|environment`, `--allow` (≤100), `--inbound open\|boat-only`, `--fail-fast`, `--no-monitoring`, `--no-snapshots`, `--file` (256 KB total, `/home/user` or `/tmp`), `--setup-file` (64 KB). Fleet's client sends only `{"type","noEnv","ttlSeconds",…}`. Deletion is verified in code: `DELETE /sandboxes/{id}?org=` with `X-Ascii-Confirm-Delete: <id>` → 202 `{"operation":{"id","kind":"sandbox","targetId","status"}}`, then `GET /deletion-operations/{id}?org=` until `completed` (`oauth.hirsel:523–553`). | REST body names captured (§0.3 F1) |
 | Subprotocol | — | `hirsel.5` in the Room design, `hirsel.8` on main | `launch.md:98` says `hirsel.8` | "the current wire subprotocol"; no number is pinned in fank |
 | `Exec` in a Place | — | `launch.md` contradicts `exec.md` and the code | Confirmed at `7a003371`. Sam ruled 2026-11-30: a served Place may take `Exec` under the operator's explicit grant, in a dedicated OS process. `launch.md:2344` and `exec.md:102` are right; `exec.md:72–74` and the driver refusal are wrong. | Hirsel lane `place-exec-grant` removes the refusal (§7.4). fank's Places stay `Exec`-free by choice (D11). |
 
@@ -62,6 +62,26 @@ Each names the `/wholehog` option. All are reversible until M1 ships unless mark
 | F4 | Wire entry argument bound of at least 131,136 B for `append` | Runner entry registration; lane 10010. |
 | F5 | Bucket request rate of a `Repo` Place on `objects@1` at 20 running attempts (§5.1) | Request log under `std.sim.s3`, then one real run; lane 10001. |
 | F7 | `http_client` streams a request body through to an upstream and a response body back without buffering | **Answered (lane 10006, Hirsel `152d2c33`): yes.** A request with `body: Fixed(n)` or `Chunked` sends only its head at `start` (a `Protected` header goes out in that one `tls.send_secret` message); the body follows in caller-sized `write` calls. On the response side `read(mut c, mut into)` decodes one span into the caller's bounded buffer per call, and payload bytes land in `into` without staging; only the head is held, in `http1.HEAD_MAX` (32 KiB). `relay_fields`/`relay_body` relay a head and body unbuffered. So the broker's memory per request is the head bound plus its own copy buffer, whatever the body size. |
+
+**F1, captured 2026-12-01** (lane 10005, `boat` CLI 1.0.112 `boat new --api-url http://127.0.0.1:<port>`, request bodies only). `hirsel.ai/boat` `create_body` emits these and the law `create_body_uses_boat_field_names` checks it against the capture. The CLI posts to `/api/boat/sandboxes`; the client keeps Fleet's verified `/api/v1/` paths.
+
+| Flag | Body | Absent flag |
+|---|---|---|
+| `--type T` | `"type":"T"` | omitted |
+| `--name N` | `"name":"N"` | omitted |
+| `--ttl S` | `"ttlSeconds":S` | `3600` (CLI default) |
+| `--no-env` | `"noEnv":true` | omitted |
+| `--from NAME` | `"from":"NAME"` | omitted |
+| `--fail-fast` | `"failFast":true` | omitted |
+| `--no-monitoring` | `"monitoring":false` | omitted |
+| `--no-snapshots` | `"snapshots":false` | omitted |
+| `--network open\|deny` | `"network":{"mode":"open"\|"deny","allow":[]}` | no `network` |
+| `--network allow --allow A …` | `"network":{"mode":"allow","allow":["A",…]}` | |
+| `--network environment` | `"network":{"mode":"environment"}` | |
+| `--inbound open\|boat-only` | `"network":{…,"inbound":"open"\|"boat-only"}`; alone, `network` has no `mode` | omitted |
+| `--file PATH=LOCAL` | `"files":[{"path":"PATH","content":"<text>"}]` | omitted |
+| `--setup-file F` | `"setupScript":"<text of F>"` | omitted |
+| labels (no CLI flag; Fleet's create body) | `"labels":{"k":"v"}` | omitted |
 
 ---
 

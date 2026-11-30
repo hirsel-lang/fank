@@ -1,0 +1,232 @@
+// Laws for hirsel.ai/boat. No law calls boat.dev.
+// Structural JSON equality: object members in any order, no duplicate keys.
+fn same(a: std.json.Json, b: std.json.Json) -> bool {
+    match a {
+        Null => match b {
+            Null => true,
+            _ => false,
+        },
+        True => match b {
+            True => true,
+            _ => false,
+        },
+        False => match b {
+            False => true,
+            _ => false,
+        },
+        Num(x) => match b {
+            Num(y) => text.as_string(x) == text.as_string(y),
+            _ => false,
+        },
+        Str(x) => match b {
+            Str(y) => text.as_string(x) == text.as_string(y),
+            _ => false,
+        },
+        Arr(xs) => match b {
+            Arr(ys) => {
+                if seq.len(xs) != seq.len(ys) {
+                    return false
+                }
+                for i in 0u64 .. seq.len(xs) {
+                    let Some(x) = indexed.get(xs, i) else {
+                        return false
+                    }
+                    let Some(y) = indexed.get(ys, i) else {
+                        return false
+                    }
+                    if !same(x, y) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        Obj(xs) => match b {
+            Obj(ys) => {
+                if seq.len(xs) != seq.len(ys) || std.json.has_duplicates(std.json.index(xs)) ||
+                    std.json.has_duplicates(std.json.index(ys)) {
+                    return false
+                }
+                for m in xs {
+                    let Some(y) = std.json.find(ys, text.as_string(m.key)) else {
+                        return false
+                    }
+                    if !same(m.value, y) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+fn body_is(spec: CreateSpec, expected: String) -> bool {
+    let Ok(got) = string.from_utf8(create_body(spec)) else {
+        return false
+    }
+    region r {
+        let Ok(a) = std.json.parse(r, got) else {
+            return false
+        }
+        let Ok(b) = std.json.parse(r, expected) else {
+            return false
+        }
+        same(a, b)
+    }
+}
+
+fn bare(ttl_seconds: u64) -> CreateSpec {
+    CreateSpec(size: None, name: None, ttl_seconds, no_env: false, from: None, labels: list.new(),
+        network: Inherit, inbound: None, fail_fast: false, monitoring: true, snapshots: true,
+        files: list.new(), setup_script: None)
+}
+
+// Boat ignores a field it does not know, so a misnamed or misnested field creates a VM with
+// monitoring on, snapshots on, open network or no offer, and nothing fails. Oracle: request bodies
+// the boat 1.0.112 CLI sent for the same flags (F1, SPEC §0.3); `labels` from Fleet's proven
+// create body.
+@test
+fn create_body_uses_boat_field_names() -> Result[(), ()] {
+    let mut full = bare(900)
+    full.size = Some("small")
+    full.name = Some("capture-1")
+    full.no_env = true
+    full.from = Some("hirsel-runner-base")
+    let mut allow: List[String] = list.new()
+    list.push(mut allow, "broker.example.test")
+    list.push(mut allow, "ci.example.test")
+    full.network = Allow(take allow)
+    full.inbound = Some(BoatOnly)
+    full.fail_fast = true
+    full.monitoring = false
+    full.snapshots = false
+    list.push(mut full.files, File(path: "/tmp/fank/offer.json", content: "hello offer\n"))
+    full.setup_script = Some("#!/bin/sh\nsetsid /opt/fank/hirsel-run /opt/fank/agent.image &\n")
+    if !body_is(full,
+        "{\"failFast\":true,\"files\":[{\"content\":\"hello offer\\n\",\"path\":\"/tmp/fank/offer.json\"}],\"from\":\"hirsel-runner-base\",\"monitoring\":false,\"name\":\"capture-1\",\"network\":{\"allow\":[\"broker.example.test\",\"ci.example.test\"],\"inbound\":\"boat-only\",\"mode\":\"allow\"},\"noEnv\":true,\"setupScript\":\"#!/bin/sh\\nsetsid /opt/fank/hirsel-run /opt/fank/agent.image &\\n\",\"snapshots\":false,\"ttlSeconds\":900,\"type\":\"small\"}") {
+        fail("full create body differs from the CLI capture")
+    }
+    let mut minimal = bare(3600)
+    minimal.name = Some("min")
+    if !body_is(minimal, "{\"name\":\"min\",\"ttlSeconds\":3600}") {
+        fail("defaults were sent")
+    }
+    let mut inbound = bare(3600)
+    inbound.name = Some("inbound-only")
+    inbound.inbound = Some(BoatOnly)
+    if !body_is(inbound,
+        "{\"name\":\"inbound-only\",\"network\":{\"inbound\":\"boat-only\"},\"ttlSeconds\":3600}") {
+        fail("inbound alone changed the outbound mode")
+    }
+    let mut deny = bare(3600)
+    deny.name = Some("deny")
+    deny.network = Deny
+    if !body_is(deny,
+        "{\"name\":\"deny\",\"network\":{\"allow\":[],\"mode\":\"deny\"},\"ttlSeconds\":3600}") {
+        fail("deny body differs from the CLI capture")
+    }
+    let mut environment = bare(3600)
+    environment.name = Some("x")
+    environment.network = Environment
+    if !body_is(environment,
+        "{\"name\":\"x\",\"network\":{\"mode\":\"environment\"},\"ttlSeconds\":3600}") {
+        fail("environment body differs from the CLI capture")
+    }
+    let mut labelled = bare(60)
+    list.push(mut labelled.labels, ("fank.slot", "0123456789abcdef0123456789abcdef"))
+    if !body_is(labelled,
+        "{\"labels\":{\"fank.slot\":\"0123456789abcdef0123456789abcdef\"},\"ttlSeconds\":60}") {
+        fail("labels are not an object of strings")
+    }
+    Ok(())
+}
+
+fn op_reply(id: String, status: String, target: String) -> String {
+    "{\"operation\":{\"id\":\"\(id)\",\"kind\":\"sandbox\",\"targetId\":\"\(target)\",\"status\":\"\(status)\"}}"
+}
+
+// `Destroyed` is the side-effect fence (SPEC §4.3): treating an unknown status as progress polls
+// forever, treating it as done releases a slot whose VM may live, and a reply about another
+// operation or sandbox must never fence this one. Oracle: the operation statuses Boat documents
+// and the reply sequence Fleet's Boat model serves (202 pending, then processing, completed).
+@test
+fn deletion_progress_follows_operation_replies() -> Result[(), ()] {
+    let Ok(receipt) = deletion_receipt(op_reply("bdop_7", "pending", "sbx1"), "sbx1") else {
+        fail("delete receipt refused")
+    }
+    if receipt.id != "bdop_7" {
+        fail("wrong operation id")
+    }
+    for status in["pending", "processing", "retrying"] {
+        let Ok(Pending) = progress(op_reply("bdop_7", status, "sbx1"), "bdop_7", "sbx1") else {
+            fail("an in-flight status stopped polling")
+        }
+    }
+    let Ok(Completed) = progress(op_reply("bdop_7", "completed", "sbx1"), "bdop_7", "sbx1") else {
+        fail("completed was not the fence")
+    }
+    let Ok(Blocked(why)) = progress(op_reply("bdop_7", "failed", "sbx1"), "bdop_7", "sbx1") else {
+        fail("an unknown status did not block")
+    }
+    if why != "failed" {
+        fail("blocked lost the status")
+    }
+    let Error(Response) = progress(op_reply("bdop_7", "completed", "sbx2"), "bdop_7", "sbx1") else {
+        fail("another sandbox's completion fenced this one")
+    }
+    let Error(Response) = progress(op_reply("bdop_8", "completed", "sbx1"), "bdop_7", "sbx1") else {
+        fail("another operation's completion fenced this one")
+    }
+    Ok(())
+}
+
+fn sandbox_row(id: String, access: String, slot: String) -> String {
+    "{\"id\":\"\(id)\",\"name\":\"\",\"state\":\"running\",\"access\":\"\(access)\",\"labels\":{\"fank.slot\":\"\(slot)\"}}"
+}
+
+fn page(rows: String, more: bool) -> String {
+    let more_text = if more {
+        "true"
+    } else {
+        "false"
+    }
+    "{\"sandboxes\":[\(rows)],\"pageInfo\":{\"hasMore\":\(more_text),\"nextCursor\":null}}"
+}
+
+// Recovering an ambiguous create (SPEC §4.3) onto a sandbox the account does not own, or picking
+// one of two, would run a slot on the wrong VM. Oracle: the rule in §4.3, cases by hand.
+@test
+fn label_recovery_takes_exactly_one_owned_match() -> Result[(), ()] {
+    let k = "fank.slot"
+    let mine = sandbox_row("sbx1", "owner", "slotA")
+    let Ok(One(s)) = matches(page(mine, false), k, "slotA") else {
+        fail("one owned match was not recovered")
+    }
+    if s.id != "sbx1" {
+        fail("recovered the wrong sandbox")
+    }
+    let theirs = sandbox_row("sbx2", "member", "slotA")
+    let Ok(One(t)) = matches(page("\(theirs),\(mine)", false), k, "slotA") else {
+        fail("a sandbox the account does not own counted")
+    }
+    if t.id != "sbx1" {
+        fail("recovered a sandbox the account does not own")
+    }
+    let twin = sandbox_row("sbx3", "owner", "slotA")
+    let Ok(Many) = matches(page("\(mine),\(twin)", false), k, "slotA") else {
+        fail("two owned matches were resolved")
+    }
+    let Ok(Many) = matches(page(mine, true), k, "slotA") else {
+        fail("a reply with more pages was resolved")
+    }
+    let Ok(Absent) = matches(page(sandbox_row("sbx4", "owner", "slotB"), false), k, "slotA") else {
+        fail("another slot's sandbox was recovered")
+    }
+    let Ok(Absent) = matches(page("", false), k, "slotA") else {
+        fail("an empty page was not absent")
+    }
+    Ok(())
+}
