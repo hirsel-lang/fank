@@ -1,0 +1,406 @@
+// Laws of admission (docs/SPEC.md §8.2). `forge_cannot_reach_argv` is a compile refusal, so
+// its cases are the pipelines under `refused/`, run by `refused.sh`.
+
+// ---- Generated plans -------------------------------------------------------------------------
+
+type Growth = AddEgress(u64) | AddSecret | SetOidc | ShareCache | HoldOnFailure | AddStep
+
+type Draw {
+    head: plan.Plan,
+    base: plan.Plan,
+    with_base: bool,
+    untrusted: bool,
+    grow: Growth,
+    at: u64
+}
+
+fn host_name(i: u64) -> String {
+    match i {
+        0 => string.from("a.example"),
+        1 => string.from("b.example"),
+        _ => string.from("c.example")
+    }
+}
+
+fn nth_name(i: u64) -> String {
+    let mut s = string.from("s")
+    string.push_u64(mut s, i)
+    take s
+}
+
+fn digest_of(fill: u8) -> plan.Digest {
+    let mut raw: Bytes = list.new()
+    list.fill(mut raw, 32, fill)
+    plan.Digest(sha256: take raw)
+}
+
+fn token_route(host: u64) -> plan.Route {
+    let mut methods: List[plan.Method] = list.new()
+    list.push(mut methods, Get)
+    let mut paths: List[String] = list.new()
+    list.push(mut paths, string.from("/v1/"))
+    plan.Route(host: host_name(host), methods: take methods, paths: take paths, inject: Bearer)
+}
+
+fn draw_step(mut src: std.prop.Source, i: u64) -> plan.Step {
+    let on: plan.Driver = if std.prop.weighted(mut src, 1, 2) {
+        Boat(string.from("small"))
+    } else {
+        Firecracker(2, 2048)
+    }
+    let mut s = plan.step(nth_name(i), on, digest_of(int.narrow(1 + std.prop.below(mut src, 2))),
+        600)
+    plan.cmd(mut s, "make test")
+    for h in 0u64 .. 3 {
+        if std.prop.weighted(mut src, 1, 4) {
+            plan.allow(mut s, host_name(h), 443)
+        }
+    }
+    if std.prop.weighted(mut src, 1, 4) {
+        plan.broker(mut s, "token", token_route(std.prop.below(mut src, 2)))
+    }
+    if std.prop.weighted(mut src, 1, 6) {
+        s.oidc = Some(string.from("registry"))
+    }
+    match std.prop.below(mut src, 6) {
+        0 => {
+            s.cache = Some(plan.Cache(inputs: list.new(), write: Shared))
+        },
+        1 => {
+            s.cache = Some(plan.Cache(inputs: list.new(), write: OwnRef))
+        },
+        _ => {}
+    }
+    take s
+}
+
+fn draw_plan(mut src: std.prop.Source) -> plan.Plan {
+    let mut p = plan.new()
+    let n = 1 + std.prop.below(mut src, 3)
+    for i in 0u64 .. n {
+        plan.add(mut p, draw_step(mut src, i))
+    }
+    take p
+}
+
+fn draw_case(mut src: std.prop.Source) -> Draw {
+    let head = draw_plan(mut src)
+    // Half the bases are the head itself, so "nothing grew" is drawn as often as "unrelated".
+    let base: plan.Plan = if std.prop.weighted(mut src, 1, 2) {
+        (clone(head) : plan.Plan)
+    } else {
+        draw_plan(mut src)
+    }
+    let grow: Growth = match std.prop.below(mut src, 6) {
+        0 => AddEgress(std.prop.below(mut src, 3)),
+        1 => AddSecret,
+        2 => SetOidc,
+        3 => ShareCache,
+        4 => HoldOnFailure,
+        _ => AddStep
+    }
+    let at = std.prop.below(mut src, list.len(head.steps))
+    Draw(head: take head, base: take base, with_base: std.prop.weighted(mut src, 3, 4),
+        untrusted: std.prop.weighted(mut src, 1, 2), grow, at)
+}
+
+fn show_case(d: Draw, mut out: String) {
+    string.push(mut out, if d.untrusted {
+        "Untrusted"
+    } else {
+        "Member"
+    })
+    string.push(mut out, if d.with_base {
+        " base="
+    } else {
+        " (no base) unused="
+    })
+    string.push(mut out, std.hex.encode(option.unwrap(encode(d.base))))
+    string.push(mut out, " head=")
+    string.push(mut out, std.hex.encode(option.unwrap(encode(d.head))))
+    string.push(mut out, " grow=")
+    string.push_u64(mut out, match d.grow {
+        AddEgress(h) => h,
+        AddSecret => 10,
+        SetOidc => 11,
+        ShareCache => 12,
+        HoldOnFailure => 13,
+        AddStep => 14
+    })
+    string.push(mut out, " at=")
+    string.push_u64(mut out, d.at)
+}
+
+fn case_gen() -> std.prop.Gen[Draw] {
+    std.prop.make(draw_case, show_case)
+}
+
+/// Applies one growth to step `at` and returns the atom it declares, written out here by
+/// hand. `None` when the plan already declared it, read off the plan's own fields.
+fn grown(p: plan.Plan, g: Growth, at: u64) -> (plan.Plan, Option[Atom]) {
+    let mut q: plan.Plan = clone(p)
+    let name = string.from(q.steps[at].name)
+    match g {
+        AddEgress(h) => {
+            let mut had = false
+            for d in q.steps[at].egress {
+                if d.host == host_name(h) && d.port == 443 {
+                    had = true
+                }
+            }
+            plan.allow(mut q.steps[at], host_name(h), 443)
+            if had {
+                (take q, None)
+            } else {
+                (take q, Some(Atom(step: take name, kind: Egress(host_name(h), 443))))
+            }
+        },
+        AddSecret => {
+            let mut had = false
+            for use in q.steps[at].secrets {
+                if use.slot == "deploy" {
+                    had = true
+                }
+            }
+            plan.broker(mut q.steps[at], "deploy", token_route(2))
+            let mut methods: List[plan.Method] = list.new()
+            list.push(mut methods, Get)
+            let mut paths: List[String] = list.new()
+            list.push(mut paths, string.from("/v1/"))
+            if had {
+                (take q, None)
+            } else {
+                (take q, Some(Atom(step: take name, kind: Secret(string.from("deploy"),
+                    host_name(2), take methods, take paths))))
+            }
+        },
+        SetOidc => {
+            let had = q.steps[at].oidc == Some(string.from("sigstore"))
+            q.steps[at].oidc = Some(string.from("sigstore"))
+            if had {
+                (take q, None)
+            } else {
+                (take q, Some(Atom(step: take name, kind: Oidc(string.from("sigstore")))))
+            }
+        },
+        ShareCache => {
+            let had = match q.steps[at].cache {
+                Some(c) => match c.write {
+                    Shared => true,
+                    OwnRef => false
+                },
+                None => false
+            }
+            q.steps[at].cache = Some(plan.Cache(inputs: list.new(), write: Shared))
+            if had {
+                (take q, None)
+            } else {
+                (take q, Some(Atom(step: take name, kind: CacheWrite(Shared))))
+            }
+        },
+        HoldOnFailure => {
+            // Valid only on Firecracker; on Boat the grown plan is refused, which is not Admitted.
+            q.steps[at].on_failure = Hold(60)
+            (take q, Some(Atom(step: take name, kind: Hold)))
+        },
+        AddStep => {
+            let mut s = plan.step("extra", Boat(string.from("small")), digest_of(9), 600)
+            plan.cmd(mut s, "make extra")
+            plan.add(mut q, take s)
+            (take q, Some(Atom(step: string.from("extra"), kind: Driver(OnBoat))))
+        }
+    }
+}
+
+fn class_of(d: Draw) -> iface.Class {
+    if d.untrusted {
+        Untrusted
+    } else {
+        Member
+    }
+}
+
+fn base_of(d: Draw) -> Option[plan.Plan] {
+    if d.with_base {
+        Some(clone(d.base))
+    } else {
+        None
+    }
+}
+
+fn monotone_law(d: Draw) -> Result[(), String] {
+    let (bigger, added) = grown(d.head, d.grow, d.at)
+    // 1. More authority never needs less approval.
+    let before = admit(d.head, base_of(d), class_of(d))
+    let after = admit(bigger, base_of(d), class_of(d))
+    match (before, after) {
+        (NeedsApproval(_), Admitted) => return Error(string.from(
+            "a plan that needed approval was admitted after it grew")),
+        _ => {}
+    }
+    // 2. Against itself as base, a Member plan grew nothing; grown by one atom, it needs
+    //    approval for that atom.
+    match admit(d.head, Some(clone(d.head)), Member) {
+        Admitted => {},
+        _ => return Error(string.from("a Member plan equal to its base was not admitted"))
+    }
+    match (admit(bigger, Some(clone(d.head)), Member), added) {
+        (NeedsApproval(over), Some(atom)) => {
+            let _ = std.prop.sometimes("grown atom needs approval", true)
+            if !list.contains(over, atom) {
+                return Error(string.from("the approval does not list the atom that was added"))
+            }
+        },
+        (Admitted, Some(_)) => return Error(string.from("a grown Member plan was admitted")),
+        (NeedsApproval(_), None) => return Error(string.from(
+            "approval asked for an atom the base already had")),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// bug: growth that reaches a run unreviewed: the diff taken the wrong way round, atoms
+/// compared without their step (step B gains what step A already had), or a set that drops a
+/// kind of atom.
+/// oracle: §2.5's rule itself (a superset of a plan that needs approval is never admitted;
+/// head = base is admitted) and, for the grown atom, the atom written by hand in `grown`.
+@test
+fn admission_is_monotone() -> Result[(), ()] {
+    let mut c = std.prop.config()
+    c.cases = 2000
+    std.prop.check(c, case_gen(), monotone_law)
+}
+
+/// The `Untrusted` row of §2.5, read off the plan's fields.
+fn over_fork_ceiling(p: plan.Plan) -> Option[String] {
+    for s in p.steps {
+        if list.len(s.secrets) != 0 {
+            return Some(string.from("admitted a fork plan with a secret"))
+        }
+        if list.len(s.egress) != 0 {
+            return Some(string.from("admitted a fork plan with declared egress"))
+        }
+        match s.oidc {
+            Some(_) => return Some(string.from("admitted a fork plan with OIDC")),
+            None => {}
+        }
+        match s.on_failure {
+            Hold(_) => return Some(string.from("admitted a fork plan with a hold")),
+            Fail => {}
+        }
+        match s.driver {
+            Host(_) => return Some(string.from("admitted a fork plan on a host")),
+            _ => {}
+        }
+        match s.cache {
+            Some(k) => match k.write {
+                Shared => return Some(string.from(
+                    "admitted a fork plan that writes the shared cache")),
+                OwnRef => {}
+            },
+            None => {}
+        }
+    }
+    None
+}
+
+fn fork_law(p: plan.Plan, base: Option[plan.Plan]) -> Result[(), String] {
+    match admit(p, base, Untrusted) {
+        Admitted => {
+            let _ = std.prop.sometimes("untrusted admitted", true)
+            match over_fork_ceiling(p) {
+                Some(why) => Error(take why),
+                None => Ok(())
+            }
+        },
+        _ => {
+            let _ = std.prop.sometimes("untrusted held", true)
+            Ok(())
+        }
+    }
+}
+
+fn ceiling_law(d: Draw) -> Result[(), String] {
+    let (bigger, _) = grown(d.head, d.grow, d.at)
+    fork_law(d.head, base_of(d))?
+    fork_law(bigger, base_of(d))
+}
+
+/// bug: a fork pull request admitted with authority over its ceiling: an atom kind that
+/// `authority` never emits, or a ceiling that lets one through, whatever the base plan holds.
+/// oracle: the `Untrusted` row of §2.5's table, read off the plan's fields, not its atoms.
+@test
+fn untrusted_ceiling() -> Result[(), ()] {
+    let mut c = std.prop.config()
+    c.cases = 2000
+    std.prop.check(c, case_gen(), ceiling_law)
+}
+
+// ---- Validation ------------------------------------------------------------------------------
+
+fn chain(edges: List[(u64, u64)], steps: u64) -> plan.Plan {
+    let mut p = plan.new()
+    for i in 0u64 .. steps {
+        let mut s = plan.step(nth_name(i), Boat(string.from("small")), digest_of(1), 600)
+        for (from_step, to_step) in edges {
+            if from_step == i {
+                plan.after(mut s, nth_name(to_step))
+            }
+        }
+        plan.add(mut p, take s)
+    }
+    take p
+}
+
+fn edges_of(pairs: List[u64]) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = list.new()
+    let mut i: u64 = 0
+    while i + 1 < list.len(pairs) {
+        list.push(mut out, (pairs[i], pairs[i + 1]))
+        i += 2
+    }
+    take out
+}
+
+fn flat(pairs: Inline[u64, 8], used: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. used {
+        list.push(mut out, pairs[i])
+    }
+    take out
+}
+
+/// bug: a dependency cycle admitted, so its steps wait on each other for ever, or a diamond or
+/// a forward reference refused as one.
+/// oracle: the graphs below, drawn by hand. `a > b` reads "a needs b".
+@test
+fn needs_form_a_dag() -> Result[(), ()] {
+    // 0 > 1, 0 > 2, 1 > 3, 2 > 3: a diamond, with every step listed before what it needs.
+    match validate(chain(edges_of(flat([0, 1, 0, 2, 1, 3, 2, 3], 8)), 4), Member) {
+        Ok(()) => {},
+        Error(_) => fail("refused a diamond")
+    }
+    // 0 > 0.
+    match validate(chain(edges_of(flat([0, 0, 0, 0, 0, 0, 0, 0], 2)), 1), Member) {
+        Error(Cycle(_)) => {},
+        _ => fail("admitted a step that needs itself")
+    }
+    // 0 > 1, 1 > 2, 2 > 1, and 3 alone: the cycle does not include the first step.
+    match validate(chain(edges_of(flat([0, 1, 1, 2, 2, 1, 0, 0], 6)), 4), Member) {
+        Error(Cycle(_)) => {},
+        _ => fail("admitted a cycle behind an acyclic step")
+    }
+    // An artifact input is a dependency too: 0 takes from 1, 1 needs 0.
+    let mut p = plan.new()
+    let mut first = plan.step("s0", Boat(string.from("small")), digest_of(1), 600)
+    plan.takes(mut first, "s1", "bin")
+    plan.add(mut p, take first)
+    let mut second = plan.step("s1", Boat(string.from("small")), digest_of(1), 600)
+    plan.after(mut second, "s0")
+    plan.add(mut p, take second)
+    match validate(p, Member) {
+        Error(Cycle(_)) => {},
+        _ => fail("admitted a cycle through an artifact input")
+    }
+    Ok(())
+}

@@ -1,0 +1,12 @@
+// refused: LANG-11
+// The pull request title appended to a command line.
+pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan {
+    let mut p = fank_plan.new()
+    let image = fank_plan.image("2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae")
+    let mut build = fank_plan.step("build", Boat("small"), image, 1800)
+    let mut line = string.from("echo ")
+    string.push(mut line, ev.author)
+    fank_plan.cmd(mut build, line)
+    fank_plan.add(mut p, take build)
+    take p
+}

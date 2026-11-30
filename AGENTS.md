@@ -22,7 +22,7 @@ Check and test the whole workspace (exactly what CI runs):
 TMPDIR=/dev/shm/fank-$USER HIRSEL=$HIRSEL ci/laws.sh   # from the repository root
 ```
 
-That runs `hirsel check <member> --locked` for every member of `hirsel.hcfg`, then `hirsel test <member> --locked --test-timeout 300` for each member that declares `tests`. `hirsel check .` is refused: the root is a workspace, not a package. For one member: `$HIRSEL check plan`. For one law: `$HIRSEL test plan --exact hirsel.ai/fank_plan@1/fank_plan/<name>`. A change to any member's dependencies rewrites `hirsel.lock`; commit it.
+That runs `hirsel check <member> --locked` for every member of `hirsel.hcfg`, then `hirsel test <member> --locked --test-timeout 300` for each member that declares `tests`, then `evaluator/refused.sh`, which checks each pipeline in `evaluator/pipelines/` and requires the refusal (or acceptance) its first line names. `hirsel check .` is refused: the root is a workspace, not a package. For one member: `$HIRSEL check plan`. For one law: `$HIRSEL test plan --exact hirsel.ai/fank_plan@1/fank_plan/<name>`. A change to any member's dependencies rewrites `hirsel.lock`; commit it.
 
 Lane 10000 proved the scaffold with the toolchain at `HIRSEL-PIN` built by Buck2 on Kiln RE: every member accepted, and `sha_admits_only_object_ids` passed.
 

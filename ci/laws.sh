@@ -16,3 +16,6 @@ for m in $members; do
         "$hirsel" test "$m" --locked --test-timeout 300
     fi
 done
+# Laws that are compile refusals: each script checks its own pipelines against $HIRSEL.
+echo "== refused evaluator"
+HIRSEL=$hirsel evaluator/refused.sh

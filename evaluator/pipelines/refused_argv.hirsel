@@ -1,0 +1,13 @@
+// refused: MEM-17
+// The ref name pushed straight into an argv.
+pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan {
+    let mut p = fank_plan.new()
+    let image = fank_plan.image("2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae")
+    let mut build = fank_plan.step("build", Boat("small"), image, 1800)
+    let mut words: List[String] = list.new()
+    list.push(mut words, "echo")
+    list.push(mut words, clone(ev.ref_name))
+    fank_plan.argv(mut build, take words)
+    fank_plan.add(mut p, take build)
+    take p
+}

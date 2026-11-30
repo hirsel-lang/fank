@@ -209,23 +209,23 @@ The evaluator's step count is canonical (CoreIR instructions, terminators and by
 
 ```
 type Event  { kind: EventKind, repo: RepoId, sha: Sha, base: Option[Sha],
-              ref: Forge, pr: Option[u32], title: Option[Forge],
-              author: Forge, changed: List[Forge] }   // exact tree diff (D13)
+              ref_name: Tainted, pr: Option[u32], title: Option[Tainted],
+              author: Tainted, changed: List[Tainted] }   // exact tree diff (D13)
 type EventKind = Push | Tag | PullRequest | Schedule(u32) | Manual
 
 type Plan   { steps: List[Step], schedules: List[Cron] }
 type Step   { name: String,               // unique, [a-z0-9_-]{1,40}
-              run: List[Argv],            // commands, in order, one work directory
+              run: List[List[String]],    // commands (argv), in order, one work directory
               image: Digest,
               driver: Driver,             // Boat(size) | Firecracker(cpu, mem_mib) | Host(label)
               needs: List[String],
               timeout_s: u32,             // required, 1..=86400
               queue_s: u32,               // max wait for capacity, default 3600
-              env: List[(String, EnvValue)],   // EnvValue = Lit(String) | Tainted(Forge)
+              env: List[EnvVar],          // name, EnvValue = Lit(String) | FromEvent(Ref | Title | Author)
               secrets: List[SecretUse],   // BrokeredSecret slots, or raw
               egress: List[Dest],         // Net allowlist: host name or *.suffix, port
               oidc: Option[String],       // audience
-              cache: Option[Cache],       // input paths, write scope
+              cache: Option[Cache],       // input paths, write scope OwnRef | Shared
               inputs: List[(String, String)],  // (step, artifact name)
               outputs: List[(String, String)], // (artifact name, path)
               group: Option[Group],       // key, Supersede | Serialize
@@ -235,13 +235,15 @@ type Route  { host: String, methods: List[Method], paths: List[PathPrefix], inje
 type Inject = Bearer | Basic(user) | Header(name) | SigV4(region, service)
 ```
 
-**Forge strings are a distinct type.** `Forge` is opaque: there is no function from `Forge` to `String`. It can be compared (`forge.eq(f, "refs/heads/main")`, `forge.starts_with`, `forge.matches_glob`), all returning `bool`, and it can be placed in `env` or written to a file. It cannot enter `Argv`. `Sha` is validated hex and is allowed in `Argv`. This makes the usual "pass untrusted text through an environment variable" advice a type rule.
+**Event text is a distinct type.** `Tainted` is opaque, has no accessor and no `codec`: no function in any module turns it into a `String` or `Bytes`. It can be compared (`tainted_eq(t, "refs/heads/main")`, `tainted_starts_with`, `tainted_matches_glob`, `changed_matches(ev, glob)`), all returning `bool`. A step receives event text only in its environment, by naming the field (`env_from_event(step, "PR_TITLE", Title)`); the controller reads the text from the `events` row when it builds the step's `StepSpec`. So a `Plan` holds no outside text, its digest does not move when a title is edited, and event text cannot enter an argv. `Sha` is validated hex and is allowed in an argv. This makes the usual "pass untrusted text through an environment variable" advice a type rule.
+
+`Forge` is the same text in its stored and wire form (`iface`, the `events` row): it is `codec`, so any module can encode it and read the bytes, and a pipeline is never handed one. The controller builds the pipeline's `Event` from the row with `taint`. (Until 2026-12-01 `Event` carried `Forge`; a pipeline could then recover the text through `std.codec`, which `forge_cannot_reach_argv` now refuses.)
 
 Matrices are list expressions. A `Plan` has at most 1,024 steps and 1 MiB encoded; more is `Refused(Plan, TooLarge)`. An `Event` whose `changed` list exceeds 65,536 paths is `Refused(Event, TooLarge)`, never truncated.
 
 ### 2.4 Validation and authority
 
-`validate(plan) -> Result[(), Refused]`: unique names; `needs` and `inputs` name existing steps and form a DAG; every step has `timeout_s`; `Raw` and `Hold` only with `Firecracker` or `Host` (ruled, Sam 2026-12-01: Boat guests get brokered secrets only); `Host` only for `Trusted`.
+`validate(plan, class) -> Result[(), Invalid]`: at most 1,024 steps; names match `[a-z0-9_-]{1,40}` and are unique; `needs` and `inputs` name existing steps and together form a DAG; `timeout_s` in 1..=86400; `Raw` and `Hold` only with `Firecracker` or `Host` (ruled, Sam 2026-12-01: Boat guests get brokered secrets only); `Hold` at most 3,600 s (§5.5); `Host` only for `Trusted`.
 
 `authority(plan) -> Set[Atom]`, per step name:
 
@@ -251,6 +253,8 @@ Atom = Secret(step, slot, host, methods, paths)   | Raw(step, slot)
      | Driver(step, kind)                         | CacheWrite(step, scope)
      | Hold(step)                                 | Image(step, digest)
 ```
+
+`kind` is `OnBoat`, `OnFirecracker` or `OnHost(label)`: a different size is not different authority, a different host is. A `Secret` atom's methods and paths are sorted without repeats, so two routes that allow the same requests are one atom. An atom names its step, so a step that gains what another step already holds has grown.
 
 **Retry class is derived, never declared.** A step is `pure` iff its atoms are only `Driver`, `Image` and `CacheWrite(OwnRef)` and its routes are the built-in read-only ones (CAS read, mirrors, read-only clone of its own repository). Anything else is `effectful`.
 
@@ -264,12 +268,15 @@ The `Repo` kernel assigns the class from the event; the plan cannot influence it
 | `Member` | push to any other ref; PR whose head is a branch of the same repository (`same_repo`: only someone with push access could create it); `fank run` by a member with `Write` | head | declared grants; growth over base needs approval |
 | `Untrusted` | PR from a fork | head | no secrets, no OIDC, no raw, no hold, egress to mirrors only, drivers `Boat`/`Firecracker` only, cache read from base and default, cache write to a per-PR scope no other class reads |
 
-`admit(head: Plan, base: Option[Plan], class) -> Admitted | NeedsApproval(Diff) | Refused(step, atom, reason)`:
+`admit(head: Plan, base: Option[Plan], class) -> Admitted | NeedsApproval(List[Atom]) | Refused(Invalid)`:
 
+- A head plan that fails `validate` is `Refused`.
 - `Trusted`: `Admitted`.
-- `Member`: `diff = authority(head) − authority(base)`. Empty → `Admitted`. Non-empty → `NeedsApproval(diff)`.
-- `Untrusted`: `over = authority(head) − ceiling(Untrusted)`. Empty → `Admitted` at `Untrusted`. Non-empty → `NeedsApproval(over)`; nothing runs.
+- `Member`: `diff = authority(head) − authority(base)`; with no base plan (no base commit, or no pipeline at it) the base authority is empty. Empty → `Admitted`. Non-empty → `NeedsApproval(diff)`.
+- `Untrusted`: `over = authority(head) − ceiling(Untrusted)`, where the ceiling is `Driver(OnBoat)`, `Driver(OnFirecracker)`, any `Image` and `CacheWrite(OwnRef)` (which the kernel maps to the per-PR scope). Every declared `Egress` is over it: mirrors are built-in routes, not declared egress. Empty → `Admitted` at `Untrusted`. Non-empty → `NeedsApproval(over)`; nothing runs.
 - Admission is total and loud. There is no silent empty secret.
+
+`freeze(head, base, class) -> Result[Frozen, Invalid]` is what the `Repo` Place calls after evaluation, for every event. `Frozen{digest, encoded, diff, admission}` is the `plans` row: the canonical encoding and its SHA-256, `diff = {added: authority(head) − authority(base), removed: authority(base) − authority(head)}` whatever the class (the authority page shows it for `Trusted` pushes too), and the admission. `diff_digest(diff)` is the diff digest an approval binds.
 
 **Approval.** `approve(run, by)` requires `members[by].permission ≥ Maintain`, and `by`'s verified email is not the head commit's author email (from `Fetched.author_email`) unless `by` is `Admin`. It commits an `approvals` row bound to `(head sha, plan_digest, diff digest)` and admits the head plan at `Member`. A new push makes a new run with a new digest and needs a new approval. There is no mode that runs unreviewed head code with base authority.
 
@@ -946,7 +953,7 @@ One Hirsel workspace (`hirsel.hcfg` lists every member) plus one Rust crate.
 fank/
   HIRSEL-PIN  hirsel.hcfg  hirsel.lock
   iface/               hirsel.ai/fank/iface: wire types ForgeEvent, Effect, SlotEvent, PackRef, StepRef, StepSpec, BrokerPolicy
-  plan/                hirsel.ai/fank_plan@1 (published): Event, Plan, Step, Forge, builders (no grants)
+  plan/                hirsel.ai/fank_plan@1 (published): Event, Plan, Step, Tainted, Forge, builders (no grants)
   kernel/repo/         pure Repo kernel: tables, transitions, effects, packing, cache keys, timings and step_daily
   kernel/directory/    pure Directory kernel: slots, quota windows, host capacity, catalog, members, fleet rollups
   evaluator/           compiler.evaluate, validate, authority, admit, diff
@@ -982,7 +989,8 @@ Publishing `fank_plan`, `boat` and `redact` under `hirsel.ai/` needs publish sub
 | Harness | Laws | Where |
 |---|---|---|
 | `laws/sim.hirsel` | the twelve of §3.8 | fank |
-| `evaluator/laws.hirsel` | `forge_cannot_reach_argv` (a pipeline that tries is a compile diagnostic; oracle: the type rule); `admission_is_monotone` (adding an atom never turns `NeedsApproval` into `Admitted`); `untrusted_ceiling` (no `Untrusted` admission contains an atom outside the ceiling, over generated plans) | fank |
+| `evaluator/laws.hirsel` | `admission_is_monotone` (adding an atom never turns `NeedsApproval` into `Admitted`, and a `Member` plan grown by one atom needs approval for that atom); `untrusted_ceiling` (no `Untrusted` admission contains an atom outside the ceiling, over generated plans; oracle: the plan's fields); `needs_form_a_dag` | fank |
+| `evaluator/refused.sh` over `evaluator/pipelines/` | `forge_cannot_reach_argv` (a pipeline that puts event text into an argv, by argument, concatenation, field read or codec round trip, is a compile diagnostic under the named rule; oracle: the type rule; one accepted control). Checked with `hirsel check` until `compiler.evaluate` is in the pin, then through it. | fank |
 | `redact/laws.hirsel` | §5.4 | fank |
 | `logs/laws.hirsel` | `log_is_exact_prefix` at the table level, over arbitrary resend, overlap and gap sequences (oracle: the model byte string) | fank |
 | `broker/laws.hirsel` | `no_credential_off_route` (over generated requests and policies, an upstream model receives the credential only when host, method and path match; oracle: the policy evaluated by a separate naive matcher); `connect_refuses_private` | fank |
