@@ -553,10 +553,10 @@ v1 is **cold boot only**. No snapshots, no warm pool, no virtio-fs, no shared di
 |---|---|---|---|
 | `GET /v1/info` | — | `200 {"api":1,"vcpus":32,"mem_mib":128000,"firecracker":"<pinned version>","kvm":true}` | — |
 | `POST /v1/images` | `{"sha256":"<hex>","kind":"kernel"\|"rootfs","file":"<name in /var/lib/fank/incoming>"}` | `201 {"sha256":…,"bytes":n}`; `200` if present | `422 digest_mismatch`, `404 no_such_file` |
-| `PUT /v1/vms/{id}` | see below | `201` (created) or `200` (same body replayed) with the VM document | `409 conflict` (same id, different body), `410 gone` (id was destroyed), `422 unknown_image`, `507 no_capacity` |
+| `PUT /v1/vms/{id}` | see below | `201` (created) or `200` (same body replayed) with the VM document | `400 bad_request`, `409 conflict` (same id, different body), `410 gone` (id was destroyed), `422 unknown_image`, `507 no_capacity`, `500 create_failed` (every step undone) |
 | `GET /v1/vms/{id}` | — | `200` VM document | `404 unknown`, `410 gone` |
 | `GET /v1/vms` | — | `200 {"vms":[…]}` | — |
-| `DELETE /v1/vms/{id}` | — | `200 {"id":…,"state":"destroyed","wiped":true}` | none; see below |
+| `DELETE /v1/vms/{id}` | — | `200 {"id":…,"state":"destroyed","wiped":true}` | `400 bad_request` (malformed id); `500 teardown_incomplete`, see below |
 
 `id` is `[a-z0-9]{32}`, chosen by hostd: the same `key` as §4.3. It is the idempotency key.
 
@@ -582,13 +582,15 @@ What `PUT` does, in order, all or nothing (a failure undoes every step and leave
 2. Create the jail directory; hard-link the kernel and the rootfs into it read-only; create a sparse `scratch.ext4` of `scratch_mib` and format it.
 3. Create one TAP in its own /30 with NAT. Install one nftables table `fank_<id>`: forward from `guest_ip` only to the `egress` entries, drop and count everything else, drop guest-to-host except the gateway's broker port, drop guest-to-guest. The metadata address is reachable only as Firecracker's MMDS.
 4. Start `firecracker` under the jailer (chroot, cgroup v2 with the CPU and memory limits, uid drop, seccomp) with its API socket at `api_socket` inside the UnixRoot. State `prepared`: the process waits for configuration.
-5. Arm a kill timer at `deadline_unix_ms`.
+5. Arm a kill timer at `deadline_unix_ms`: write the VM record (request, network slot, deadline) and fsync it. This is the commit point; a VM without a record is debris of an interrupted create.
+
+The VM document's `state` is `prepared`, or `destroying` while a started teardown is unconfirmed.
 
 hostd then configures through the VM's own API socket (`connect_unix` + `http_client.attach` **[main]**): machine config, boot source (`vmlinux`, kernel arguments with the static guest address), drive `rootfs.ext4` read-only as root device, drive `scratch.ext4` read-write, the network interface on `tap` with `guest_mac`, MMDS V2 with the offer at `/fank/offer`, then `InstanceStart`. All paths are relative to the jail, so hostd can attach only what the daemon put there. The guest init mounts an overlay of scratch over the read-only base: this is the copy-on-write layer, with no device-mapper state on the host.
 
 `DELETE` is the **confirmed destroy and wipe**. It returns `200` only after: the cgroup is killed and empty; the TAP and the nftables table are gone; the jail directory with the scratch file is unlinked; a tombstone for `id` is written and fsynced. It is idempotent, and it is valid for an id that was never created: it writes the tombstone and answers `destroyed`, after which `PUT` of that id is `410 gone`. So after one `200`, no VM with that id exists or can exist. Any failure to confirm is `500 teardown_incomplete` with the remaining resource named; hostd retries and the slot stays `Destroying`.
 
-On start, the daemon lists its jail directories and destroys every VM past its deadline. hostd reconciles `GET /v1/vms` against its orders and deletes anything it does not own.
+On start, the daemon lists its jail directories and destroys every VM past its deadline; it removes every jail, TAP, table and cgroup that no record owns (without a tombstone, so hostd's retried `PUT` succeeds). It reaps deadlines every second and repeats the debris sweep every minute. hostd reconciles `GET /v1/vms` against its orders and deletes anything it does not own.
 
 **Guest image.** One rootfs and one kernel config, published with their sources and digests, used for Firecracker and (as a snapshot) for Boat. `dockerd` runs inside the guest when a step needs it.
 
