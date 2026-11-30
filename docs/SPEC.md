@@ -611,8 +611,8 @@ type BrokerPolicy { routes: List[(SlotName, Route)], raw: List[SlotName], egress
 
 | # | Request | Decision | Action |
 |---|---|---|---|
-| 1 | `CONNECT host:port` | `(host, port)` matches an `egress` entry (exact or `*.suffix`); the resolved address is not loopback, link-local, private or metadata | Tunnel bytes. No credential, no inspection. |
-| 2 | any method `/slot/<name>/<path>` | Route exists; method in `methods`; path matches a `paths` prefix; body ≤ 1 GiB | Forward to `https://<route.host>/<path>`. Drop inbound `Authorization`, `Cookie`, `Proxy-*`. Attach the credential. Do not follow redirects; return them. Stream the response through the scrubber for that secret. |
+| 1 | `CONNECT host:port` | `(host, port)` matches an `egress` entry (exact or `*.suffix`, which needs at least one label before the suffix); the name resolves to at least one address and **every** resolved address is `net.class` `Public` (an IPv4-mapped or NAT64 `64:ff9b::/96` address is classified by its embedded IPv4), so no loopback, link-local, private or metadata address; the broker's own `Connect` grant carries the `public` reach (NET-18) as well | Tunnel bytes. No credential, no inspection. |
+| 2 | any method `/slot/<name>/<path>` | Route exists; method in `methods`; path matches a `paths` prefix at a segment boundary (`/a/b` admits `/a/b` and `/a/b/c`, not `/a/bc`; a prefix ending in `/` admits everything below it); a path with a `.` or `..` segment, a backslash, or a percent-encoded `.`, `/` or `\` is refused first, so the upstream cannot read it as another path; body ≤ 1 GiB | Forward to `https://<route.host>/<path>`. Drop inbound `Authorization`, `Cookie`, `Proxy-*`. Attach the credential. Do not follow redirects; return them. Stream the response through the scrubber for that secret. |
 | 3 | `GET\|HEAD /cas/sha256/<hex>` | digest's scope in `cas_read` | Ranged read from the bucket. |
 | 4 | `PUT /cas/sha256/<hex>` (`Content-Length` required, ≤ 5 GiB) | within `cas_quota_bytes` | Stream to the bucket by multipart, hashing; `201`, or `200` if present, `422 digest_mismatch`, `413 quota`. |
 | 5 | `GET /raw/<name>` | `name` in `raw` | Return the secret value. Only `Trusted` packs on `Firecracker` or `Host` (ruled, Sam 2026-12-01); a Boat pack's policy never has a `raw` entry. |
@@ -625,7 +625,7 @@ Everything else is `403 {"refused":"no_route"}` and is logged to the attempt's d
 | `Inject` | Attached as |
 |---|---|
 | `Bearer` | `Authorization: Bearer <secret>` |
-| `Basic(user)` | `Authorization: Basic base64(user:<secret>)` via `secret.derive_digest`-style sealed derivation |
+| `Basic(user)` | `Authorization: Basic <secret>`, where the set-secret handler (the only code that sees the plaintext) seals `base64(user ":" password)` as the stored value; Hirsel has no sealed Base64 derivation, and none is needed |
 | `Header(name)` | `<name>: <secret>` |
 | `SigV4(region, service)` | `std.sigv4` header signing with the sealed key |
 

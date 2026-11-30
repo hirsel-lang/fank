@@ -1,0 +1,401 @@
+// Laws of the egress secret broker (docs/SPEC.md §4.5, §8.2).
+// ---- no_credential_off_route ------------------------------------------------------------------
+/// The `i`th (modulo) of the `|`-separated choices.
+fn pick(choices: String, i: u64) -> String {
+    let mut parts: List[String] = list.new()
+    let mut cur = string.new()
+    for c in string.as_bytes(choices) {
+        if c == b'|' {
+            list.push(mut parts, take cur)
+            cur = string.new()
+        } else {
+            let mut byte: Bytes = list.new()
+            list.push(mut byte, c)
+            string.push(mut cur, result.unwrap(string.from_utf8(take byte)))
+        }
+    }
+    list.push(mut parts, take cur)
+    string.from(parts[i % list.len(parts)])
+}
+
+fn method_of(i: u64) -> plan.Method {
+    match i % 6 {
+        0 => Get,
+        1 => Head,
+        2 => Post,
+        3 => Put,
+        4 => Patch,
+        _ => Delete,
+    }
+}
+
+fn inject_of(i: u64) -> plan.Inject {
+    match i % 4 {
+        0 => Bearer,
+        1 => Basic("x-access-token"),
+        2 => Header("X-Api-Key"),
+        _ => SigV4("auto", "s3"),
+    }
+}
+
+type Probe {
+    policy: iface.BrokerPolicy,
+    verb: String,
+    target: String,
+    length: Option[u64]
+}
+
+fn draw_policy(mut s: std.prop.Source) -> iface.BrokerPolicy {
+    let mut routes: List[iface.SlotRoute] = list.new()
+    for slot in["a", "b", "c"] {
+        if std.prop.below(mut s, 4) == 0 {
+            continue
+        }
+        let mut methods: List[plan.Method] = list.new()
+        for i in 0u64 .. 6 {
+            if std.prop.below(mut s, 3) != 0 {
+                list.push(mut methods, method_of(i))
+            }
+        }
+        let mut paths: List[String] = list.new()
+        for i in 0u64 .. 6 {
+            if std.prop.below(mut s, 2) == 0 {
+                list.push(mut paths, pick("/|/a|/a/|/a/b|/x|/a/b/", i))
+            }
+        }
+        let host = pick("h1.example|h2.example", std.prop.below(mut s, 2))
+        let inject = inject_of(std.prop.below(mut s, 4))
+        list.push(mut routes, iface.SlotRoute(slot: string.from(slot), route: plan.Route(
+            host: take host, methods: take methods, paths: take paths, inject)))
+    }
+    iface.BrokerPolicy(routes: take routes, raw: list.new(), egress: list.new(),
+        cas_read: list.new(), cas_write: OwnRef("main"), cas_quota_bytes: 0, oidc: None)
+}
+
+fn draw_probe(mut s: std.prop.Source) -> Probe {
+    let policy = draw_policy(mut s)
+    let verb = pick("GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS", std.prop.below(mut s, 7))
+    let mut target = string.from("/slot/")
+    string.push(mut target, pick("a|b|c|", std.prop.below(mut s, 4)))
+    let segments = 1 + std.prop.below(mut s, 3)
+    for _ in 0u64 .. segments {
+        string.push(mut target, "/")
+        string.push(mut target, pick("a|b|x||.|..|%2e%2E|a%2Fb|a%5cb|a\\b|ab|.a|a|b|a|b",
+            std.prop.below(mut s, 16)))
+    }
+    if std.prop.below(mut s, 4) == 0 {
+        string.push(mut target, "?q=/a/../x")
+    }
+    let length: Option[u64] = match std.prop.below(mut s, 4) {
+        0 => None,
+        1 => Some(SLOT_BODY_MAX + 1),
+        _ => Some(std.prop.below(mut s, 1000)),
+    }
+    Probe(policy: take policy, verb: take verb, target: take target, length)
+}
+
+fn probe_gen() -> std.prop.Gen[Probe] {
+    std.prop.make(fn(mut s: std.prop.Source) -> Probe {
+        draw_probe(mut s)
+    }, fn(p: Probe, mut out: String) {
+        string.push(mut out, "\(p.verb) \(p.target) routes:")
+        for r in p.policy.routes {
+            string.push(mut out, " \(r.slot)@\(r.route.host)[")
+            for m in r.route.methods {
+                string.push(mut out, " \(method_name(m))")
+            }
+            string.push(mut out, " |")
+            for x in r.route.paths {
+                string.push(mut out, " \(x)")
+            }
+            string.push(mut out, " ]")
+        }
+    })
+}
+
+// The separate matcher: splits on `/` and compares segment lists, where `decide` scans bytes.
+fn naive_verb(m: plan.Method) -> String {
+    match m {
+        Get => "GET",
+        Head => "HEAD",
+        Post => "POST",
+        Put => "PUT",
+        Patch => "PATCH",
+        Delete => "DELETE",
+    }
+}
+
+fn split_path(path: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut cur = string.new()
+    let b = string.as_bytes(path)
+    for i in 1u64 .. list.len(b) {
+        if b[i] == b'/' {
+            list.push(mut out, take cur)
+            cur = string.new()
+        } else {
+            let mut byte: Bytes = list.new()
+            list.push(mut byte, b[i])
+            string.push(mut cur, result.unwrap(string.from_utf8(take byte)))
+        }
+    }
+    list.push(mut out, take cur)
+    out
+}
+
+fn naive_segment_ok(seg: String) -> bool {
+    let low = string.to_lower(seg)
+    !(seg == "." || seg == ".." || std.string.contains(seg, "\\") || std.string.contains(low,
+        "%2e") || std.string.contains(low, "%2f") || std.string.contains(low, "%5c"))
+}
+
+fn naive_path(prefixes: List[String], target: String) -> bool {
+    let path = match string.split_once(target, "?") {
+        Some((p, _)) => string.from(p),
+        None => string.from(target),
+    }
+    let segs = split_path(path)
+    for seg in segs {
+        if !naive_segment_ok(seg) {
+            return false
+        }
+    }
+    for p in prefixes {
+        let ps = split_path(p)
+        let k = list.len(ps)
+        if list.len(segs) < k {
+            continue
+        }
+        let open_end = string.ends_with(p, "/")
+        let mut same = true
+        for i in 0u64 .. k {
+            if open_end && i == k - 1 {
+                continue
+            }
+            same = same && segs[i] == ps[i]
+        }
+        if same {
+            return true
+        }
+    }
+    false
+}
+
+/// What the policy allows, by the separate matcher: the route's host and upstream target.
+fn naive(p: Probe) -> Option[(String, String)] {
+    let Some(rest) = string.strip_prefix(p.target, "/slot/") else {
+        return None
+    }
+    let (name, path) = match string.split_once(rest, "/") {
+        Some((n, tail)) => (string.from(n), "/\(tail)"),
+        None => (string.from(rest), string.from("/")),
+    }
+    if let Some(n) = p.length {
+        if n > SLOT_BODY_MAX {
+            return None
+        }
+    }
+    for r in p.policy.routes {
+        if r.slot != name {
+            continue
+        }
+        let mut verb_ok = false
+        for m in r.route.methods {
+            verb_ok = verb_ok || naive_verb(m) == p.verb
+        }
+        if verb_ok && naive_path(r.route.paths, path) {
+            return Some((string.from(r.route.host), take path))
+        }
+        return None
+    }
+    None
+}
+
+fn seal_for(host: String) -> Secret {
+    let mut b: Bytes = list.new()
+    list.append(mut b, string.as_bytes("s3cr3t-value"))
+    match secret.seal(take b, "tls_send(\(host))") {
+        Ok(take s) => take s,
+        Error(_) => fail("seal refused a tls_send key"),
+    }
+}
+
+fn guest_fields() -> List[(String, Bytes)] {
+    let mut fs: List[(String, Bytes)] = list.new()
+    list.push(mut fs, ("Authorization", string.into_bytes("Bearer pack-token")))
+    list.push(mut fs, ("Cookie", string.into_bytes("session=guest")))
+    list.push(mut fs, ("x-api-key", string.into_bytes("guest-chosen")))
+    list.push(mut fs, ("Accept", string.into_bytes("*/*")))
+    fs
+}
+
+// Over generated policies and guest requests, the upstream model (the request `upstream`
+// builds) carries the credential exactly when the separate matcher allows the route's host,
+// method and path, and then to that host and path only; the guest's own credential fields
+// never pass. Catches a prefix match off a segment boundary, a dot segment or encoded slash
+// that escapes a prefix, a method check skipped, and a guest `Authorization` forwarded.
+@test
+fn no_credential_off_route() -> Result[(), ()] {
+    std.prop.check(std.prop.Config(seed: 1, cases: 3000, max_choices: 4096, max_rejects: 1000,
+        max_shrinks: 1000, gen_steps: 1000000, case_steps: 10000000, case_bytes: 262144,
+        sim_seed: None, replay: None), probe_gen(), fn(p: Probe) -> Result[(), String] {
+        let expect = naive(p)
+        match decide(p.policy, p.verb, p.target, p.length, 0) {
+            Inject(f) => {
+                let Some((host, path)) = expect else {
+                    return Error("injected a route the policy does not allow")
+                }
+                if f.host != host || f.target != path {
+                    return Error("injected to another host or path")
+                }
+                let req = upstream(f, guest_fields(), seal_for(f.host), Fixed(0))
+                if req.target != path || req.method != p.verb {
+                    return Error("upstream target or method differs from the request")
+                }
+                let mut protected = 0u64
+                for h in req.headers {
+                    match h.value {
+                        Protected(_, _) => {
+                            protected += 1
+                        },
+                        Public(_) => {
+                            let low = string.to_lower(h.name)
+                            if low == "authorization" || low == "cookie" {
+                                return Error("forwarded a guest credential field")
+                            }
+                            if let Header(own) = f.inject {
+                                if string.eq_ignore_case(h.name, own) {
+                                    return Error("forwarded a guest value for the injected field")
+                                }
+                            }
+                        },
+                    }
+                }
+                let want: u64 = match f.inject {
+                    SigV4(_, _) => 0,
+                    _ => 1,
+                }
+                if protected != want {
+                    return Error("credential attached a wrong number of times")
+                }
+                Ok(())
+            },
+            _ => match expect {
+                Some(_) => Error("refused a request the policy allows"),
+                None => Ok(()),
+            },
+        }
+    })
+}
+
+// ---- connect_refuses_private ------------------------------------------------------------------
+fn addr_of(text: String) -> Ip {
+    match std.net.parse_ip(text) {
+        Ok(a) => a,
+        Error(_) => fail("bad address literal in the law"),
+    }
+}
+
+fn admits(texts: List[String]) -> bool {
+    let mut ips: List[Ip] = list.new()
+    for t in texts {
+        list.push(mut ips, addr_of(t))
+    }
+    connect_admits(ips)
+}
+
+fn one(t: String) -> List[String] {
+    let mut l: List[String] = list.new()
+    list.push(mut l, string.from(t))
+    l
+}
+
+// Oracle: the IANA special-purpose address registries (RFC 6890 and successors), classified
+// by hand, plus the cloud metadata addresses. Catches a tunnel to loopback, a private
+// network, link-local metadata, or one of them reached through an IPv4-mapped or NAT64 IPv6
+// spelling, and a name that resolves to one public and one private address.
+@test
+fn connect_refuses_private() -> Result[(), ()] {
+    for t in["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+        "169.254.169.254", "100.64.0.1", "0.0.0.0", "255.255.255.255", "224.0.0.1", "::1", "::",
+        "fe80::1", "fc00::1", "fd00:ec2::254", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+        "::ffff:10.0.0.1", "64:ff9b::a00:1", "64:ff9b::7f00:1"] {
+        if admits(one(t)) {
+            fail("admitted a non-public address: \(t)")
+        }
+    }
+    for t in["8.8.8.8", "140.82.112.3", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8",
+        "64:ff9b::808:808"] {
+        if !admits(one(t)) {
+            fail("refused a public address: \(t)")
+        }
+    }
+    let mut mixed: List[String] = list.new()
+    list.push(mut mixed, "8.8.8.8")
+    list.push(mut mixed, "169.254.169.254")
+    if admits(mixed) {
+        fail("admitted a name with one private answer")
+    }
+    if admits(list.new()) {
+        fail("admitted a name with no answer")
+    }
+    let mut egress: List[plan.Dest] = list.new()
+    list.push(mut egress, plan.Dest(host: "*.example.com", port: 443))
+    list.push(mut egress, plan.Dest(host: "registry.npmjs.org", port: 443))
+    let policy = iface.BrokerPolicy(routes: list.new(), raw: list.new(), egress: take egress,
+        cas_read: list.new(), cas_write: OwnRef("main"), cas_quota_bytes: 0, oidc: None)
+    for (t, ok) in[("a.example.com:443", true), ("A.Example.COM:443", true), ("example.com:443",
+        false), ("evilexample.com:443", false), ("a.example.com:80", false), (
+        "registry.npmjs.org:443", true), ("registry.npmjs.org.evil.io:443", false), ("[::1]:443",
+        false)] {
+        let tunnel = match decide(policy, "CONNECT", t, None, 0) {
+            Tunnel(_, _) => true,
+            _ => false,
+        }
+        if tunnel != ok {
+            fail("CONNECT egress match wrong for \(t)")
+        }
+    }
+    Ok(())
+}
+
+// ---- content-addressed store ------------------------------------------------------------------
+// Oracle: FIPS 180-4's SHA-256("abc"), and the quota arithmetic by hand. Catches a CAS read
+// that serves a blob whose bytes are not its name, and an off-by-one or overflow in the quota.
+@test
+fn cas_verifies_reads_and_bounds_writes() -> Result[(), ()] {
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let mut good = cas_check(abc)
+    cas_add(mut good, string.into_bytes("a"))
+    cas_add(mut good, string.into_bytes("bc"))
+    if !cas_ok(good) {
+        fail("refused a blob whose bytes hash to its name")
+    }
+    let mut bad = cas_check(abc)
+    cas_add(mut bad, string.into_bytes("abd"))
+    if cas_ok(bad) {
+        fail("served a blob whose bytes do not hash to its name")
+    }
+    let mut reads: List[iface.Scope] = list.new()
+    let own: iface.Scope = OwnRef("main")
+    list.push(mut reads, take own)
+    let policy = iface.BrokerPolicy(routes: list.new(), raw: list.new(), egress: list.new(),
+        cas_read: take reads, cas_write: OwnRef("main"), cas_quota_bytes: 100, oidc: None)
+    let put = "/cas/sha256/\(abc)"
+    if let CasWrite(_, _) = decide(policy, "PUT", put, Some(40), 60) {} else {
+        fail("refused an upload that exactly fills the quota")
+    }
+    if let Refuse(Quota) = decide(policy, "PUT", put, Some(41), 60) {} else {
+        fail("admitted an upload one byte over the quota")
+    }
+    if let Refuse(Quota) = decide(policy, "PUT", put, Some(18446744073709551615), 0) {} else {
+        if let Refuse(TooLarge) = decide(policy, "PUT", put, Some(18446744073709551615),
+            0) {} else {
+            fail("admitted an upload of 2^64 - 1 bytes")
+        }
+    }
+    if let Refuse(LengthRequired) = decide(policy, "PUT", put, None, 0) {} else {
+        fail("admitted an upload without Content-Length")
+    }
+    Ok(())
+}

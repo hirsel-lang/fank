@@ -1,2 +1,480 @@
-// fank-broker: host-side egress secret broker (SPEC §4.5).
-// Lane 10006 fills this module.
+// fank-broker: the host-side egress secret broker (docs/SPEC.md §4.5).
+//
+// This module is the broker's decision core: a pure function from a pack's `BrokerPolicy` and
+// one guest request to what the broker does with it, the upstream request it sends for an
+// injected route, the CONNECT address check, the content-addressed store's keys, and the
+// digest check every CAS read passes through. The serving entry verifies the pack token,
+// looks the policy up in its `leases` subscription, and performs the decision.
+// ---- Decisions ------------------------------------------------------------------------------
+/// An injected route's upstream call: always to the route's own host, with the guest's
+/// method and the path it asked for.
+pub type Forward {
+    slot: String,
+    host: String,
+    method: plan.Method,
+    target: String,
+    inject: plan.Inject
+}
+
+/// Why a request is refused, as the `refused` field of the `403`/`4xx` JSON body.
+pub type Refusal = NoRoute | BadTarget | TooLarge | LengthRequired | Quota
+
+pub type Decision = Tunnel(String, u16) | Inject(Forward) | CasRead(String) | CasWrite(String, u64)
+    | Raw(String) | Oidc(String) | Refuse(Refusal)
+
+/// Body bound of an injected route (§4.5 row 2).
+pub const SLOT_BODY_MAX: u64 = 1073741824
+
+/// Body bound of a CAS upload (§4.5 row 4).
+pub const CAS_BODY_MAX: u64 = 5368709120
+
+pub fn status(r: Refusal) -> u16 {
+    match r {
+        NoRoute => 403,
+        BadTarget => 400,
+        TooLarge => 413,
+        LengthRequired => 411,
+        Quota => 413,
+    }
+}
+
+pub fn refusal_name(r: Refusal) -> String {
+    match r {
+        NoRoute => "no_route",
+        BadTarget => "bad_target",
+        TooLarge => "too_large",
+        LengthRequired => "length_required",
+        Quota => "quota",
+    }
+}
+
+pub fn method(m: String) -> Option[plan.Method] {
+    if m == "GET" {
+        Some(Get)
+    } else if m == "HEAD" {
+        Some(Head)
+    } else if m == "POST" {
+        Some(Post)
+    } else if m == "PUT" {
+        Some(Put)
+    } else if m == "PATCH" {
+        Some(Patch)
+    } else if m == "DELETE" {
+        Some(Delete)
+    } else {
+        None
+    }
+}
+
+pub fn method_name(m: plan.Method) -> String {
+    match m {
+        Get => "GET",
+        Head => "HEAD",
+        Post => "POST",
+        Put => "PUT",
+        Patch => "PATCH",
+        Delete => "DELETE",
+    }
+}
+
+fn same_method(a: plan.Method, b: plan.Method) -> bool {
+    method_name(a) == method_name(b)
+}
+
+/// Decides one guest request. `length` is its `Content-Length`, `None` when chunked;
+/// `cas_used` is the bytes this pack has already stored.
+pub fn decide(p: iface.BrokerPolicy, verb: String, target: String, length: Option[u64],
+    cas_used: u64) -> Decision {
+    if verb == "CONNECT" {
+        return match connect_target(target) {
+            Some((host, port)) => if egress_allows(p.egress, host, port) {
+                Tunnel(take host, port)
+            } else {
+                Refuse(NoRoute)
+            },
+            None => Refuse(BadTarget),
+        }
+    }
+    let Some(m) = method(verb) else {
+        return Refuse(NoRoute)
+    }
+    if let Some(rest) = string.strip_prefix(target, "/slot/") {
+        return decide_slot(p, m, rest, length)
+    }
+    if let Some(hex) = string.strip_prefix(target, "/cas/sha256/") {
+        if !digest_hex(hex) {
+            return Refuse(BadTarget)
+        }
+        return match m {
+            Get => cas_read(p, hex),
+            Head => cas_read(p, hex),
+            Put => match length {
+                None => Refuse(LengthRequired),
+                Some(n) => if n > CAS_BODY_MAX {
+                    Refuse(TooLarge)
+                } else if n > p.cas_quota_bytes || cas_used > p.cas_quota_bytes - n {
+                    Refuse(Quota)
+                } else {
+                    CasWrite(string.from(hex), n)
+                },
+            },
+            _ => Refuse(NoRoute),
+        }
+    }
+    if let Some(name) = string.strip_prefix(target, "/raw/") {
+        if let Get = m {
+            for r in p.raw {
+                if r == name {
+                    return Raw(string.from(name))
+                }
+            }
+        }
+        return Refuse(NoRoute)
+    }
+    if target == "/oidc/token" {
+        if let Post = m {
+            if let Some(aud) = p.oidc {
+                return Oidc(string.from(aud))
+            }
+        }
+        return Refuse(NoRoute)
+    }
+    Refuse(NoRoute)
+}
+
+fn cas_read(p: iface.BrokerPolicy, hex: String) -> Decision {
+    if list.len(p.cas_read) == 0 {
+        Refuse(NoRoute)
+    } else {
+        CasRead(string.from(hex))
+    }
+}
+
+fn decide_slot(p: iface.BrokerPolicy, m: plan.Method, rest: String, length: Option[u64]) ->
+    Decision {
+    let (name, path) = match string.split_once(rest, "/") {
+        Some((n, tail)) => (string.from(n), "/\(tail)"),
+        None => (string.from(rest), string.from("/")),
+    }
+    if string.byte_len(name) == 0 {
+        return Refuse(BadTarget)
+    }
+    for sr in p.routes {
+        if sr.slot != name {
+            continue
+        }
+        let r = sr.route
+        let mut allowed = false
+        for x in r.methods {
+            allowed = allowed || same_method(x, m)
+        }
+        if !allowed || !path_allowed(r.paths, path) {
+            return Refuse(NoRoute)
+        }
+        if let Some(n) = length {
+            if n > SLOT_BODY_MAX {
+                return Refuse(TooLarge)
+            }
+        }
+        return Inject(Forward(slot: take name, host: string.from(r.host), method: m,
+            target: take path, inject: clone(r.inject)))
+    }
+    Refuse(NoRoute)
+}
+
+// ---- Path rule ------------------------------------------------------------------------------
+fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// A path the upstream might read differently from the broker is refused before any prefix
+/// test: a dot segment, a backslash, or a percent-encoded `.`, `/` or `\`.
+fn ambiguous(path: String) -> bool {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    let mut i = 0u64
+    while i < n {
+        let c = b[i]
+        if c == b'\\' {
+            return true
+        }
+        if c == b'%' && i + 2 < n {
+            let h = b[i + 1]
+            let l = lower(b[i + 2])
+            if h == b'2' && (l == b'e' || l == b'f') || h == b'5' && l == b'c' {
+                return true
+            }
+        }
+        if c == b'.' && (i == 0 || b[i - 1] == b'/') {
+            let next = if i + 1 < n {
+                b[i + 1]
+            } else {
+                b'/'
+            }
+            if next == b'/' {
+                return true
+            }
+            if next == b'.' {
+                let after = if i + 2 < n {
+                    b[i + 2]
+                } else {
+                    b'/'
+                }
+                if after == b'/' {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The path part of an origin-form target, without its query.
+fn path_part(target: String) -> View[String] in target {
+    match string.split_once(target, "?") {
+        Some((p, _)) => p,
+        None => view target,
+    }
+}
+
+/// Whether `target` falls under one of a route's path prefixes. A prefix matches the same
+/// path, or a longer one at a segment boundary: `/a/b` admits `/a/b` and `/a/b/c`, not `/a/bc`;
+/// `/a/` admits everything below `/a/`.
+pub fn path_allowed(prefixes: List[String], target: String) -> bool {
+    let path = path_part(target)
+    if !string.starts_with(path, "/") || ambiguous(path) {
+        return false
+    }
+    for p in prefixes {
+        if path == p {
+            return true
+        }
+        if string.starts_with(path, p) {
+            if string.ends_with(p, "/") {
+                return true
+            }
+            if string.as_bytes(path)[string.byte_len(p)] == b'/' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---- CONNECT --------------------------------------------------------------------------------
+/// `host:port` or `[v6]:port`, lowercased host.
+pub fn connect_target(target: String) -> Option[(String, u16)] {
+    let (host, port) = if let Some(rest) = string.strip_prefix(target, "[") {
+        let Some((h, tail)) = string.split_once(rest, "]:") else {
+            return None
+        }
+        (h, tail)
+    } else {
+        let Some((h, tail)) = string.rsplit_once(target, ":") else {
+            return None
+        }
+        (h, tail)
+    }
+    if string.byte_len(host) == 0 {
+        return None
+    }
+    let Ok(n) = std.int.parse_uint(port, 10) else {
+        return None
+    }
+    let Some(p) = (int.try_narrow(n) : Option[u16]) else {
+        return None
+    }
+    if p == 0 {
+        return None
+    }
+    Some((string.to_lower(host), p))
+}
+
+/// An `egress` entry admits `host` when its port matches and its host is the same name, or is
+/// `*.suffix` and `host` ends with `.suffix` with at least one label before it.
+pub fn egress_allows(egress: List[plan.Dest], host: String, port: u16) -> bool {
+    for d in egress {
+        if d.port != port {
+            continue
+        }
+        let pattern = string.to_lower(d.host)
+        if let Some(suffix) = string.strip_prefix(pattern, "*.") {
+            let dotted = ".\(suffix)"
+            if string.ends_with(host, dotted) && string.byte_len(host) > string.byte_len(dotted) {
+                return true
+            }
+        } else if pattern == host {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the broker may open a tunnel to these resolved addresses: at least one, and every
+/// one public. One private answer refuses the lot, so a name that resolves to both a public
+/// and a metadata address cannot be raced. The broker's own `Net` grant carries the `public`
+/// reach as well (NET-18), so the runtime refuses the same connects below this check.
+pub fn connect_admits(resolved: List[Ip]) -> bool {
+    if list.len(resolved) == 0 {
+        return false
+    }
+    for ip in resolved {
+        if !public(ip) {
+            return false
+        }
+    }
+    true
+}
+
+fn public(ip: Ip) -> bool {
+    match ip {
+        V6(0, 0, 0, 0, 0, 0xffff, hi, lo) => public(embedded(hi, lo)),
+        V6(0x64, 0xff9b, 0, 0, 0, 0, hi, lo) => public(embedded(hi, lo)),
+        _ => match net.class(ip) {
+            Public => true,
+            _ => false,
+        },
+    }
+}
+
+fn embedded(hi: u16, lo: u16) -> Ip {
+    V4(int.narrow(hi >> 8), int.narrow(hi & 0xff), int.narrow(lo >> 8), int.narrow(lo & 0xff))
+}
+
+// ---- Upstream request -----------------------------------------------------------------------
+fn header_is(name: String, other: String) -> bool {
+    string.eq_ignore_case(name, other)
+}
+
+/// Inbound fields the broker never forwards: the guest's own credentials and proxy fields,
+/// hop-by-hop fields, and the field an injection writes.
+fn dropped(name: String, inject: plan.Inject) -> bool {
+    let lowered = string.to_lower(name)
+    if string.starts_with(lowered, "proxy-") {
+        return true
+    }
+    for h in["authorization", "cookie", "host", "connection", "keep-alive", "te", "trailer",
+        "transfer-encoding", "upgrade"] {
+        if lowered == h {
+            return true
+        }
+    }
+    if let Header(own) = inject {
+        return header_is(name, own)
+    }
+    false
+}
+
+/// The upstream request of an injected route. `credential` is the slot's secret, unwrapped
+/// with `uses = "tls_send(<route host>)"`, so the runtime sends it on TLS to that host only.
+/// A `Basic(user)` secret is stored sealed as `base64(user ":" password)` by the set-secret
+/// handler, the only place that sees the plaintext. `SigV4` requests leave here unsigned; the
+/// entry signs them with `std.sigv4` over the sealed key.
+pub fn upstream(f: Forward, inbound: List[(String, Bytes)], credential: Secret,
+    take body: std.http_client.RequestBody) -> std.http_client.Request {
+    let mut headers: List[std.http_client.Header] = list.new()
+    for (name, value) in inbound {
+        if dropped(name, f.inject) {
+            continue
+        }
+        let mut v: Bytes = list.new()
+        list.append(mut v, value)
+        list.push(mut headers, std.http_client.Header(name: string.from(name), value: Public(
+            take v)))
+    }
+    match f.inject {
+        Bearer => list.push(mut headers, std.http_client.Header(name: "Authorization",
+            value: Protected(string.into_bytes("Bearer "), secret.share(credential)))),
+        Basic(_) => list.push(mut headers, std.http_client.Header(name: "Authorization",
+            value: Protected(string.into_bytes("Basic "), secret.share(credential)))),
+        Header(field) => list.push(mut headers, std.http_client.Header(name: string.from(field),
+            value: Protected(list.new(), secret.share(credential)))),
+        SigV4(_, _) => {},
+    }
+    std.http_client.Request(method: method_name(f.method), target: string.from(f.target),
+        headers: take headers, body: take body)
+}
+
+// ---- Pack token -----------------------------------------------------------------------------
+/// The pack token: `Authorization: Bearer <token>`, or the password of `Basic` (git).
+pub fn pack_token(inbound: List[(String, Bytes)]) -> Option[String] {
+    for (name, value) in inbound {
+        if !header_is(name, "authorization") {
+            continue
+        }
+        let Some(text) = string.view_utf8(value) else {
+            return None
+        }
+        if let Some(t) = string.strip_prefix(text, "Bearer ") {
+            return Some(string.from(t))
+        }
+        if let Some(b64) = string.strip_prefix(text, "Basic ") {
+            let Some(take raw) = std.base64.decode(string.as_bytes(b64)) else {
+                return None
+            }
+            let Ok(take pair) = string.from_utf8(take raw) else {
+                return None
+            }
+            let Some((_, password)) = string.split_once(pair, ":") else {
+                return None
+            }
+            return Some(string.from(password))
+        }
+        return None
+    }
+    None
+}
+
+// ---- Content-addressed store ----------------------------------------------------------------
+fn digest_hex(hex: String) -> bool {
+    if string.byte_len(hex) != 64 {
+        return false
+    }
+    for b in string.as_bytes(hex) {
+        if !(int.is_ascii_digit(b) || b >= b'a' && b <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+/// The bucket key of a blob (§4.5 bucket layout). Each prefix has one writer.
+pub fn cas_key(repo: String, scope: iface.Scope, hex: String) -> String {
+    let fan = string.slice(hex, 0, 2)
+    match scope {
+        Shared => "fank/shared/cas/sha256/\(fan)/\(hex)",
+        _ => "fank/r/\(repo)/cas/sha256/\(fan)/\(hex)",
+    }
+}
+
+/// Hashes a CAS body as it streams. A read sends every chunk through `cas_add` and ends the
+/// response only when `cas_ok` holds; otherwise it resets the connection, so the guest sees
+/// a short body, never a complete wrong one.
+pub type CasCheck {
+    want: String,
+    state: std.sha256.Sha256,
+    seen: u64
+}
+
+pub fn cas_check(hex: String) -> CasCheck {
+    CasCheck(want: string.from(hex), state: std.sha256.start(), seen: 0)
+}
+
+pub fn cas_add(mut c: CasCheck, chunk: Bytes) {
+    std.sha256.add(mut c.state, chunk, 0, list.len(chunk))
+    c.seen += list.len(chunk)
+}
+
+pub fn cas_ok(c: CasCheck) -> bool {
+    let sum = std.sha256.finish(c.state)
+    let mut raw: Bytes = list.new()
+    for i in 0u64 .. 32 {
+        list.push(mut raw, sum[i])
+    }
+    std.hex.encode(raw) == c.want
+}

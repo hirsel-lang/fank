@@ -1,5 +1,4 @@
 // Laws of the signed webhook intake (docs/SPEC.md §3.3, §8.2).
-
 fn key_of(text: String) -> Secret {
     let mut b: Bytes = list.new()
     list.append(mut b, string.as_bytes(text))
@@ -35,7 +34,8 @@ fn github_signature_vector() -> Result[(), ()] {
     if signed(key, headers(good, "d1"), bytes_of("Hello, World?")) {
         fail("accepted the signature over a different body")
     }
-    if signed(key_of("It's a Secret to Everybodx"), headers(good, "d1"), bytes_of("Hello, World!")) {
+    if signed(key_of("It's a Secret to Everybodx"), headers(good, "d1"), bytes_of(
+        "Hello, World!")) {
         fail("accepted the signature under a different key")
     }
     if signed(key, headers("757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
@@ -196,10 +196,10 @@ fn pull_request_maps_head_base_and_fork() -> Result[(), ()] {
     if let Synchronize = p.action {} else {
         fail("synchronize mapped to another action")
     }
-    if p.same_repo || p.number != 12 ||
-        plan.sha_hex(p.head) != "1111111111111111111111111111111111111111" ||
-        plan.sha_hex(p.base) != "2222222222222222222222222222222222222222" ||
-        !plan.forge_eq(p.base_ref, "main") || !plan.forge_eq(p.author, "mallory") {
+    if p.same_repo || p.number != 12 || plan.sha_hex(p.head) !=
+        "1111111111111111111111111111111111111111" || plan.sha_hex(p.base) !=
+        "2222222222222222222222222222222222222222" || !plan.forge_eq(p.base_ref, "main") ||
+        !plan.forge_eq(p.author, "mallory") {
         fail("pull_request fields mapped wrong")
     }
     let own = signed_intake(

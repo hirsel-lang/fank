@@ -3,7 +3,6 @@
 // Forgejo share, mapped into one `iface.ForgeEvent`. `intake` is a pure function of the
 // request; `FleetDirectory`'s keyed `POST /hooks/<repo id>` operation calls it and writes the
 // `deliveries` row only for `Event` and `Ignored`.
-
 /// One request header as received: the name in any case, the raw value bytes.
 pub type Field {
     name: String,
@@ -41,7 +40,7 @@ fn field(fields: List[Field], name: String) -> Option[View[Bytes]] in fields {
 /// The delivery id: the first of `X-GitHub-Delivery`, `X-Gitea-Delivery` and
 /// `X-Forgejo-Delivery` that is present, nonempty and at most `DELIVERY_MAX` bytes.
 pub fn delivery(fields: List[Field]) -> Option[Bytes] {
-    for name in ["X-GitHub-Delivery", "X-Gitea-Delivery", "X-Forgejo-Delivery"] {
+    for name in["X-GitHub-Delivery", "X-Gitea-Delivery", "X-Forgejo-Delivery"] {
         if let Some(v) = field(fields, name) {
             let n = list.len(v)
             if n == 0 || n > DELIVERY_MAX {
@@ -92,7 +91,8 @@ pub fn intake(key: Secret, fields: List[Field], body: Bytes, received_ms: u64) -
         return Malformed(take id)
     }
     match parse(text) {
-        Parsed(take b) => Event(iface.ForgeEvent(key: Delivery(take id), received_ms, body: take b)),
+        Parsed(take b) => Event(iface.ForgeEvent(key: Delivery(take id), received_ms,
+            body: take b)),
         Other => Ignored(take id),
         Bad => Malformed(take id),
     }
