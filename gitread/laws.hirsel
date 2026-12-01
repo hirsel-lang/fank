@@ -329,3 +329,62 @@ fn requests_match_accepted_bytes() -> Result[(), ()] {
     }
     Ok(())
 }
+
+// Oracle: the same github.com capture of octocat/Hello-World, and `git`'s own view of it: the
+// commit `master` names, its author, and the README blob, whose 13 bytes hash to its object id.
+// The remote answers exactly the three request bodies github.com accepted and nothing else.
+// Catches a read that never asks for the blob or asks for it with the commits' shallow filter,
+// that reads the file from another tree, that fetches without resolving the ref, and that
+// reports a path the tree does not hold.
+@test
+fn one_read_answers_the_file_at_the_ref() -> Result[(), ()] waits {
+    let mut asked = 0u64
+    let remote = scoped fn(body: Bytes) -> Result[Bytes, GitError] {
+        asked += 1
+        let mut commits: List[plan.Sha] = list.new()
+        list.push(mut commits, sha_of("7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"))
+        let mut blobs: List[plan.Sha] = list.new()
+        list.push(mut blobs, sha_of("980a0d5f19a64b4b30a87d4206aade58726b60e3"))
+        if body == ls_refs_request("master") {
+            Ok(github_ls_refs())
+        } else if body == fetch_request(commits, true) {
+            Ok(github_fetch())
+        } else if body == fetch_request(blobs, false) {
+            Ok(github_blob())
+        } else {
+            Error(Remote("a request github.com was never sent"))
+        }
+    }
+    let mut paths: List[String] = list.new()
+    list.push(mut paths, "README")
+    list.push(mut paths, "LICENSE")
+    let Ok(got) = read(remote, "README", "master", None, None, paths) else {
+        fail("the captured repository could not be read")
+    }
+    if plan.sha_hex(got.sha) != "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d" {
+        fail("the read answered another commit than master")
+    }
+    let Some(src) = view got.head_src else {
+        fail("the file at the head was not read")
+    }
+    if src != string.as_bytes("Hello World!\n") {
+        fail("the file's bytes are not the blob's")
+    }
+    if got.author_email != "octocat@nowhere.com" {
+        fail("the head's author is wrong")
+    }
+    if list.len(got.oids) != 1 || got.oids[0].0 != "README" || plan.sha_hex(got.oids[0].1) !=
+        "980a0d5f19a64b4b30a87d4206aade58726b60e3" {
+        fail("the object ids are not exactly README's")
+    }
+    if let Some(_) = got.base_src {
+        fail("a read with no base answered a base file")
+    }
+    if list.len(got.changed) != 0 {
+        fail("a read with no base answered changed paths")
+    }
+    if asked != 3 {
+        fail("the read did not make exactly the three requests")
+    }
+    Ok(())
+}

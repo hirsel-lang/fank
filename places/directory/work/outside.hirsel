@@ -1,0 +1,355 @@
+// The real outside of `FleetDirectory`'s worker (docs/SPEC.md §1.3): the platform's `places`
+// for the `Repo` class, the Front route to each child, and the git remote of each repository.
+// The worker's Place holds none of these grants; the Directory process hands them to its
+// worker here.
+/// The platform's answer to one child job (TEN-4): the child's seed under the hub secret
+/// (TEN-6) and `places.ensure`, or `places.remove`. Asked again, it answers the same.
+// Hirsel gap: tenants.effects.send is private and effects.drive runs only in a Place that holds
+// the Places grant, so a Hub whose worker is a wire client repeats the call here.
+pub fn child(grant: tenants.effects.Grant, job: tenants.effects.Job) ->
+    tenants.effects.Answer waits {
+    let Some(class) = map.get(grant.classes, job.directory) else {
+        return Refused(Denied)
+    }
+    match job.call {
+        Ensure(body) => {
+            let Ok(seed) = tenants.child.seed(grant.hub, job.directory, job.key, body) else {
+                return Refused(Denied)
+            }
+            match places.ensure(class, job.key, seed) {
+                Ok(Created(reach)) => Reached(clone(reach)),
+                Ok(Exists(reach)) => Reached(clone(reach)),
+                Error(why) => Refused(clone(why)),
+            }
+        },
+        Remove => match places.remove(class, job.key) {
+            Ok(()) => Removed,
+            Error(why) => Refused(clone(why)),
+        },
+    }
+}
+
+/// Every key registered in the `Repo` class (TEN-5), or nothing when the listing was refused.
+pub fn census(grant: tenants.effects.Grant) -> directory_work.Told waits {
+    match tenants.reconcile.census(grant, string.from(iface.REPO_CLASS)) {
+        Ok(take keys) => Listed(take keys),
+        Error(_) => Nothing,
+    }
+}
+
+/// The wire route to the class child whose `places.Reach` has `base`, the child's path on
+/// the Front at `front` (`wss://host[:port]`), verified under `trust`.
+// Hirsel gap: runner.wire_client.route admits only the path /hirsel, so the Front route of a
+// class child, /place/<PlaceKey>/hirsel, is InvalidUrl and the child has no route.
+pub fn way(net: Net, clock: Clock, front: String, base: String, trust: Trust, within_ms: u64) ->
+    directory_work.Told waits {
+    let until = At(clock, host.mono_ns(clock) + within_ms * 1_000_000)
+    match runner.wire_client.route(net, "\(front)\(base)", trust, until) {
+        Ok(take route) => Routed(take route),
+        Error(_) => Nothing,
+    }
+}
+
+/// The largest `git-upload-pack` answer read: the commits and trees of two shallow commits.
+const GIT_BODY_MAX: u64 = 67_108_864
+
+const GIT_MS: u64 = 60_000
+
+/// The HTTP client the git reads go out on, verified under WebPKI trust.
+pub opaque type Git {
+    pool: std.http_client.Pool,
+    clock: Clock
+}
+
+pub fn git(net: Net, clock: Clock, tasks: Tasks) -> Option[Git] {
+    let mut bounds = std.http_client.limits(GIT_BODY_MAX)
+    bounds.redirects = Return
+    match std.http_client.pool(net, clock, tasks, System, bounds) {
+        Ok(take pool) => Some(Git(pool: take pool, clock: clock)),
+        Error(_) => None,
+    }
+}
+
+fn git_header(name: String, value: Bytes) -> std.http_client.Header {
+    std.http_client.Header(name: string.from(name), value: Public(clone(value)))
+}
+
+/// One protocol v2 request to `<remote>/git-upload-pack` (D13). A remote that refuses the
+/// repository is `Missing`; one that did not answer is `Unreached`.
+fn upload_pack(g: Git, remote: String, body: Bytes) -> Result[Bytes, gitread.GitError] waits {
+    let mut headers: List[std.http_client.Header] = list.new()
+    list.push(mut headers, git_header("Content-Type", b"application/x-git-upload-pack-request"))
+    list.push(mut headers, git_header("Accept", b"application/x-git-upload-pack-result"))
+    list.push(mut headers, git_header("Git-Protocol", b"version=2"))
+    let mut segments: List[std.http_client.Segment] = list.new()
+    list.push(mut segments, Plain(clone(body)))
+    let mut answer: Bytes = list.new()
+    let asked = std.http_client.Fetch(method: string.from("POST"), url: "\(remote)/git-upload-pack",
+        headers: take headers, body: take segments)
+    let head = match std.http_client.fetch_all(std.http_client.handle(g.pool), mut answer,
+        take asked, std.clock.deadline_after_ms(host.mono_ns(g.clock), GIT_MS)) {
+        Ok(take h) => take h,
+        Error(_) => return Error(Unreached("the remote did not answer")),
+    }
+    let status = std.http_client.status(head)
+    if status == 200 {
+        return Ok(take answer)
+    }
+    if status >= 500 || status == 429 {
+        return Error(Unreached("the remote answered \(status)"))
+    }
+    Error(Missing("the remote answered \(status)"))
+}
+
+/// The read a `Fetch` effect asks of `remote` (§1.3): the pipeline at the head and at the base,
+/// the changed paths, the object ids of the asked paths and the head's author. A read the
+/// remote did not answer is `Nothing`, so the effect stays claimed and is read again.
+pub fn read(g: Git, remote: String, req: iface.FetchReq) -> directory_work.Told waits {
+    let got = gitread.read(scoped fn(body: Bytes) -> Result[Bytes, gitread.GitError] waits {
+        upload_pack(g, remote, body)
+    }, iface.PIPELINE_PATH, iface.forge_text(req.ref_name), req.sha, req.base_sha, req.paths)
+    match got {
+        Ok(found) => {
+            let mut changed: List[iface.Forge] = list.new()
+            for path in found.changed {
+                list.push(mut changed, iface.forge(string.from(path)))
+            }
+            let mut oids: List[iface.OidPath] = list.new()
+            for at in found.oids {
+                list.push(mut oids, iface.OidPath(path: string.from(at.0), oid: clone(at.1)))
+            }
+            Fetched(FetchDone(iface.Fetched(sha: clone(found.sha), head_src: clone(found.head_src),
+                base_src: clone(found.base_src), changed: take changed, oids: take oids,
+                author_email: string.from(found.author_email))))
+        },
+        Error(Unreached(_)) => Nothing,
+        Error(Protocol(why)) => Fetched(FetchMissing(string.from(why))),
+        Error(Remote(why)) => Fetched(FetchMissing(string.from(why))),
+        Error(Pack(why)) => Fetched(FetchMissing(string.from(why))),
+        Error(Missing(why)) => Fetched(FetchMissing(string.from(why))),
+    }
+}
+
+// ---- Pack tokens and offers (§4.1) ------------------------------------------------------------
+/// The pack token of one generation of one pack: a fank token whose audience is the name of
+/// the repository's Place, with action `Pack` and the pack as its subject. It is signed with the
+/// Directory's own key, which is what the Place and the broker verify it with.
+pub fn pack_token(signer: std.jwt.Signer, repo_id: u64, epoch: u32, pack: iface.PackRef,
+    expires_ms: u64) -> Option[String] {
+    token.mint(signer, token.Token(audience: iface.place_name(repo_id, epoch), action: Pack,
+        subject: iface.pack_subject(pack), expires_ms: expires_ms))
+}
+
+/// The offer: the only thing placed in a guest.
+pub fn offer(place: String, broker: String, bucket: String, pack: iface.PackRef, bearer: String) ->
+    String {
+    let mut out = string.from("{\"v\":1,\"place\":")
+    std.json.push_quoted(mut out, place)
+    string.push(mut out, ",\"broker\":")
+    std.json.push_quoted(mut out, broker)
+    string.push(mut out, ",\"bucket\":")
+    std.json.push_quoted(mut out, bucket)
+    string.push(mut out, ",\"pack\":{\"run\":")
+    string.push_u64(mut out, pack.run)
+    string.push(mut out, ",\"pack\":")
+    string.push_u64(mut out, int.widen(pack.pack))
+    string.push(mut out, ",\"gen\":")
+    string.push_u64(mut out, int.widen(pack.gen))
+    string.push(mut out, "},\"token\":")
+    std.json.push_quoted(mut out, bearer)
+    string.push(mut out, "}")
+    take out
+}
+
+/// The `place` of an offer: the Front's origin and the child's path on it. The agent opens
+/// `<place>/hirsel`, and a `Reach.base` is that whole path.
+fn place_url(front: String, base: String) -> Option[String] {
+    let path = std.string.strip_suffix(base, "/hirsel")?
+    Some("\(front)\(path)")
+}
+
+/// The host of an `https://host[:port]` origin.
+fn origin_host(origin: String) -> Option[String] {
+    let rest = std.string.strip_prefix(origin, "https://")?
+    let mut name: Bytes = list.new()
+    for byte in string.as_bytes(rest) {
+        if byte == b':' || byte == b'/' {
+            break
+        }
+        list.push(mut name, byte)
+    }
+    if list.len(name) == 0 {
+        return None
+    }
+    match string.from_utf8(take name) {
+        Ok(take found) => Some(take found),
+        Error(_) => None,
+    }
+}
+
+// ---- Boat (§4.3) ------------------------------------------------------------------------------
+/// How long before it expires the linked account's access token is refreshed.
+const RENEW_MS: u64 = 60_000
+
+/// The label every sandbox of a slot carries, with the slot's idempotency key as its value.
+const SLOT_LABEL: String = "fank.slot"
+
+/// The snapshot a slot's sandbox starts from: the agent image, its launcher and the toolchain.
+const SNAPSHOT: String = "hirsel-runner-base"
+
+/// Where the agent reads its offer: `.fank/offer.json` of its `/work` grant (§4.1).
+const OFFER_FILE: String = "/work/.fank/offer.json"
+
+/// Boat ends a setup command after 30 s, so the agent is detached from it.
+const AGENT_START: String = "setsid /opt/fank/hirsel-run /opt/fank/agent.image &"
+
+/// The Directory's Boat driver: the linked account's API, the key that signs pack tokens, and
+/// the three origins a guest may reach.
+pub opaque type Driver {
+    provider: boat.Provider,
+    signer: std.jwt.Signer,
+    clock: Clock,
+    front: String,
+    broker: String,
+    bucket: String,
+    reached: List[String]
+}
+
+/// A driver whose guests open the Front at `front`, the Directory's broker at `broker` and the
+/// CAS bucket at `bucket`, each an `https` origin. `None` when one of them is not.
+pub fn driver(take provider: boat.Provider, take signer: std.jwt.Signer, clock: Clock,
+    front: String, broker: String, bucket: String) -> Option[Driver] {
+    let mut reached: List[String] = list.new()
+    list.push(mut reached, origin_host(broker)?)
+    list.push(mut reached, origin_host(front)?)
+    list.push(mut reached, origin_host(bucket)?)
+    Some(Driver(provider: take provider, signer: take signer, clock: clock, front: string.from(
+        front), broker: string.from(broker), bucket: string.from(bucket), reached: take reached))
+}
+
+/// The create body of one slot. Every send of a slot carries the same key, size, lifetime and
+/// offer; only the pack token is signed again, for the same pack and expiry.
+fn create_body(d: Driver, slot: directory_kernel.SlotKey, key: String, ttl_ms: u64, fail_fast: bool,
+    of: directory.SlotBrief) -> Option[Bytes] {
+    let pack = iface.PackRef(run: slot.run, pack: slot.pack, gen: slot.gen)
+    let bearer = pack_token(d.signer, slot.repo, of.epoch, pack, of.token_exp_ms)?
+    let place = place_url(d.front, of.reach)?
+    let mut labels: List[(String, String)] = list.new()
+    list.push(mut labels, (string.from(SLOT_LABEL), string.from(key)))
+    let mut files: List[boat.File] = list.new()
+    list.push(mut files, boat.File(path: string.from(OFFER_FILE), content: offer(place, d.broker,
+        d.bucket, pack, bearer)))
+    Some(boat.create_body(boat.CreateSpec(size: Some(string.from(of.size)), name: None,
+        ttl_seconds: ttl_ms / 1000, no_env: true, from: Some(string.from(SNAPSHOT)),
+        labels: take labels, network: Allow(clone(d.reached)), inbound: Some(BoatOnly),
+        fail_fast: fail_fast, monitoring: false, snapshots: false, files: take files,
+        setup_script: Some(string.from(AGENT_START)))))
+}
+
+/// Whether Boat's answer leaves the call's effect unknown: no answer, a `5xx`, or a reply this
+/// driver could not read. The kernel repeats such a call.
+fn unknown(why: boat.Error) -> bool {
+    match why {
+        Refused(status, _) => status >= 500 || status == 429 || status == 409,
+        _ => true,
+    }
+}
+
+fn refusal(why: boat.Error) -> String {
+    match why {
+        Refused(status, Some(code)) => "boat answered \(status) \(code)",
+        Refused(status, None) => "boat answered \(status)",
+        _ => string.from("boat did not answer"),
+    }
+}
+
+fn create(d: Driver, held: directory.BoatBrief, slot: directory_kernel.SlotKey, key: String,
+    ttl_ms: u64, fail_fast: bool) -> directory_work.Told waits {
+    let Some(of) = view held.slot else {
+        return Nothing
+    }
+    let Some(body) = create_body(d, slot, key, ttl_ms, fail_fast, of) else {
+        return Nothing
+    }
+    match boat.create(d.provider, held.access, held.org, key, body) {
+        Ok(Ready(vm)) => Acted(BoatCreated(clone(slot), string.from(vm))),
+        Ok(_) => Nothing,
+        Error(Refused(_, Some(code))) if code == "no_ready_machine" => Acted(BoatNoMachine(clone(
+            slot))),
+        Error(why) => if unknown(why) {
+            Nothing
+        } else {
+            Acted(BoatRefused(clone(slot), refusal(why)))
+        },
+    }
+}
+
+/// The access token is about to expire: the refreshed tokens, wrapped, in place of the call.
+fn renew(d: Driver, held: directory.BoatBrief, now_ms: u64) -> directory_work.Told waits {
+    let Ok(endpoints) = boat.discover(d.provider) else {
+        return Nothing
+    }
+    match boat.refresh(d.provider, endpoints, held.refresh) {
+        Ok(fresh) => Renewed(directory_kernel.BoatTokens(access: clone(fresh.access),
+            refresh: clone(fresh.refresh), expires_ms: now_ms + fresh.lifetime_ms)),
+        Error(_) => Nothing,
+    }
+}
+
+fn left(seen: boat.Limits) -> directory_kernel.Limits {
+    let room = int.saturating_sub(seen.max_active, seen.active)
+    match seen.starts {
+        Some((minute, hour, day)) => directory_kernel.Limits(day: day, hour: hour, minute: minute,
+            active: room),
+        None => directory_kernel.Limits(day: 18446744073709551615u64, hour: 18446744073709551615u64,
+            minute: 18446744073709551615u64, active: room),
+    }
+}
+
+/// One Boat call of the kernel, for the account `brief` holds. `Nothing` with no linked
+/// account, and when the call's effect is unknown.
+pub fn act(d: Driver, job: directory_kernel.Act, brief: Option[directory.BoatBrief]) ->
+    directory_work.Told waits {
+    let Some(held) = view brief else {
+        return Nothing
+    }
+    let now_ms = host.wall_ms(d.clock)
+    if held.expires_ms <= now_ms + RENEW_MS {
+        return renew(d, held, now_ms)
+    }
+    match job {
+        BoatCreate(slot, key, ttl_ms, fail_fast) => create(d, held, slot, key, ttl_ms, fail_fast),
+        BoatFind(slot, key) => match boat.find(d.provider, held.access, held.org, SLOT_LABEL, key) {
+            Ok(Absent) => Acted(BoatFound(clone(slot), list.new())),
+            Ok(One(found)) => {
+                let mut vms: List[String] = list.new()
+                list.push(mut vms, string.from(found.id))
+                Acted(BoatFound(clone(slot), take vms))
+            },
+            // More than one carries the label: the kernel counts them and takes none.
+            Ok(Many) => {
+                let mut vms: List[String] = list.new()
+                list.push(mut vms, string.new())
+                list.push(mut vms, string.new())
+                Acted(BoatFound(clone(slot), take vms))
+            },
+            Error(_) => Nothing,
+        },
+        BoatDelete(slot, vm) => match boat.delete(d.provider, held.access, held.org, vm) {
+            Ok(Deleting(op)) => Acted(BoatDeleting(clone(slot), string.from(op))),
+            Error(Refused(404, _)) => Acted(BoatGone(clone(slot))),
+            Error(_) => Nothing,
+        },
+        BoatPoll(slot, vm, op) => match boat.operation(d.provider, held.access, held.org, op, vm) {
+            Ok(Completed) => Acted(BoatDeletion(clone(slot), Completed)),
+            Ok(Pending) => Acted(BoatDeletion(clone(slot), Pending)),
+            Ok(Blocked(status)) => Acted(BoatDeletion(clone(slot), Failed(string.from(status)))),
+            Error(_) => Nothing,
+        },
+        BoatLimits => match boat.limits(d.provider, held.access, held.org) {
+            Ok(seen) => Acted(BoatLimitsRead(left(seen))),
+            Error(_) => Nothing,
+        },
+        _ => Nothing,
+    }
+}

@@ -26,6 +26,8 @@ pkg_v1.Package(
             Stderr,
             Env(["FANK_TOKEN", "FANK_DIRECTORY", "FANK_ORIGIN"]),
             Net(Connect(cidr: "0.0.0.0/0", first_port: 1, last_port: 65535)),
+            Net(Resolve("ci.hirsel.ai")),
+            Net(Tls("ci.hirsel.ai 443-443 System")),
         ]),
     )),
 )

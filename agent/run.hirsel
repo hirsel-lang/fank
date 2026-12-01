@@ -133,7 +133,11 @@ fn read_offer(work: Dir) -> Result[Offer, String] waits {
     let n = host.read(mut f, mut raw) ?=> |_| "offer: unreadable"
     let _ = host.close(take f)
     list.truncate(mut raw, n)
-    let text = string.from_utf8(take raw) ?=> |_| "offer: not UTF-8"
+    offer_of(string.from_utf8(take raw) ?=> |_| "offer: not UTF-8")
+}
+
+/// The offer `text` is (§4.1).
+pub fn offer_of(text: String) -> Result[Offer, String] {
     region r {
         let doc = std.json.parse(r, text) ?=> |_| "offer: not JSON"
         let place = json_text(doc, "place")?

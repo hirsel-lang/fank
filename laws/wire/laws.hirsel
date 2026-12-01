@@ -9,15 +9,18 @@
 //     the same run; an anonymous caller and a token signed by another key start none.
 //   - The run's `Fetch`, its pack's `Demand` and, at the end, its `Release(Finished)` each reach
 //     the `directory` queue, in that order.
-//   - The agent's link is handed the plan's one step and its argv (`echo hello`, as written in
-//     `main_pipeline`), is told the pack's `control` row, and has its renew, append and finish
-//     answered. A guest holding a token for the next generation of the same pack is handed
+//   - The agent's link, opened from the offer the Directory writes and the pack token it mints,
+//     is handed the plan's one step and its argv (`echo hello`, as written in `main_pipeline`),
+//     is told the pack's `control` row, and has its renew, append and finish answered. The same
+//     pack token signed by another key is handed nothing. A guest holding a token for the next generation of the same pack is handed
 //     nothing and its `start` is answered `Stale`.
 //   - `fank logs` (the CLI's `locate` and `follow`) finds the step by its name and reads back
 //     the bytes the agent appended, ending where they end. Once finished, the step is not
 //     handed out again.
 // Wrong shells it catches: a binding that trusts the token's own action without its signature
-// or audience, a transition whose effects or offers are not written with its commit, a claim
+// or audience, a pack token minted for another audience, action or subject than the Place
+// binds, an offer the agent cannot read, a transition whose effects or offers are not written
+// with its commit, a claim
 // keyed by queue alone, a finish that leaves its item claimable, a link that maps a call to
 // another entry or never reports the `control` row, and a follow that repeats or skips rows.
 @test
@@ -71,8 +74,8 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
         return Error("a Directory token for another Place was admitted")
     }
     // `fank run`, with no `--ref`: the repository's default ref.
-    let mut person = cli.open(tasks, net, clock, random, address, b"127.0.0.1", mint_text(ours, "",
-        Cli, clone(ada), until))?
+    let mut person = cli.open(tasks, clock, random, Tcp(net, address, b"127.0.0.1"), mint_text(ours,
+        "", Cli, clone(ada), until))?
     let asked = cli.RunArgs(repo: string.from("hirsel-lang/fank"), ref_name: None, sha: None,
         wait: false)
     let run = cli.submit(mut person, asked, text_bytes("n1"))?
@@ -108,11 +111,25 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     if let Some(_) = call(mut stale, claim_entry, repo.pack_queue(pack.run, pack.pack))? {
         return Error("a guest of another generation was handed the step")
     }
-    // The agent's link, started from the offer a VM is created with.
+    // The Directory's own pack token, signed by another key, opens nothing.
+    let Some(forged) = work.outside.pack_token(theirs, REPO, 1u32, pack, until) else {
+        return Error("no forged pack token")
+    }
+    if admitted(tasks, net, clock, random, address, text_bytes(forged), claim_entry,
+        repo.pack_queue(pack.run, pack.pack)) {
+        return Error("a pack token signed by another key was admitted")
+    }
+    // The agent's link, started from the offer the Directory writes for a VM, as the agent
+    // reads it, with the pack token the Directory mints.
     let (inbox, events): (Sender[agent.In], Receiver[agent.In]) = channel.new(64)
-    let offer = agent.Offer(place: "http://127.0.0.1:\(address.port)", broker: string.new(),
-        bucket: string.new(), pack: clone(pack), token: mint_text(ours, PLACE, Pack,
-        iface.pack_subject(pack), until))
+    let Some(bearer) = work.outside.pack_token(ours, REPO, 1u32, pack, until) else {
+        return Error("no pack token")
+    }
+    let offer = agent.offer_of(work.outside.offer("http://127.0.0.1:\(address.port)",
+        "https://broker.example", "https://bucket.example", pack, bearer))?
+    if offer.broker != "https://broker.example" || offer.bucket != "https://bucket.example" {
+        return Error("the agent read another broker or bucket than the offer was written with")
+    }
     let link = agent.dial(offer, net, clock, random, tasks, take inbox)?
     let mut rows: List[agent.Control] = list.new()
     let ClaimDone(Claimed(step: at)) = order(link, events, clock, 1u64, Claim(within_ms: 5000u64),
@@ -201,26 +218,32 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
 }
 
 // Bug law: a repository added to the fleet is served by its own Place, through the Directory's
-// worker alone. Nothing here is done by hand on the Directory's behalf.
+// worker alone. Nothing here is done by hand on the Directory's behalf: the child is created
+// and removed by the worker's own tenancy against the `Places` this test is granted, and what
+// the platform holds is read back from `places` itself.
 //   - A person who is no fleet admin adds no repository, and a `Directory` token minted for a
 //     `Repo` Place does not open the Directory as its worker.
-//   - `fank repo add` by a fleet admin has the child `r-1.1` ensured (the first repository, in
-//     its first key epoch) and becomes `Active` where the platform said the child is reached.
+//   - `fank repo add` by a fleet admin registers exactly one child in the class, under the
+//     class key of repository 1 at key epoch 1, with the seed TEN-6 derives from the hub secret
+//     and the Directory's verify key (the platform answers that seed `Exists`). The repository
+//     becomes `Active` at the `Reach.base` the platform lists for that child, and every route
+//     the worker asks for is that base.
 //   - The adder's `Admin` row reaches the child, so they can run there. A person with no grant
 //     cannot; a grant made in the Directory lets them, and its removal stops them again.
 //   - `fank run` with no `--ref` reads the pipeline from the remote the repository was added
 //     with, at `refs/heads/main` for the default branch `main`; the step it plans exists
 //     afterwards, and Boat is asked for the VM of that run's pack.
-//   - `fank repo remove` has the child removed, and its slug then names nothing.
-// Wrong shells it catches: a child named or addressed otherwise than its tokens' audience or
-// seeded with another key than the one that signs them, a creation that is never reported or
+//   - `fank repo remove` empties the class, and the slug then names nothing.
+// Wrong shells it catches: a child registered under another class key or addressed otherwise
+// than the platform's `Reach`, or seeded with another key than the one that signs its tokens
+// or under another hub secret or directory, a creation that is never reported or
 // reported before the child holds its settings, an outbox message sent to another entry or
 // never marked delivered, an effect answered without the Directory or with another
 // repository's remote, an act that is queued but never handed to the worker, and a removal
 // that leaves the child.
 @test
 fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, net: Net,
-    compiler: Compiler, telemetry: Telemetry) -> Result[(), String] waits {
+    compiler: Compiler, telemetry: Telemetry, p: places.Places) -> Result[(), String] waits {
     let fleet_start = directory.Start(verify_key: unhex(VERIFY_KEY),
         backing: runner.memory_backing(), selection: Current(0u64), listen: Tcp(std.net.localhost(
         0u16)))
@@ -231,7 +254,8 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
         Error(_) => return Error("the Directory's Place did not start in time"),
     }
     let home = option.unwrap(runner.fixture.status(fleet).addr)
-    // The child, as the platform starts it at `places.ensure`: from its seed, under its key.
+    // The child, as the platform starts it at `places.ensure`: from its seed, under its key. The
+    // test run's `places` registers a child and never starts it, so the law runs it.
     let child_start = serving.Start(directory_key: unhex(VERIFY_KEY), audience: string.from(
         "r-1.1"), repo: 1u64, compiler: compiler, backing: runner.memory_backing(),
         selection: Current(0u64), listen: Tcp(std.net.localhost(0u16)))
@@ -293,21 +317,42 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     list.fill(mut closure, 32, 2u8)
     let mut w = work.open(tasks, net, clock, random, signer(random, SIGNING_KEY), unhex(VERIFY_KEY),
         home, "127.0.0.1", plan.Digest(sha256: take closure))?
-    let mut world = World(reach: "127.0.0.1:\(there.port)", fetched: iface.Fetched(sha: commit(),
-        head_src: Some(boat_pipeline()), base_src: None, changed: list.new(), oids: list.new(),
-        author_email: string.from("ada@example.com")), ensured: list.new(), removed: list.new(),
-        registered: list.new(), read: list.new(), created: list.new())
+    let mut world = World(grant: class_grant(p), net: net, child: there, fetched: iface.Fetched(
+        sha: commit(), head_src: Some(boat_pipeline()), base_src: None, changed: list.new(),
+        oids: list.new(), author_email: string.from("ada@example.com")), ways: list.new(),
+        read: list.new(), created: list.new())
+    // The class key of repository 1 at key epoch 1 (SPEC §1.1), written without fank's helpers.
+    let mut id_part: Bytes = list.new()
+    list.put_word_be(mut id_part, 1u64)
+    let mut id_parts: List[Bytes] = list.new()
+    list.push(mut id_parts, take id_part)
+    let class_key = tenants.directory.key(tenants.keys.join(id_parts), 1u32)
     // The child is ensured, given its settings and reported.
     let mut active = false
     for _ in 0u64 .. 60u64 {
         let _ = fleet_turn(mut w, mut world, 100u64)?
         if let Some(seen) = looked(mut ada_home, tasks, "hirsel-lang/fank")? {
             if let Active = seen.state {
+                // What the platform registered, read from the platform.
+                let Ok(listed) = places.list(p, None, 8u32) else {
+                    return Error("the Repo class could not be listed")
+                }
+                if list.len(listed) != 1 || listed[0].key != class_key {
+                    return Error("the class does not hold exactly the child r-1.1")
+                }
                 match seen.reach {
-                    Some(reach) => if reach != world.reach {
+                    Some(reach) => if reach != listed[0].reach.base {
                         return Error("the repository is Active somewhere else than its child")
                     },
                     None => return Error("the repository is Active with no reach"),
+                }
+                if list.len(world.ways) == 0 {
+                    return Error("the repository became Active with no session to its child")
+                }
+                for base in world.ways {
+                    if base != listed[0].reach.base {
+                        return Error("the worker asked for a route the platform did not answer")
+                    }
                 }
                 active = true
                 break
@@ -317,16 +362,13 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     if !active {
         return Error("the added repository never became Active")
     }
-    if list.len(world.ensured) == 0 {
-        return Error("the repository became Active with no child ensured")
-    }
-    for c in world.ensured {
-        if c.0 != 1u64 || c.1 != 1u32 {
-            return Error("the child ensured is not r-1.1")
-        }
-        if c.2 != unhex(VERIFY_KEY) {
-            return Error("the child was seeded with another key than the Directory's")
-        }
+    // The platform answers `Exists` only to the seed the child was created with (TEN-6: the
+    // hub secret, the directory, the class key and the Directory's verify key as the body).
+    let seeded = tenants.child.seed(hub_secret(), "repo", class_key, unhex(
+        VERIFY_KEY)) ?=> |_| "the law could not derive the child's seed"
+    match places.ensure(p, class_key, seeded) {
+        Ok(Exists(_)) => {},
+        _ => return Error("the child was seeded otherwise than with the Directory's key"),
     }
     if let Some(_) = looked(mut bob_home, tasks, "hirsel-lang/fank")? {
         return Error("a private repository was shown to a person with no grant")
@@ -334,10 +376,10 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     // `fank run` by the adder, whose only grant is the `Admin` row the Directory sent.
     let asked = cli.RunArgs(repo: string.from("hirsel-lang/fank"), ref_name: None, sha: None,
         wait: false)
-    let mut ada_there = cli.open(tasks, net, clock, random, there, b"127.0.0.1", mint_text(ours, "",
-        Cli, clone(ada), until))?
-    let mut bob_there = cli.open(tasks, net, clock, random, there, b"127.0.0.1", mint_text(ours, "",
-        Cli, clone(bob), until))?
+    let mut ada_there = cli.open(tasks, clock, random, Tcp(net, there, b"127.0.0.1"), mint_text(
+        ours, "", Cli, clone(ada), until))?
+    let mut bob_there = cli.open(tasks, clock, random, Tcp(net, there, b"127.0.0.1"), mint_text(
+        ours, "", Cli, clone(bob), until))?
     let mut started: Option[u64] = None
     for _ in 0u64 .. 60u64 {
         if let Ok(id) = cli.submit(mut ada_there, asked, text_bytes("n1")) {
@@ -419,19 +461,19 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     // `fank repo remove`.
     fleet_call(mut ada_home, runner.client.transact_entry(code.describe(directory.repo_remove)),
         1u64)?
+    let mut gone = false
     for _ in 0u64 .. 60u64 {
-        if list.len(world.removed) > 0 {
+        let Ok(listed) = places.list(p, None, 8u32) else {
+            return Error("the Repo class could not be listed")
+        }
+        if list.len(listed) == 0 {
+            gone = true
             break
         }
         let _ = fleet_turn(mut w, mut world, 100u64)?
     }
-    if list.len(world.removed) == 0 {
+    if !gone {
         return Error("the removed repository's child was never removed")
-    }
-    for c in world.removed {
-        if c.0 != 1u64 || c.1 != 1u32 {
-            return Error("the child removed is not r-1.1")
-        }
     }
     if let Some(_) = looked(mut ada_home, tasks, "hirsel-lang/fank")? {
         return Error("a removed repository is still found by its slug")

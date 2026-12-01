@@ -3,7 +3,8 @@
 //
 // Hirsel gap: a program grant names a directory only under `{cwd}` or `{fd}`, never the user's
 // config directory, so the CLI token `fank login` would store there is read from `FANK_TOKEN`.
-// The FleetDirectory's wire address is `FANK_DIRECTORY` (`host:port`).
+// `FANK_DIRECTORY` is the wire URL of the fleet's Front (`wss://host`, or `ws://host:port`): the
+// Directory answers at its `/hirsel`, a repository's Place at the route its `Reach` names.
 const TOKEN: String = "FANK_TOKEN"
 
 const DIRECTORY: String = "FANK_DIRECTORY"
@@ -36,11 +37,8 @@ fn setting(vars: Env, name: String) -> Option[String] {
 /// The repository `slug` names, as the Directory answers the caller.
 fn find(tasks: Tasks, net: Net, clock: Clock, random: Random, at: String, token: String,
     slug: String) -> Result[directory.RepoAt, String] waits {
-    let Ok(address) = std.net.parse_addr(at) else {
-        return Error("fank: \(DIRECTORY) is not host:port")
-    }
-    let mut c = cli.open_at(tasks, net, clock, random, directory.entry_keys(), address,
-        string.into_bytes(string.from(at)), token)?
+    let mut c = cli.open_at(tasks, clock, random, directory.entry_keys(), cli.front_route(net,
+        clock, at, "/hirsel")?, token)?
     let found = runner.client.fence(mut c, directory.lookup_view(), string.from(slug), tasks,
         cli.OPEN_MS)
     runner.client.close(take c)
@@ -54,15 +52,12 @@ fn find(tasks: Tasks, net: Net, clock: Clock, random: Random, at: String, token:
 }
 
 /// A session to the repository's Place.
-fn reach(tasks: Tasks, net: Net, clock: Clock, random: Random, r: directory.RepoAt,
+fn reach(tasks: Tasks, net: Net, clock: Clock, random: Random, front: String, r: directory.RepoAt,
     token: String) -> Result[runner.client.Client, String] waits {
-    let Some(at) = view r.reach else {
+    let Some(base) = view r.reach else {
         return Error("fank: \(r.slug) is not running")
     }
-    let Ok(address) = std.net.parse_addr(at) else {
-        return Error("fank: \(r.slug) has no reachable address")
-    }
-    cli.open(tasks, net, clock, random, address, string.into_bytes(string.from(at)), token)
+    cli.open(tasks, clock, random, cli.front_route(net, clock, front, base)?, token)
 }
 
 fn fresh_nonce(random: Random) -> Bytes {
@@ -91,7 +86,7 @@ pub fn main(a: Args, vars: Env, net: Net, clock: Clock, random: Random, tasks: T
         return failed(report, "fank: set \(TOKEN) to your CLI token", 64u8)
     }
     let Some(at) = setting(vars, DIRECTORY) else {
-        return failed(report, "fank: set \(DIRECTORY) to the Directory's host:port", 64u8)
+        return failed(report, "fank: set \(DIRECTORY) to the wire URL of the fleet's Front", 64u8)
     }
     let origin = match setting(vars, ORIGIN) {
         Some(o) => o,
@@ -105,7 +100,7 @@ pub fn main(a: Args, vars: Env, net: Net, clock: Clock, random: Random, tasks: T
         Ok(take r) => take r,
         Error(take why) => return failed(report, why, 1u8),
     }
-    let mut c = match reach(tasks, net, clock, random, found, token) {
+    let mut c = match reach(tasks, net, clock, random, at, found, token) {
         Ok(take c) => take c,
         Error(take why) => return failed(report, why, 1u8),
     }

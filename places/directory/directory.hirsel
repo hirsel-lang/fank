@@ -85,8 +85,9 @@ pub type Tables: shareable + send {
     /// The queue item of each job that is waiting or claimed, by `job_key`.
     pending: store.Table[Bytes, runner.triggers.Id],
     wake: store.Cell[Wake],
-    /// Counts the platform's answers folded into the `Repo` class. The class's rows are
-    /// `tenants@1`'s and no query can cover them, so a query over them covers this instead.
+    /// Counts the platform's answers folded into the `Repo` class.
+    // Hirsel gap: tenants@1's Directory names no slot and no cover for its rows, so a subscribed
+    // query that reads the class covers this cell instead.
     answers: store.Cell[u64]
 }
 
@@ -744,6 +745,68 @@ pub fn leases(tx: store.Tx, h: Tables, caller: runner.Caller, take _unit: ()) ->
     Ok(runner.Answer(value: take out, covers: take covers))
 }
 
+// ---- What the Boat driver reads (§4.3) --------------------------------------------------------
+/// The slot a Boat create is for: its machine size, the key epoch and `Reach.base` of its
+/// repository's child, and when its pack token dies.
+pub type SlotBrief: codec + send {
+    size: String,
+    epoch: u32,
+    reach: String,
+    token_exp_ms: u64
+}
+
+/// What one Boat call needs of the Place: the linked account, its tokens still wrapped, and the
+/// slot when the call names one that is a Boat slot of a reached repository.
+pub type BoatBrief: codec + send {
+    org: String,
+    access: Bytes,
+    refresh: Bytes,
+    expires_ms: u64,
+    slot: Option[SlotBrief]
+}
+
+fn slot_brief(tx: store.Tx, h: Tables, key: directory_kernel.SlotKey) -> Result[Option[SlotBrief],
+    Fault] {
+    let Some(row) = store.fetch(tx, h.k.slots, key) ?=> stored else {
+        return Ok(None)
+    }
+    let Boat(size) = view row.driver else {
+        return Ok(None)
+    }
+    let Ok(Some(saved)) = tenants.directory.row(tx, h.k.places, iface.repo_id(key.repo)) else {
+        return Ok(None)
+    }
+    let Some(reach) = view saved.entry.reach else {
+        return Ok(None)
+    }
+    Ok(Some(SlotBrief(size: string.from(size), epoch: saved.entry.epoch, reach: string.from(
+        reach.base), token_exp_ms: row.token_exp_ms)))
+}
+
+/// The worker reads what a Boat call needs. `None` while no account is linked.
+pub fn boat_brief(mut tx: store.Tx, h: Tables, caller: runner.Caller, take slot: Option[
+    directory_kernel.SlotKey]) -> Result[Option[BoatBrief], Fault] {
+    worker(caller)?
+    let Some(account) = store.cell_fetch(tx, h.k.boat_account) ?=> stored else {
+        return Ok(None)
+    }
+    let of_slot = match slot {
+        Some(key) => slot_brief(tx, h, key)?,
+        None => None,
+    }
+    Ok(Some(BoatBrief(org: string.from(account.org), access: clone(account.access), refresh: clone(
+        account.refresh), expires_ms: account.expires_ms, slot: take of_slot)))
+}
+
+/// The worker refreshed the linked account's access token (§4.3).
+pub fn boat_renewed(mut tx: store.Tx, h: Tables, caller: runner.Caller,
+    take a: directory_kernel.BoatTokens) -> Result[(), Fault] {
+    worker(caller)?
+    let now = store.info(mut tx).at
+    directory_kernel.boat_refreshed(mut tx, h.k, now, a) ?=> fault
+    Ok(())
+}
+
 // ---- What a client names ----------------------------------------------------------------------
 pub fn jobs_view() -> runner.client.ViewEntry[Bytes, ()] {
     runner.client.query_as_entry(code.describe(jobs_ready), result.unwrap(ready_slots()))
@@ -778,11 +841,6 @@ pub type Grant: send {
 }
 
 fn on_bind(g: Grant, _h: Tables, _unit: ()) -> Result[Grant, Capacity] {
-    Ok(Grant(verify_key: clone(g.verify_key), clock: g.clock))
-}
-
-/// Runner asks for an attempt mint wherever a Place has triggers, though none here is granted.
-fn on_attempt(g: Grant, _h: Tables, _ctx: runner.TriggerContext) -> Result[Grant, Capacity] {
     Ok(Grant(verify_key: clone(g.verify_key), clock: g.clock))
 }
 
@@ -867,6 +925,8 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
     runner.transact_recovered(mut r, code.describe(repo_remove), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(member_set), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(boat_connect), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(boat_brief), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(boat_renewed), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(host_put), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(secret_set), ENTRY_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(repos), repos_slots()?, VIEW_BYTES, runner.DEFAULT_STEPS)?
@@ -890,10 +950,9 @@ pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: 
     let Start(verify_key: take verify_key, backing: take backing, selection: take selection,
         listen: take listen) = take s
     let seed = Grant(verify_key: take verify_key, clock: clock)
-    let grants = runner.Grants(attempt: Some(runner.Mint(seed: Grant(verify_key: clone(
-        seed.verify_key), clock: clock), mint: on_attempt, mint_bytes: 65536u64,
-        mint_steps: 200000u64)), call: None, claim: None, bind: Some(runner.Mint(seed: take seed,
-        mint: on_bind, mint_bytes: 65536u64, mint_steps: 200000u64)))
+    let grants: runner.Grants[Grant, Tables, Grant] = runner.Grants(attempt: None, call: None,
+        claim: None, bind: Some(runner.Mint(seed: take seed, mint: on_bind, mint_bytes: 65536u64,
+        mint_steps: 200000u64)))
     let mut session = runner.wire_defaults(WIDE_BYTES, std.http_origin.native_origin())
     session.n_pool = 4194304u64
     runner.PlaceConfig(startup: None, backing: take backing, sizes: store.default_settings(),

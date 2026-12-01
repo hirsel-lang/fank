@@ -5,7 +5,10 @@
 // for the head and base commits and their trees (shallow, `filter blob:none`), and
 // `fetch_request` again for the pipeline blob by object id. `packfile` takes the pack out of
 // a response, `unpack` resolves its objects, and `commit`, `changed` and `lookup` read them.
-pub type GitError = Protocol(String) | Remote(String) | Pack(String) | Missing(String)
+// `read` is the whole of it over one `Remote`, the function that carries a request.
+/// `Unreached`: the remote did not answer the request; the same read may be made again.
+pub type GitError = Protocol(String) | Remote(String) | Pack(String) | Missing(String) | Unreached(
+    String)
 
 // ---- pkt-line ---------------------------------------------------------------------------------
 fn pkt(mut out: Bytes, line: String) {
@@ -714,4 +717,92 @@ pub fn lookup(objects: Objects, root: String, path: String) -> Result[Option[Str
             },
         }
     }
+}
+
+// ---- one read ---------------------------------------------------------------------------------
+/// One request body sent to the remote's `git-upload-pack` service under protocol v2, answered
+/// with the response body.
+pub type Remote = scoped fn(Bytes) -> Result[Bytes, GitError] waits
+
+/// What one read of a repository answers: the head commit, the file `file` at the head and at
+/// the base (absent where the commit has none), the paths that differ between the two trees,
+/// the object id of each asked path that exists at the head, and the head's author.
+pub type Read {
+    sha: plan.Sha,
+    head_src: Option[Bytes],
+    base_src: Option[Bytes],
+    changed: List[String],
+    oids: List[(String, plan.Sha)],
+    author_email: String
+}
+
+fn object_sha(oid: String) -> Result[plan.Sha, GitError] {
+    match plan.sha(oid) {
+        Some(take s) => Ok(take s),
+        None => Error(Protocol("an object id is not a sha")),
+    }
+}
+
+/// Reads `file` and `paths` at `ref_name` (at `sha` when it is known) and against `base`: at
+/// most three requests, `ls-refs` when there is no sha, one shallow `fetch` of the commits and
+/// their trees, and one `fetch` of the blobs of `file` by object id.
+pub fn read(remote: Remote, file: String, ref_name: String, sha: Option[plan.Sha], base: Option[
+    plan.Sha], paths: List[String]) -> Result[Read, GitError] waits {
+    let head = match sha {
+        Some(known) => clone(known),
+        None => resolve_ref(remote(ls_refs_request(ref_name))?, ref_name)?,
+    }
+    let mut wants: List[plan.Sha] = list.new()
+    list.push(mut wants, clone(head))
+    if let Some(b) = base {
+        list.push(mut wants, clone(b))
+    }
+    let objects = unpack(packfile(remote(fetch_request(wants, true))?)?)?
+    let head_commit = commit(objects, plan.sha_hex(head))?
+    let head_blob = lookup(objects, head_commit.tree, file)?
+    let mut base_blob: Option[String] = None
+    let mut differ: List[String] = list.new()
+    if let Some(b) = base {
+        let base_commit = commit(objects, plan.sha_hex(b))?
+        base_blob = lookup(objects, base_commit.tree, file)?
+        differ = changed(objects, base_commit.tree, head_commit.tree)?
+    }
+    let mut blob_wants: List[plan.Sha] = list.new()
+    if let Some(oid) = head_blob {
+        list.push(mut blob_wants, object_sha(oid)?)
+    }
+    if let Some(oid) = base_blob {
+        if base_blob != head_blob {
+            list.push(mut blob_wants, object_sha(oid)?)
+        }
+    }
+    let mut head_src: Option[Bytes] = None
+    let mut base_src: Option[Bytes] = None
+    if list.len(blob_wants) != 0 {
+        let blobs = unpack(packfile(remote(fetch_request(blob_wants, false))?)?)?
+        if let Some(oid) = head_blob {
+            head_src = Some(blob_of(blobs, oid)?)
+        }
+        if let Some(oid) = base_blob {
+            base_src = Some(blob_of(blobs, oid)?)
+        }
+    }
+    let mut oids: List[(String, plan.Sha)] = list.new()
+    for path in paths {
+        if let Some(oid) = lookup(objects, head_commit.tree, path)? {
+            list.push(mut oids, (string.from(path), object_sha(oid)?))
+        }
+    }
+    Ok(Read(sha: take head, head_src: take head_src, base_src: take base_src, changed: take differ,
+        oids: take oids, author_email: clone(head_commit.author_email)))
+}
+
+fn blob_of(blobs: Objects, oid: String) -> Result[Bytes, GitError] {
+    let Some(found) = get(blobs, oid) else {
+        return Error(Missing("blob \(oid)"))
+    }
+    let Blob = found.kind else {
+        return Error(Protocol("\(oid) is not a blob"))
+    }
+    Ok(clone(found.data))
 }

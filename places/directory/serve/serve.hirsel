@@ -1,0 +1,265 @@
+// The `FleetDirectory` program (docs/SPEC.md §1.1, §1.3, §4.3): the Directory's Place and, in the
+// same process, its worker, which holds everything the Place does not: the `Repo` class, the
+// hub secret, the network, the key that signs every fank token and the Boat API. A platform
+// host starts it with the `Repo` class's `places.Places`, so `hirsel run` does not.
+const SETTINGS: String = "directory.json"
+
+const KEY_FILE: String = "signing.key"
+
+const FILE_MAX: u64 = 65_536
+
+const KEY_USE: String = "sign(ed25519)"
+
+/// An Ed25519 public key (RFC 8032 §5.1.5).
+const PUBLIC_BYTES: u64 = 32
+
+/// What the worker's turns spend beside the Place's own task: its wire sessions, one git
+/// answer of 64 MiB at most and the objects read from it.
+const WORKING_BYTES: u64 = 268_435_456
+
+const WAY_MS: u64 = 10_000
+
+/// The pause before the worker opens its Place again after losing its session.
+const AGAIN_NS: u64 = 1_000_000_000
+
+fn usage() -> runner.MainError {
+    Usage(Exit(status: 64u8))
+}
+
+/// What `directory.json` holds: the three origins a guest is told (§4.1), each
+/// `https://host[:port]`. `front` is also where the worker reaches every `Repo` Place.
+type Settings {
+    front: String,
+    broker: String,
+    bucket: String
+}
+
+fn settings_of(json: String) -> Result[Settings, String] {
+    region r {
+        let doc = std.json.parse(r, json) ?=> |_| "fank-directory: directory.json is not JSON"
+        let Obj(members) = doc else {
+            return Error("fank-directory: directory.json is not an object")
+        }
+        let origin = scoped fn(name: String) -> Result[String, String] {
+            let Some(found) = std.json.find(members, name) else {
+                return Error("fank-directory: directory.json has no \(name)")
+            }
+            let Str(t) = found else {
+                return Error("fank-directory: \(name) is not text")
+            }
+            let Some(_) = std.string.strip_prefix(text.as_string(t), "https://") else {
+                return Error("fank-directory: \(name) is not an https origin")
+            }
+            Ok(string.from(text.as_string(t)))
+        }
+        Ok(Settings(front: origin("front")?, broker: origin("broker")?, bucket: origin("bucket")?))
+    }
+}
+
+fn settings(state: Dir) -> Result[Settings, String] waits {
+    let mut raw: Bytes = list.new()
+    if let Error(_) = std.file.read_bounded(state, mut raw, SETTINGS, FILE_MAX) {
+        return Error("fank-directory: cannot read directory.json")
+    }
+    settings_of(string.from_utf8(take raw) ?=> |_| "fank-directory: directory.json is not UTF-8")
+}
+
+/// The Directory's Ed25519 key (§1.3). The first start makes it and keeps it in `state`,
+/// wrapped under `kek`; every later start unwraps that file. A file that cannot be read or
+/// unwrapped is never replaced: every `Repo` Place holds this key's public half in its seed,
+/// and a new key would open none of them.
+fn signing_key(state: Dir, random: Random, kek: Secret) -> Result[Secret, String] waits {
+    let mut kept: Bytes = list.new()
+    match std.file.read_bounded(state, mut kept, KEY_FILE, FILE_MAX) {
+        Ok(()) => Ok(secret.unwrap(kek, kept,
+            KEY_USE) ?=> |_| "fank-directory: signing.key does not open under the key-encryption key"),
+        Error(ReadError(Io(NotFound))) => {
+            let mut public: Bytes = list.with_capacity(PUBLIC_BYTES)
+            let made = secret.sign_key(Ed25519, random, KEY_USE,
+                mut public) ?=> |_| "fank-directory: cannot make the signing key"
+            let mut wrapped: Bytes = list.with_capacity(FILE_MAX)
+            let _ = secret.wrap(kek, made,
+                mut wrapped) ?=> |_| "fank-directory: cannot wrap the signing key"
+            if let Error(_) = std.file.replace(state, KEY_FILE, wrapped) {
+                return Error("fank-directory: cannot keep signing.key")
+            }
+            Ok(take made)
+        },
+        Error(_) => Error("fank-directory: cannot read signing.key"),
+    }
+}
+
+/// The public half of the signing key: the body of every child's seed, and what the broker and
+/// each host verify a token with.
+fn verify_key(signing: Secret) -> Result[Bytes, String] {
+    let mut out: Bytes = list.with_capacity(PUBLIC_BYTES)
+    let _ = secret.public_key(signing, Ed25519,
+        mut out) ?=> |_| "fank-directory: the signing key has no public half"
+    Ok(take out)
+}
+
+/// The digest `Repo` Places are configured with (§2.2): of the `fank_plan` closure this build
+/// carries, the same archive a `Repo` Place of this build evaluates in.
+fn closure_digest() -> plan.Digest {
+    let h = std.sha256.hash(closure.archive())
+    let mut raw: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut raw, h[i])
+    }
+    plan.Digest(sha256: take raw)
+}
+
+/// The Front's wire origin: `wss://host[:port]` of its `https` origin.
+fn wire_origin(front: String) -> String {
+    match std.string.strip_prefix(front, "https://") {
+        Some(rest) => "wss://\(rest)",
+        None => string.from(front),
+    }
+}
+
+// ---- The Place, in its own task ---------------------------------------------------------------
+type Hosted: send {
+    config: runner.PlaceConfig[directory.Grant, directory.Tables, directory.Grant],
+    stop: Receiver[()],
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]],
+    ended: Sender[()],
+    errors: Stderr
+}
+
+fn host_place(take h: Hosted) -> Result[runner.Ended, runner.StartError] waits {
+    let Hosted(config: take config, stop: take stop, status: take status, watch: take watch,
+        ended: take ended, errors: errors) = take h
+    let outcome = runner.operate_report(take config, take stop, status, Some(take watch), errors)
+    let _ = channel.send(ended, ())
+    take outcome
+}
+
+/// Whether the Place reached `Ready`. False when it ended first.
+fn ready(watching: Receiver[Receiver[runner.Phase]]) -> bool waits {
+    let Ok(take phases) = channel.receive(watching) else {
+        return false
+    }
+    loop {
+        match channel.receive(phases) {
+            Ok(Ready) => return true,
+            Ok(_) => {},
+            Error(_) => return false,
+        }
+    }
+}
+
+// ---- The worker's outside (§1.3) --------------------------------------------------------------
+/// What the Directory process answers its worker with.
+type Held {
+    grant: tenants.effects.Grant,
+    git: work.outside.Git,
+    driver: work.outside.Driver,
+    /// `wss://host[:port]` of the Front.
+    front: String,
+    net: Net,
+    clock: Clock,
+    errors: Stderr
+}
+
+fn told(o: Held, ask: work.Ask) -> work.Told waits {
+    match ask {
+        Child(job) => Answered(work.outside.child(o.grant, job)),
+        Census => work.outside.census(o.grant),
+        Way(base) => work.outside.way(o.net, o.clock, o.front, base, System, WAY_MS),
+        Read(remote, req) => work.outside.read(o.git, remote, req),
+        // An operator alert is a line on the process's log.
+        Act(Alert(slot, text), _) => {
+            let _ = stderr.write(o.errors,
+                "fank-directory: alert: repository \(slot.repo) run \(slot.run) pack \(slot.pack) generation \(slot.gen): \(text)\n")
+            Nothing
+        },
+        Act(job, brief) => work.outside.act(o.driver, job, brief),
+    }
+}
+
+/// The worker's whole life: a session to its own Place at `home`, opened again whenever it is
+/// lost, until the Place has ended.
+fn work_until(o: Held, ended: Receiver[()], signing: Secret, public: Bytes, home: Addr,
+    tasks: Tasks, random: Random) waits {
+    loop {
+        match work.open(tasks, o.net, o.clock, random, std.jwt.signer(EdDsa, random, secret.share(
+            signing)), clone(public), home, "127.0.0.1", closure_digest()) {
+            Ok(take w) => {
+                let why = work.run(take w, scoped fn(ask: work.Ask) -> work.Told waits {
+                    told(o, ask)
+                })
+                let _ = stderr.write(o.errors, "\(why)\n")
+            },
+            Error(why) => {
+                let _ = stderr.write(o.errors, "\(why)\n")
+            },
+        }
+        if let Ok(()) = channel.try_receive(ended) {
+            return
+        }
+        clock.sleep_ns(o.clock, AGAIN_NS)
+    }
+}
+
+/// `d` is the Directory's store, `state` holds `directory.json` and the wrapped signing key.
+/// `kek` (use `wrap`) wraps that key and the Boat tokens, `hub` (use `mac`) derives each child's
+/// seed (TEN-6), `boat_client` is the Boat OAuth client's secret, whose id is `BOAT_CLIENT_ID`.
+pub fn main(d: Dir, state: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, a: Args,
+    process: Process, errors: Stderr, class: places.Places, kek: Secret, hub: Secret,
+    boat_client: Secret, vars: Env, telemetry: Telemetry) -> Result[(), Exit] waits {
+    let refused = scoped fn(take why: String) -> runner.MainError waits {
+        let _ = stderr.write(errors, "\(why)\n")
+        usage()
+    }
+    runner.main(a, process, errors, tasks, c, code.describe(directory.place), code.describe(
+        directory.schema), scoped fn() -> Result[runner.PlaceConfig[directory.Grant,
+        directory.Tables, directory.Grant], runner.MainError] waits {
+        let signing = signing_key(state, random, kek) ?=> refused
+        let started = directory.Start(verify_key: verify_key(signing) ?=> refused,
+            backing: runner.disk_backing(d), selection: runner.launch_selection(a) ?=> Usage,
+            listen: Tcp(std.net.localhost(0u16)))
+        Ok(directory.settings(take started, c, random, tasks, n, telemetry))
+    }, scoped fn(take configured: runner.PlaceConfig[directory.Grant, directory.Tables,
+        directory.Grant], take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
+        let s = settings(state) ?=> refused
+        let signing = signing_key(state, random, kek) ?=> refused
+        let public = verify_key(signing) ?=> refused
+        let Ok(take provider) = boat.connect(n, c, tasks, vars, secret.share(boat_client),
+            secret.share(kek), None) else {
+            return Error(refused("fank-directory: no Boat client (BOAT_CLIENT_ID)"))
+        }
+        let Some(take driver) = work.outside.driver(take provider, std.jwt.signer(EdDsa, random,
+            secret.share(signing)), c, s.front, s.broker, s.bucket) else {
+            return Error(refused("fank-directory: directory.json names an origin with no host"))
+        }
+        let Some(take git) = work.outside.git(n, c, tasks) else {
+            return Error(refused("fank-directory: no HTTP client for git"))
+        }
+        let mut classes: Map[String, places.Places] = map.new()
+        map.insert(mut classes, string.from(iface.REPO_CLASS), places.within(class, b""))
+        let held = Held(grant: tenants.effects.Grant(classes: take classes, hub: secret.share(hub)),
+            git: take git, driver: take driver, front: wire_origin(s.front), net: n, clock: c,
+            errors: errors)
+        let need = runner.operate_task_bytes(configured) ?=> Start
+        let status = runner.status_root() ?=> |take cap| Start(runner.hosting_shortage(take cap))
+        let (watch, watching): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
+            channel.new(1u64)
+        let (ending, ended): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let place = match task.try_spawn(tasks, bytes int.saturating_add(need, WORKING_BYTES),
+            Hosted(config: take configured, stop: take stop, status: latest.handle(status),
+            watch: take watch, ended: take ending, errors: errors), host_place) {
+            Ok(take spawned) => take spawned,
+            Error((take cap, _)) => return Error(Start(runner.hosting_shortage(take cap))),
+        }
+        if ready(watching) {
+            if let Some(home) = latest.read(status).addr {
+                work_until(held, ended, signing, public, home, tasks, random)
+            }
+        }
+        match task.join(take place) {
+            Ok(take outcome) => Ok((take outcome) ?=> Start),
+            Error(_) => Error(Start(Missing("operate"))),
+        }
+    })
+}

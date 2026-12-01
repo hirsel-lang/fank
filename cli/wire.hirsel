@@ -7,23 +7,38 @@ const CALL_MS: u32 = 30_000
 /// How long one wait for new log rows lasts before `follow` looks at its sink again.
 const TAIL_MS: u64 = 15_000
 
-/// A session as the bearer of `token`, the CLI token `fank login` stored.
-pub fn open(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr, authority: Bytes,
+/// A session over `way` to a repository's Place, as the bearer of `token`, the CLI token
+/// `fank login` stored.
+pub fn open(tasks: Tasks, clock: Clock, random: Random, take way: runner.wire_client.Route,
     token: String) -> Result[runner.client.Client, String] waits {
-    open_at(tasks, net, clock, random, repo.entry_keys(), address, authority, token)
+    open_at(tasks, clock, random, repo.entry_keys(), take way, token)
 }
 
-/// A session to the Place whose entries `keys` names, as the bearer of `token`.
-pub fn open_at(tasks: Tasks, net: Net, clock: Clock, random: Random, keys: List[Bytes],
-    address: Addr, authority: Bytes, token: String) -> Result[runner.client.Client, String] waits {
+/// The route to the Place at `path` of the Front whose wire URL is `front` (`ws://host:port`
+/// or `wss://host`), verified under WebPKI trust.
+// Hirsel gap: runner.wire_client.route admits only the path /hirsel, so a repository's Place at
+// its Front route /place/<PlaceKey>/hirsel has no route.
+pub fn front_route(net: Net, clock: Clock, front: String, path: String) -> Result[
+    runner.wire_client.Route, String] waits {
+    let until = At(clock, host.mono_ns(clock) + OPEN_MS * 1_000_000)
+    match runner.wire_client.route(net, "\(front)\(path)", System, until) {
+        Ok(take found) => Ok(take found),
+        Error(_) => Error("fank: no wire route to \(front)\(path)"),
+    }
+}
+
+/// A session over `way` to the Place whose entries `keys` names, as the bearer of `token`.
+pub fn open_at(tasks: Tasks, clock: Clock, random: Random, keys: List[Bytes],
+    take way: runner.wire_client.Route, token: String) -> Result[runner.client.Client,
+    String] waits {
     let mut held: Bytes = list.new()
     list.append(mut held, string.as_bytes(token))
     let source: runner.credential.Credential = Provider(fn() -> Option[Bytes] {
         Some(clone(held))
     })
-    match runner.client.client_at(tasks, runner.client.worker_cost(SocketWithProvider), net, clock,
-        random, keys, std.wsock.defaults(std.http_origin.native_origin()), address, authority,
-        take source, None, OPEN_MS) {
+    match runner.client.client_route(tasks, runner.client.worker_cost(SocketWithProvider), take way,
+        clock, random, keys, std.wsock.defaults(std.http_origin.native_origin()), take source, None,
+        OPEN_MS) {
         Ok(take c) => Ok(take c),
         Error(_) => Error("fank: cannot reach the Place"),
     }

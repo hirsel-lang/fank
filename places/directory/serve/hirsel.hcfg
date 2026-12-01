@@ -1,0 +1,34 @@
+// The `FleetDirectory` program: the Directory's Place and its worker in one process (SPEC §1.1,
+// §1.3). Entry: `hirsel.ai/fank/directory_serve@1/serve/main`. It holds the `Repo` class's
+// `places.Places`, which only a platform host grants, so `hirsel run` does not start it.
+pkg_v1.Package(
+    name: "hirsel.ai/fank/directory_serve",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    charge: ChargeV1,
+    sources: [("serve.hirsel", "serve")],
+    guest_archives: Some([("closure", "pipeline")]),
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("tenants", Toolchain(package: "tenants", major: 1, authority: [])),
+        ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../../../iface",
+            authority: [])),
+        ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../../../plan",
+            authority: [])),
+        ("pipeline", Path(package: "hirsel.ai/fank/pipeline", major: 1, path: "../../../pipeline",
+            authority: [])),
+        ("boat", Path(package: "hirsel.ai/boat", major: 1, path: "../../../boat", authority: [Clock,
+            Env, Net, Secret, Tasks])),
+        ("directory_kernel", Path(package: "hirsel.ai/fank/directory_kernel", major: 1,
+            path: "../../../kernel/directory", authority: [])),
+        ("directory", Path(package: "hirsel.ai/fank/directory", major: 1, path: "..", authority: [
+            Clock, Dir, Random, Secret, Tasks])),
+        ("work", Path(package: "hirsel.ai/fank/directory_work", major: 1, path: "../work",
+            authority: [Clock, Dir, Env, Net, Places, Random, Secret, Tasks])),
+        ("token", Path(package: "hirsel.ai/fank/token", major: 1, path: "../../../token",
+            authority: [Random, Secret])),
+    ],
+    tests: Some(Tests(sources: [("laws.hirsel", "serve")], root_limit: Some(268435456), grants: [
+        Clock, Dir(".")], runs: [])),
+)
