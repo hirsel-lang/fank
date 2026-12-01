@@ -40,10 +40,22 @@ source = "member:cli"
 edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank/logs@1", "hirsel.ai/fank/repo@1", "runner@1", "std@1"]
 
 [[package]]
+id = "hirsel.ai/fank/directory@1"
+version = "1.0.0"
+source = "member:places/directory"
+edges = ["hirsel.ai/fank/directory_kernel@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank/token@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
 id = "hirsel.ai/fank/directory_kernel@1"
 version = "1.0.0"
 source = "member:kernel/directory"
 edges = ["hirsel.ai/cron@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank_plan@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/fank/directory_work@1"
+version = "1.0.0"
+source = "member:places/directory/work"
+edges = ["hirsel.ai/fank/directory@1", "hirsel.ai/fank/directory_kernel@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank/repo@1", "hirsel.ai/fank/repo_kernel@1", "hirsel.ai/fank/token@1", "hirsel.ai/fank_plan@1", "runner@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/fank/evaluator@1"
@@ -115,7 +127,7 @@ edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank_plan@1", "std@1"]
 id = "hirsel.ai/fank/wire_laws@1"
 version = "1.0.0"
 source = "member:laws/wire"
-edges = ["hirsel.ai/fank/agent@1", "hirsel.ai/fank/cli@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank/logs@1", "hirsel.ai/fank/repo@1", "hirsel.ai/fank/repo_kernel@1", "hirsel.ai/fank/token@1", "hirsel.ai/fank_plan@1", "runner@1", "std@1", "store@1"]
+edges = ["hirsel.ai/fank/agent@1", "hirsel.ai/fank/cli@1", "hirsel.ai/fank/directory@1", "hirsel.ai/fank/directory_kernel@1", "hirsel.ai/fank/directory_work@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank/logs@1", "hirsel.ai/fank/repo@1", "hirsel.ai/fank/repo_kernel@1", "hirsel.ai/fank/token@1", "hirsel.ai/fank_plan@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fank_plan@1"

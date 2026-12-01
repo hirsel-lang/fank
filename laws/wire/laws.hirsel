@@ -1,9 +1,9 @@
-// Laws of the wire between a `Repo` Place and its callers (docs/SPEC.md §1.3, §3.5, §4.2, §6.5),
-// over a loopback session. The kernel's own behaviour is `laws/`. These catch what only the
-// shells can get wrong: who a token binds as, an effect or an offer that never reaches its
-// queue, a guest call that reaches a pack it was not minted for, and an agent or CLI call that
-// names the wrong entry or loses its reply.
-
+// Laws of the wire between the Places and their callers (docs/SPEC.md §1.3, §3.5, §3.7, §4.2,
+// §6.5), over loopback sessions. The kernels' own behaviour is `laws/`. These catch what only
+// the shells can get wrong: who a token binds as, an effect, an offer or an act that never
+// reaches its queue, a guest call that reaches a pack it was not minted for, an agent or CLI
+// call that names the wrong entry or loses its reply, and a worker that carries a message to
+// the wrong Place or never reports it.
 // Bug law: a run crosses the wire once, and only for the callers its tokens name.
 //   - `fank run` by a maintainer (the CLI's `submit`) starts a run; the same nonce again answers
 //     the same run; an anonymous caller and a token signed by another key start none.
@@ -26,8 +26,8 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     let started = repo.Start(directory_key: unhex(VERIFY_KEY), audience: string.from(PLACE),
         repo: REPO, evaluate: decode_plan, backing: runner.memory_backing(), selection: Current(
         0u64), listen: Tcp(std.net.localhost(0u16)))
-    let running = match runner.fixture.start(repo.settings(take started, clock, random, tasks,
-        net), 5000u64) {
+    let running = match runner.fixture.start(repo.settings(take started, clock, random, tasks, net),
+        5000u64) {
         Ok(take f) => take f,
         Error(Start(problem)) => return Error(runner.start_text(problem)),
         Error(_) => return Error("the Place did not start in time"),
@@ -37,9 +37,8 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     let theirs = signer(random, OTHER_KEY)
     let until = host.wall_ms(clock) + 600000u64
     let ada = text_bytes("google:ada")
-
-    let mut fleet = dial(tasks, net, clock, random, address, Some(mint(ours, PLACE,
-        Directory, list.new(), until))) ?=> |_| "FleetDirectory could not connect"
+    let mut fleet = dial(tasks, net, clock, random, address, Some(mint(ours, PLACE, Directory,
+        list.new(), until))) ?=> |_| "FleetDirectory could not connect"
     let mut trusted: List[String] = list.new()
     list.push(mut trusted, string.from("refs/heads/main"))
     let mut closure: Bytes = list.new()
@@ -50,13 +49,12 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     call(mut fleet, runner.client.transact_entry(code.describe(repo.member)), repo.Member(
         who: iface.Subject(id: string.from("google:ada")), email: string.from("ada@example.com"),
         grant: Some(Maintain), version: 1u64))?
-
     let go = repo.Submit(ref_name: None, sha: None, nonce: text_bytes("n1"))
     let submit_entry: runner.client.Callee[repo.Submit, Result[Option[u64], repo.Fault]] =
         runner.client.transact_entry(code.describe(repo.submit))
     // Callers that must start nothing.
-    let mut nobody = dial(tasks, net, clock, random, address, None) ?=> |_|
-        "an anonymous reader could not connect"
+    let mut nobody = dial(tasks, net, clock, random, address,
+        None) ?=> |_| "an anonymous reader could not connect"
     match call(mut nobody, submit_entry, clone(go)) {
         Error("denied") => {},
         _ => return Error("an anonymous caller started a run"),
@@ -72,23 +70,20 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
         grant: Some(Admin), version: 1u64)) {
         return Error("a Directory token for another Place was admitted")
     }
-
     // `fank run`, with no `--ref`: the repository's default ref.
-    let mut person = cli.open(tasks, net, clock, random, address, b"127.0.0.1", mint_text(ours,
-        "", Cli, clone(ada), until))?
+    let mut person = cli.open(tasks, net, clock, random, address, b"127.0.0.1", mint_text(ours, "",
+        Cli, clone(ada), until))?
     let asked = cli.RunArgs(repo: string.from("hirsel-lang/fank"), ref_name: None, sha: None,
         wait: false)
     let run = cli.submit(mut person, asked, text_bytes("n1"))?
     if cli.submit(mut person, asked, text_bytes("n1"))? != run {
         return Error("the same nonce started a second run")
     }
-
     let serving = runner.client.serve(mut fleet, repo.effects_view(), runner.client.transact_entry(
-        code.describe(repo.effect_claim)), repo.effects_queue(), 5000u32, 5000u64) ?=> |_|
-        "no effects view"
+        code.describe(repo.effect_claim)), repo.effects_queue(), 5000u32,
+        5000u64) ?=> |_| "no effects view"
     let mut source: Bytes = list.new()
-    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[plan.Plan]), main_plan(),
-        mut source)
+    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[plan.Plan]), main_plan(), mut source)
     let fetched = iface.Fetched(sha: commit(), head_src: Some(take source), base_src: None,
         changed: list.new(), oids: list.new(), author_email: string.from("ada@example.com"))
     match drain(mut fleet, serving, FetchDone(clone(fetched)), is_fetch)? {
@@ -106,7 +101,6 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     }
     call(mut fleet, runner.client.transact_entry(code.describe(repo.slot_event)), repo.SlotNote(
         pack: clone(pack), event: Up(string.from("vm-1"))))?
-
     // The next generation of the same pack: its token is valid, its pack is not the live one.
     let later = iface.PackRef(run: pack.run, pack: pack.pack, gen: pack.gen + 1u32)
     let mut stale = dial(tasks, net, clock, random, address, Some(mint(ours, PLACE, Pack,
@@ -116,7 +110,6 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     if let Some(_) = call(mut stale, claim_entry, repo.pack_queue(pack.run, pack.pack))? {
         return Error("a guest of another generation was handed the step")
     }
-
     // The agent's link, started from the offer a VM is created with.
     let (inbox, events): (Sender[agent.In], Receiver[agent.In]) = channel.new(64)
     let offer = agent.Offer(place: "http://127.0.0.1:\(address.port)", broker: string.new(),
@@ -179,7 +172,6 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     if !rows[0].open || !quiet {
         return Error("the first control row is not an open pack with no cancel order")
     }
-
     // `fank logs <run> hello`.
     let Some(found) = cli.locate(mut person, tasks, run, "hello")? else {
         return Error("the step was not found by its name")
@@ -198,7 +190,6 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     if read != line || end != 6u64 {
         return Error("the log read is not what the agent appended")
     }
-
     let _ = channel.send(link.orders, Reset)
     runner.client.leave(mut fleet, take serving)
     runner.client.close(take stale)
@@ -207,5 +198,255 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     match runner.fixture.end(take running, 5000u64) {
         Ok(Stopped(_)) => Ok(()),
         _ => Error("the Place did not stop"),
+    }
+}
+
+// Bug law: a repository added to the fleet is served by its own Place, through the Directory's
+// worker alone. Nothing here is done by hand on the Directory's behalf.
+//   - A person who is no fleet admin adds no repository, and a `Directory` token minted for a
+//     `Repo` Place does not open the Directory as its worker.
+//   - `fank repo add` by a fleet admin has the child `r-1.1` ensured (the first repository, in
+//     its first key epoch) and becomes `Active` where the platform said the child is reached.
+//   - The adder's `Admin` row reaches the child, so they can run there. A person with no grant
+//     cannot; a grant made in the Directory lets them, and its removal stops them again.
+//   - `fank run` with no `--ref` reads the pipeline from the remote the repository was added
+//     with, at `refs/heads/main` for the default branch `main`; the step it plans exists
+//     afterwards, and Boat is asked for the VM of that run's pack.
+//   - `fank repo remove` has the child removed, and its slug then names nothing.
+// Wrong shells it catches: a child named or addressed otherwise than its tokens' audience, a
+// creation that is never reported or reported before the child holds its settings, an outbox
+// message sent to another entry or never marked delivered, an effect answered without the
+// Directory or with another repository's remote, an act that is queued but never handed to the
+// worker, and a removal that leaves the child.
+@test
+fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[
+    (), String] waits {
+    let fleet_start = directory.Start(verify_key: unhex(VERIFY_KEY),
+        backing: runner.memory_backing(), selection: Current(0u64), listen: Tcp(std.net.localhost(
+        0u16)))
+    let fleet = match runner.fixture.start(directory.settings(take fleet_start, clock, random,
+        tasks, net), 5000u64) {
+        Ok(take f) => take f,
+        Error(Start(problem)) => return Error(runner.start_text(problem)),
+        Error(_) => return Error("the Directory's Place did not start in time"),
+    }
+    let home = option.unwrap(runner.fixture.status(fleet).addr)
+    // The child, as the platform starts it at `places.ensure`: from its seed, under its key.
+    let child_start = repo.Start(directory_key: unhex(VERIFY_KEY), audience: string.from("r-1.1"),
+        repo: 1u64, evaluate: decode_plan, backing: runner.memory_backing(), selection: Current(
+        0u64), listen: Tcp(std.net.localhost(0u16)))
+    let child = match runner.fixture.start(repo.settings(take child_start, clock, random, tasks,
+        net), 5000u64) {
+        Ok(take f) => take f,
+        Error(Start(problem)) => return Error(runner.start_text(problem)),
+        Error(_) => return Error("the child did not start in time"),
+    }
+    let there = option.unwrap(runner.fixture.status(child).addr)
+    let ours = signer(random, SIGNING_KEY)
+    let until = host.wall_ms(clock) + 600000u64
+    let ada = text_bytes("google:ada")
+    let bob = text_bytes("google:bob")
+    // The operator, on the Directory's own host: the first fleet admin, and a sign-in.
+    let mut operator = dial_keys(tasks, net, clock, random, home, Some(mint(ours, "fleet",
+        Directory, list.new(), until)),
+        directory.entry_keys()) ?=> |_| "the operator could not connect"
+    let seed_entry: runner.client.Callee[directory_kernel.AdminName, Result[(), directory.Fault]] =
+        runner.client.transact_entry(code.describe(directory.admin_seed))
+    fleet_call(mut operator, seed_entry, directory_kernel.AdminName(subject: iface.Subject(
+        id: string.from("google:ada")), email: string.from("ada@example.com")))?
+    fleet_call(mut operator, runner.client.transact_entry(code.describe(directory.signed_in)),
+        directory_kernel.SignIn(subject: iface.Subject(id: string.from("google:bob")),
+        email: string.from("bob@example.com")))?
+    if let Ok(take opened) = dial_keys(tasks, net, clock, random, home, Some(mint(ours, "r-1.1",
+        Directory, list.new(), until)), directory.entry_keys()) {
+        let mut wrong = take opened
+        let named = fleet_call(mut wrong, seed_entry, directory_kernel.AdminName(
+            subject: iface.Subject(id: string.from("google:eve")), email: string.from(
+            "eve@example.com")))
+        runner.client.close(take wrong)
+        if let Ok(_) = named {
+            return Error("a Directory token for a Repo Place was admitted as the worker")
+        }
+    }
+    let mut ada_home = dial_keys(tasks, net, clock, random, home, Some(mint(ours, "", Cli, clone(
+        ada), until)), directory.entry_keys()) ?=> |_| "a person could not connect"
+    let mut bob_home = dial_keys(tasks, net, clock, random, home, Some(mint(ours, "", Cli, clone(
+        bob), until)), directory.entry_keys()) ?=> |_| "a person could not connect"
+    let add_entry: runner.client.Callee[directory.RepoNew, Result[u64, directory.Fault]] =
+        runner.client.transact_entry(code.describe(directory.repo_add))
+    let mut trusted: List[String] = list.new()
+    list.push(mut trusted, string.from("refs/heads/main"))
+    let added = directory.RepoNew(slug: string.from("hirsel-lang/fank"), git_url: string.from(
+        "https://git.example/fank.git"), public: false, default_branch: string.from("main"),
+        trusted_refs: take trusted, webhook_secret: list.new())
+    match fleet_call(mut bob_home, add_entry, clone(added)) {
+        Error("denied") => {},
+        _ => return Error("a person who is no fleet admin added a repository"),
+    }
+    fleet_call(mut ada_home, runner.client.transact_entry(code.describe(directory.boat_connect)),
+        directory.BoatLink(org: string.from("org-1"), access: text_bytes("wrapped"),
+        refresh: text_bytes("wrapped"), scopes: list.new(), expires_ms: until))?
+    if fleet_call(mut ada_home, add_entry, clone(added))? != 1u64 {
+        return Error("the first repository is not repository 1")
+    }
+    let mut closure: Bytes = list.new()
+    list.fill(mut closure, 32, 2u8)
+    let mut w = work.open(tasks, net, clock, random, signer(random, SIGNING_KEY), home, "127.0.0.1",
+        plan.Digest(sha256: take closure))?
+    let mut source: Bytes = list.new()
+    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[plan.Plan]), boat_plan(), mut source)
+    let mut world = World(reach: "127.0.0.1:\(there.port)", fetched: iface.Fetched(sha: commit(),
+        head_src: Some(take source), base_src: None, changed: list.new(), oids: list.new(),
+        author_email: string.from("ada@example.com")), ensured: list.new(), removed: list.new(),
+        read: list.new(), created: list.new())
+    // The child is ensured, given its settings and reported.
+    let mut active = false
+    for _ in 0u64 .. 60u64 {
+        let _ = fleet_turn(mut w, mut world, 100u64)?
+        if let Some(seen) = looked(mut ada_home, tasks, "hirsel-lang/fank")? {
+            if let Active = seen.state {
+                match seen.reach {
+                    Some(reach) => if reach != world.reach {
+                        return Error("the repository is Active somewhere else than its child")
+                    },
+                    None => return Error("the repository is Active with no reach"),
+                }
+                active = true
+                break
+            }
+        }
+    }
+    if !active {
+        return Error("the added repository never became Active")
+    }
+    if list.len(world.ensured) == 0 {
+        return Error("the repository became Active with no child ensured")
+    }
+    for c in world.ensured {
+        if c.repo != 1u64 || c.epoch != 1u32 {
+            return Error("the child ensured is not r-1.1")
+        }
+    }
+    if let Some(_) = looked(mut bob_home, tasks, "hirsel-lang/fank")? {
+        return Error("a private repository was shown to a person with no grant")
+    }
+    // `fank run` by the adder, whose only grant is the `Admin` row the Directory sent.
+    let asked = cli.RunArgs(repo: string.from("hirsel-lang/fank"), ref_name: None, sha: None,
+        wait: false)
+    let mut ada_there = cli.open(tasks, net, clock, random, there, b"127.0.0.1", mint_text(ours, "",
+        Cli, clone(ada), until))?
+    let mut bob_there = cli.open(tasks, net, clock, random, there, b"127.0.0.1", mint_text(ours, "",
+        Cli, clone(bob), until))?
+    let mut started: Option[u64] = None
+    for _ in 0u64 .. 60u64 {
+        if let Ok(id) = cli.submit(mut ada_there, asked, text_bytes("n1")) {
+            started = Some(id)
+            break
+        }
+        let _ = fleet_turn(mut w, mut world, 100u64)?
+    }
+    let Some(run) = started else {
+        return Error("the adder's Admin row never reached the repository's Place")
+    }
+    if let Ok(_) = cli.submit(mut bob_there, asked, text_bytes("n2")) {
+        return Error("a person with no grant started a run")
+    }
+    // The run's pipeline is read through the Directory, and its pack's VM is asked of Boat.
+    let mut planned = false
+    for _ in 0u64 .. 100u64 {
+        let _ = fleet_turn(mut w, mut world, 100u64)?
+        if let Some(_) = cli.locate(mut ada_there, tasks, run, "hello")? {
+            planned = true
+            break
+        }
+    }
+    if !planned {
+        return Error("the run's pipeline was never read and planned")
+    }
+    if list.len(world.read) == 0 {
+        return Error("the run was planned without a read of its remote")
+    }
+    for r in world.read {
+        if r.0 != "https://git.example/fank.git" || !plan.forge_eq(r.1, "refs/heads/main") {
+            return Error(
+                "the pipeline was not read from the repository's remote at its default branch")
+        }
+    }
+    for _ in 0u64 .. 100u64 {
+        if list.len(world.created) > 0 {
+            break
+        }
+        let _ = fleet_turn(mut w, mut world, 100u64)?
+    }
+    if list.len(world.created) == 0 {
+        return Error("Boat was never asked for the pack's VM")
+    }
+    for slot in world.created {
+        if slot.repo != 1u64 || slot.run != run {
+            return Error("Boat was asked for a VM of another run")
+        }
+    }
+    // A grant made in the Directory, and its removal.
+    let grant_entry: runner.client.Callee[directory.MemberChange, Result[(), directory.Fault]] =
+        runner.client.transact_entry(code.describe(directory.member_set))
+    fleet_call(mut ada_home, grant_entry, directory.MemberChange(repo: 1u64, email: string.from(
+        "bob@example.com"), grant: Some(Maintain)))?
+    let mut allowed = false
+    for _ in 0u64 .. 60u64 {
+        let _ = fleet_turn(mut w, mut world, 100u64)?
+        if let Ok(_) = cli.submit(mut bob_there, asked, text_bytes("n3")) {
+            allowed = true
+            break
+        }
+    }
+    if !allowed {
+        return Error("a grant made in the Directory never reached the repository's Place")
+    }
+    fleet_call(mut ada_home, grant_entry, directory.MemberChange(repo: 1u64, email: string.from(
+        "bob@example.com"), grant: None))?
+    let mut stopped = false
+    for _ in 0u64 .. 60u64 {
+        let _ = fleet_turn(mut w, mut world, 100u64)?
+        if let Error(_) = cli.submit(mut bob_there, asked, text_bytes("n4")) {
+            stopped = true
+            break
+        }
+    }
+    if !stopped {
+        return Error("a removed grant still started runs")
+    }
+    // `fank repo remove`.
+    fleet_call(mut ada_home, runner.client.transact_entry(code.describe(directory.repo_remove)),
+        1u64)?
+    for _ in 0u64 .. 60u64 {
+        if list.len(world.removed) > 0 {
+            break
+        }
+        let _ = fleet_turn(mut w, mut world, 100u64)?
+    }
+    if list.len(world.removed) == 0 {
+        return Error("the removed repository's child was never removed")
+    }
+    for c in world.removed {
+        if c.repo != 1u64 || c.epoch != 1u32 {
+            return Error("the child removed is not r-1.1")
+        }
+    }
+    if let Some(_) = looked(mut ada_home, tasks, "hirsel-lang/fank")? {
+        return Error("a removed repository is still found by its slug")
+    }
+    work.close(take w)
+    runner.client.close(take ada_there)
+    runner.client.close(take bob_there)
+    runner.client.close(take ada_home)
+    runner.client.close(take bob_home)
+    runner.client.close(take operator)
+    match runner.fixture.end(take child, 5000u64) {
+        Ok(Stopped(_)) => {},
+        _ => return Error("the child did not stop"),
+    }
+    match runner.fixture.end(take fleet, 5000u64) {
+        Ok(Stopped(_)) => Ok(()),
+        _ => Error("the Directory's Place did not stop"),
     }
 }

@@ -1,7 +1,6 @@
 // The harness of the wire laws: a `Repo` Place on a loopback listener, the key that stands for
 // `FleetDirectory`'s, and what the Directory side of the cross-Place interface does by hand (a
-// repository's settings, a member, the completion of each effect).
-
+// repository's settings, a member, the completion of each effect) where a law runs no Directory.
 // RFC 8032 §7.1 test 1: the PKCS#8 private key and its public key.
 pkg const SIGNING_KEY: String =
     "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
@@ -47,8 +46,15 @@ pkg fn decode_plan(source: Bytes, _event: plan.Event) -> Result[plan.Plan, Strin
     }
 }
 
-pkg fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr,
-    take held: Option[Bytes]) -> Result[runner.client.Client, runner.client.CallError] waits {
+pkg fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr, take held: Option[
+    Bytes]) -> Result[runner.client.Client, runner.client.CallError] waits {
+    dial_keys(tasks, net, clock, random, address, take held, repo.entry_keys())
+}
+
+/// A session to the Place whose entry keys are `keys`.
+pkg fn dial_keys(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr,
+    take held: Option[Bytes], take keys: List[Bytes]) -> Result[runner.client.Client,
+    runner.client.CallError] waits {
     let source: runner.credential.Credential = match take held {
         Some(take held_token) => Provider(fn() -> Option[Bytes] {
             Some(clone(held_token))
@@ -56,8 +62,29 @@ pkg fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr,
         None => Anonymous,
     }
     runner.client.client_at(tasks, runner.client.worker_cost(SocketWithProvider), net, clock,
-        random, repo.entry_keys(), std.wsock.defaults(std.http_origin.native_origin()), address,
+        random, take keys, std.wsock.defaults(std.http_origin.native_origin()), address,
         b"127.0.0.1", take source, None, 5000u64)
+}
+
+/// A call to `FleetDirectory`'s Place.
+pkg fn fleet_call[A: codec, R: codec](mut c: runner.client.Client, e: runner.client.Callee[A,
+    Result[R, directory.Fault]], take a: A) -> Result[R, String] waits {
+    match runner.client.call(mut c, e, take a, 5000u32) {
+        Ok(runner.client.Replied(answer: Returned(Ok(take got)), ..)) => Ok(take got),
+        Ok(runner.client.Replied(answer: Returned(Error(Denied(_))), ..)) => Error("denied"),
+        Ok(runner.client.Replied(answer: Returned(Error(_)), ..)) => Error("fault"),
+        Ok(_) => Error("no reply"),
+        Error(_) => Error("no session"),
+    }
+}
+
+/// The repository `slug` names, as the session's caller may see it.
+pkg fn looked(mut c: runner.client.Client, tasks: Tasks, slug: String) -> Result[Option[
+    directory.RepoAt], String] waits {
+    match runner.client.fence(mut c, directory.lookup_view(), string.from(slug), tasks, 5000u64) {
+        Ok(image) => Ok(clone(image.value)),
+        Error(_) => Error("the Directory did not answer a lookup"),
+    }
 }
 
 pkg fn call[A: codec, R: codec](mut c: runner.client.Client, e: runner.client.Callee[A, Result[R,
@@ -73,8 +100,8 @@ pkg fn call[A: codec, R: codec](mut c: runner.client.Client, e: runner.client.Ca
 
 /// Whether a caller holding `held` got `e` committed.
 pkg fn admitted[A: codec, R: codec](tasks: Tasks, net: Net, clock: Clock, random: Random,
-    address: Addr, take held: Bytes, e: runner.client.Callee[A, Result[R, repo.Fault]], take a: A)
-    -> bool waits {
+    address: Addr, take held: Bytes, e: runner.client.Callee[A, Result[R, repo.Fault]],
+    take a: A) -> bool waits {
     let Ok(take opened) = dial(tasks, net, clock, random, address, Some(take held)) else {
         return false
     }
@@ -88,10 +115,19 @@ pkg fn admitted[A: codec, R: codec](tasks: Tasks, net: Net, clock: Clock, random
 }
 
 pkg fn main_plan() -> plan.Plan {
+    plan_on(Firecracker(2, 2048))
+}
+
+/// The same one step, on a Boat sandbox.
+pkg fn boat_plan() -> plan.Plan {
+    plan_on(Boat(string.from("small")))
+}
+
+fn plan_on(take driver: plan.Driver) -> plan.Plan {
     let mut p = plan.new()
     let mut image: Bytes = list.new()
     list.fill(mut image, 32, 1u8)
-    let mut hello = plan.step("hello", Firecracker(2, 2048), plan.Digest(sha256: take image), 600)
+    let mut hello = plan.step("hello", take driver, plan.Digest(sha256: take image), 600)
     let mut words: List[String] = list.new()
     list.push(mut words, string.from("echo"))
     list.push(mut words, string.from("hello"))
@@ -107,11 +143,11 @@ pkg fn commit() -> plan.Sha {
 /// Claims effects from the `directory` queue and completes each (`fetch` for a `Fetch`), until
 /// one for which `wanted` answers true has been completed. That effect is the reply.
 pkg fn drain(mut c: runner.client.Client, serving: runner.client.Serving[runner.triggers.Claimed[
-    iface.Effect], repo.Fault], fetch: iface.EffectResult, wanted: fn(iface.Effect) -> bool) -> Result[
-    iface.Effect, String] waits {
+    iface.Effect], repo.Fault], fetch: iface.EffectResult, wanted: fn(iface.Effect) -> bool) ->
+    Result[iface.Effect, String] waits {
     for _ in 0u64 .. 12u64 {
-        let Some(take held) = runner.client.claim(mut c, serving, 5000u64) ?=> |_| "claim failed"
-        else {
+        let Some(take held) = runner.client.claim(mut c, serving,
+            5000u64) ?=> |_| "claim failed" else {
             return Error("the effect never reached the directory queue")
         }
         let (run, result): (u64, iface.EffectResult) = match held.arg {
@@ -152,8 +188,8 @@ pkg fn is_release(e: iface.Effect) -> bool {
 }
 
 /// The compact token text, as an offer or the CLI's stored login carries it.
-pkg fn mint_text(s: std.jwt.Signer, audience: String, take action: token.Action, take subject: Bytes,
-    expires_ms: u64) -> String {
+pkg fn mint_text(s: std.jwt.Signer, audience: String, take action: token.Action,
+    take subject: Bytes, expires_ms: u64) -> String {
     option.unwrap(token.mint(s, token.Token(audience: string.from(audience), action: take action,
         subject: take subject, expires_ms: expires_ms)))
 }
@@ -176,4 +212,48 @@ pkg fn order(link: agent.Link, events: Receiver[agent.In], clock: Clock, id: u64
             Error(Closed) => return Error("the agent's link ended before it answered call \(id)"),
         }
     }
+}
+
+/// What stands for everything outside the two Places in a law that runs the Directory's worker:
+/// the platform's `places` (the one child, already listening at `reach`), the git remote (it
+/// holds `fetched`) and Boat (it never answers). Everything asked of it is kept.
+pkg type World {
+    reach: String,
+    fetched: iface.Fetched,
+    ensured: List[directory.Child],
+    removed: List[directory.Child],
+    /// The remote and the ref of each read.
+    read: List[(String, plan.Forge)],
+    /// The slot of each VM asked of Boat.
+    created: List[directory_kernel.SlotKey]
+}
+
+fn told(mut world: World, ask: work.Ask) -> work.Told {
+    match ask {
+        Ensure(c) => {
+            list.push(mut world.ensured, clone(c))
+            Reached(string.from("place-1"), string.from(world.reach))
+        },
+        Forget(c) => {
+            list.push(mut world.removed, clone(c))
+            Forgotten
+        },
+        Read(remote, req) => {
+            list.push(mut world.read, (string.from(remote), clone(req.ref_name)))
+            Fetched(FetchDone(clone(world.fetched)))
+        },
+        Act(BoatCreate(slot, _, _, _)) => {
+            list.push(mut world.created, clone(slot))
+            Nothing
+        },
+        Act(_) => Nothing,
+    }
+}
+
+/// One turn of the worker against `world`.
+pkg fn fleet_turn(mut w: work.Worker, mut world: World, within_ms: u64) -> Result[bool,
+    String] waits {
+    work.turn(mut w, scoped fn(ask: work.Ask) -> work.Told {
+        told(mut world, ask)
+    }, within_ms)
 }

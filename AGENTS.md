@@ -61,6 +61,8 @@ Lane 10000 proved the scaffold with the toolchain at `HIRSEL-PIN` built by Buck2
 | `token/` | `hirsel.ai/fank/token` | 10010 | §1.3, §4.1 |
 | `places/repo/` | `hirsel.ai/fank/repo` | 10010 | §1.3, §3.5, §4.2 |
 | `places/repo/serve/` | `hirsel.ai/fank/repo_serve` (entry `serve/main`, a `places.Seed` class child) | 10010 | §1.1 |
+| `places/directory/` | `hirsel.ai/fank/directory` | 10010 | §1.3, §3.7 |
+| `places/directory/work/` | `hirsel.ai/fank/directory_work` | 10010 | §1.3, §3.7 |
 | `evaluator/` | `hirsel.ai/fank/evaluator` | 10004 | §2 |
 | `logs/` | `hirsel.ai/fank/logs` | 10003 | §5.1–5.2 |
 | `redact/` | `hirsel.ai/redact` (published) | 10003 | §5.4 |
@@ -72,7 +74,7 @@ Lane 10000 proved the scaffold with the toolchain at `HIRSEL-PIN` built by Buck2
 | `ui/` | `hirsel.ai/fank/ui` | 10007 | §6 |
 | `agent/` | `hirsel.ai/fank/agent` | 10008 | §4.1–4.2 |
 | `laws/` | `hirsel.ai/fank/laws` | 10001, 10002 | §3.8 |
-| `laws/wire/` | `hirsel.ai/fank/wire_laws` | 10010 | §1.3, §4.2, §6.5 over a loopback wire session |
+| `laws/wire/` | `hirsel.ai/fank/wire_laws` | 10010 | §1.3, §3.7, §4.2, §6.5 over loopback wire sessions |
 | `fcd/` | Rust `fank-fcd` | 10009 | §4.4 |
 
 Every first-wave member is already in `hirsel.hcfg`, so lanes 10001–10009 never edit the workspace manifest. A lane adds dependencies only in its own member's `hirsel.hcfg`. Later members (`places/`, `drivers/boat/`, `hostd/`, `images/`, `deploy/`) are added by the lane that first needs them.

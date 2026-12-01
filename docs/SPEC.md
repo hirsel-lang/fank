@@ -128,6 +128,8 @@ Each names the `/wholehog` option. All are reversible until M1 ships unless mark
 
 Every call is made by `FleetDirectory` with a **fank token** (package `token/`): a JWS with header `{"typ":"fank-v1","alg":"EdDSA"}` over the codec bytes of `Token{audience, action: Directory | Pack | User | Cli, subject, expires_ms}`, signed with `FleetDirectory`'s Ed25519 key. Here the audience is the `Repo` Place's application key `r-<repo id>.<epoch>` (the key `places.ensure` was called with, which the Place reads back from its `places.Seed`; `PlaceKey` is opaque to programs) and the action `Directory`. The `Repo` Place verifies it in its wire bind with the public key it received at creation. Caller issuer `4`, empty subject. fank signs its own token because `auth.mint_scoped` refuses a lifetime over 300 s and a pack token outlives its steps (§4.1); the issuer is not `1` because Runner keeps issuer 1 for its anonymous sessions and refuses a binding that returns it. The Place's own trigger runs are Caller issuer `0`.
 
+The caller on `FleetDirectory`'s side is its **worker** (`places/directory/work/`): a task of the Directory process that is a wire client of the Directory's own Place and of every `Active` `Repo` Place. `FleetDirectory`'s Place holds no `Net`, `Places` or `Secret`. Every act a transition leaves (a Boat or host call, an outbox message, the creation or removal of a child) is written to its claimed-work queue `work` in the same commit, one item per act, and the worker claims it, performs it and reports the outcome with `job_done` or `activated`. The worker opens its own Place with the same token under audience `fleet`, and is Caller issuer `4` there; a `Directory` token for a `Repo` Place does not open it. Everything outside the two Places (the platform's `places`, the git remote, Boat) is asked of one function the worker is given (`directory_work.Outside`).
+
 **Directory → Repo entries** (each `transact_recovered`, keyed as shown):
 
 | Entry | Key | Effect |
@@ -166,7 +168,7 @@ Schedules are `ForgeEvent{key: Tick(..), body: Schedule(..)}` sent through `inge
 | `Schedules{list}` | Replace the repository's cron rows | `()` |
 | `Idle` | Stop claiming until the next `ingest` or observatory action reported by the Front wake | `()` |
 
-`FleetDirectory` claims a `Repo` Place's queue from a granted trigger attempt (`triggers.granted`, grant = `Net` + `Tasks` + `Clock` + the signing key). The attempt loops `claim("directory", 25 s)` while the repository has a non-terminal run or pending items, and re-arms itself with `AfterCommit`. It starts on `ingest` and stops on `Idle`. (F3.)
+The worker claims each `Active` `Repo` Place's queue over its session to that Place: it subscribes to the queue's ready view (`runner.client.serve`), so an idle repository costs one open session and no polling. It hands each claimed effect to the Directory's `effect` entry and completes it at the `Repo` Place with the answer; a `Fetch` is answered by the git read `effect` names (the repository's remote and the request). An effect it could not complete stays claimed until its lease runs out. The worker does not read the `claiming` flag that `Idle` clears. (F3 is not used: the claimant is a wire client, so the Directory's Place needs no `Net` or `Places` grant, and `Places` is a grant a law manifest cannot declare at the pinned toolchain.)
 
 ### 1.4 Building now, against the true interfaces
 
@@ -174,7 +176,7 @@ Nothing in fank has a single-Place mode. What is missing in the platform is repl
 
 | Missing platform piece | Lane | What fank does until it lands |
 |---|---|---|
-| Programmatic Place creation | Place classes, `programmatic-place-design/DESIGN.md` (S&R S1–S3, Runtime R1–R5), library `tenants@1` | `FleetDirectory` calls `places.ensure` through one function. In laws the harness supplies the grant and creates the second Place in-process. In dev the operator runs `hirsel deploy --create` once per test repository (the platform's present path); the catalog row and all code are identical. |
+| Programmatic Place creation | Place classes, `programmatic-place-design/DESIGN.md` (S&R S1–S3, Runtime R1–R5), library `tenants@1` | The worker asks `places.ensure` of the one function it is given (`directory_work.Outside`), so `FleetDirectory`'s Place itself holds no `Places` grant. In laws the harness supplies that function and creates the second Place in-process. In dev the operator runs `hirsel deploy --create` once per test repository (the platform's present path); the catalog row and all code are identical. |
 | One origin over many Places | Runtime 9012 + one-path slices 3–4 | Every Place's base URL is data: `repos.reach`, returned by creation. Today a hosted Place binds its own address, so `reach` is `http://host:port`; after 9012 it is `https://ci.hirsel.ai/place/<PlaceKey>`. No code branches on which. |
 | Another Place's `bind_app` HTTP under `/place/<key>/…` | new Runtime `front-app-route` | Same as above: pages are served by the `Repo` Place at its `reach`. |
 | 3953 | S&R, queued behind 3947 | The kernel (§3) is pure and needs no 3953 to run its laws. The Place wiring lane (10010) starts when 3953's design note is ratified with §3.5's addenda. |
@@ -378,7 +380,7 @@ There are three trigger sources and one intake path.
 
 **Intake.**
 
-4. `forward` (granted trigger attempt) calls the `Repo` Place's `ingest` keyed by the event key, then sets `forwarded`. The call wakes a cold `Repo` Place.
+4. `forward` is an outbox message on the `work` queue: the worker calls the `Repo` Place's `ingest` keyed by the event key and reports it delivered, which sets `forwarded`. The call wakes a cold `Repo` Place.
 5. `ingest` inserts `events[key]`; for an event that starts a run it allocates `run`, assigns the class (§2.5), writes the `runs` row in `Evaluating`, applies the group rule (§3.6), and appends `Fetch` to the `directory` queue. A `PullRequest(Closed)` starts nothing and cancels the PR group's non-terminal runs.
 
 A lost delivery is recovered with the forge's own redeliver action or with `fank run`. Plan evaluation is never inside a webhook sender's timeout: it follows the completion of `Fetch`.
@@ -483,7 +485,7 @@ Firecracker and `Host` slots are admitted against the host's free vCPU and RAM: 
 
 ### 3.7 Repository creation
 
-A fleet admin adds a repository with `fank repo add <git url>` or the form on `/repos/new`. In one transaction `FleetDirectory` allocates `repo`, writes the `repos` row `Creating` with a fresh webhook secret (32 random bytes, sealed and wrapped at once; shown to the admin exactly once, with the hook URL `/hooks/<repo id>`), adds the admin as `Admin` in `members`, and writes a granted trigger that calls `places.ensure(p, key: "r-<repo id>.<epoch>", seed: RepoSeed{repo, directory_key: <Ed25519 public>, …})`, one catalog commit, idempotent by key (a second `ensure` with other seed bytes is `Conflict`). On `Created(reach)` or `Exists(reach)` the row becomes `Active` with `reach` and the derived `PlaceKey`, and every `members` row is sent with `member`. `fank repo remove` sets `Removed`, releases every live slot and calls `places.remove`; from then on that key answers `Gone` for good. Re-onboarding the same repository bumps `epoch` and ensures the new key `r-<repo id>.<epoch+1>`, a new Place with a new store. The slug directory, epochs and this lifecycle are the toolchain library `tenants@1`.
+A fleet admin adds a repository with `fank repo add <git url>` or the form on `/repos/new`. In one transaction `FleetDirectory` allocates `repo`, writes the `repos` row `Creating` with a fresh webhook secret (32 random bytes, sealed and wrapped at once; shown to the admin exactly once, with the hook URL `/hooks/<repo id>`), adds the admin as `Admin` in `members`, and queues the job `Ensure{repo, epoch}` on `work`. The worker (§1.3) claims it and calls `places.ensure(p, key: "r-<repo id>.<epoch>", seed: RepoSeed{repo, directory_key: <Ed25519 public>, …})`, one catalog commit, idempotent by key (a second `ensure` with other seed bytes is `Conflict`). On `Created(reach)` or `Exists(reach)` it sends the child its settings with `configure` (the default branch `b` as the ref `refs/heads/b`) and then reports `activated`: the row becomes `Active` with `reach` and the derived `PlaceKey`, and every `members` row is sent with `member`. A creation that failed is queued again while the row is `Creating`. `fank repo remove` sets `Removed`, releases every live slot and queues `Forget{repo, epoch}`, for which the worker calls `places.remove`; from then on that key answers `Gone` for good. Re-onboarding the same repository bumps `epoch` and ensures the new key `r-<repo id>.<epoch+1>`, a new Place with a new store. The slug directory, epochs and this lifecycle are the toolchain library `tenants@1`.
 
 ### 3.8 Deterministic simulation
 
@@ -1000,6 +1002,8 @@ fank/
   token/               fank tokens: mint with FleetDirectory's Ed25519 key, verify with its public half (§1.3)
   places/repo/         the Repo Place: wire bind, entries over the Repo kernel, 3953 queues, triggers (§1.3, §3.5, §4.2)
   places/repo/serve/   the Repo Place program: a class child started from its `places.Seed` (§1.1)
+  places/directory/    the FleetDirectory Place: wire bind, entries over the Directory kernel, the `work` queue (§1.3, §3.7)
+  places/directory/work/  the Directory's worker: claims `work` and each Repo Place's `directory` queue (§1.3)
   evaluator/           compiler.evaluate, validate, authority, admit, diff
   logs/                offset-addressed log table: append, resume read, cap, retention (§5.1)
   redact/              hirsel.ai/redact@1 (published): format-pattern log scrubber
@@ -1012,11 +1016,11 @@ fank/
   agent/               fank-agent (native entry, Exec), static image under the runtime-only launcher
   fcd/                 Rust crate: fank-fcd (own Cargo.toml; not a workspace member)
   laws/                sim.hirsel and the models
-  laws/wire/           laws over a loopback wire session: the Repo Place with the agent's link and the CLI as callers
+  laws/wire/           laws over loopback wire sessions: the Repo Place with the agent's link and the CLI as callers, and FleetDirectory's Place with its worker
   .github/workflows/laws.yml   bootstrap CI until fank runs itself (§8.5)
 ```
 
-Added by later lanes, each in the change that first needs it: `places/repo/`, `places/directory/`, `drivers/boat/`, `hostd/`, `images/`, `deploy/`, `.fank/pipeline.hirsel`.
+Added by later lanes, each in the change that first needs it: `drivers/boat/`, `hostd/`, `images/`, `deploy/`, `.fank/pipeline.hirsel`.
 
 Reusable packages:
 

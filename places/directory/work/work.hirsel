@@ -1,0 +1,416 @@
+// `FleetDirectory`'s worker (docs/SPEC.md §1.3, §3.7). It is a wire client of its own Place and
+// of every `Active` `Repo` Place. From its own Place it claims the `work` queue: it creates and
+// removes Place class children, delivers the outbox to the `Repo` Places, and performs the
+// kernel's other acts. From each `Repo` Place it claims the `directory` queue, hands the effect
+// to its own Place and completes it with the answer. Everything outside the two Places (the
+// platform's `places`, the git remote, Boat) is asked of one function, `Outside`.
+/// What the worker asks of the world outside the Places.
+pub type Ask = Ensure(directory.Child) | Forget(directory.Child) | Read(String, iface.FetchReq)
+    | Act(directory_kernel.Act)
+
+/// What came back. `Reached` is a child's `PlaceKey` text and the socket address its wire
+/// listener answers on. `Nothing` is a call that failed or timed out: the work is done again.
+pub type Told = Reached(String, String) | Forgotten | Fetched(iface.EffectResult) | Acted(
+    directory_kernel.Outcome) | Nothing
+
+pub type Outside = scoped fn(Ask) -> Told waits
+
+/// The session to one `Active` `Repo` Place.
+type Reach {
+    repo: u64,
+    epoch: u32,
+    c: runner.client.Client,
+    effects: runner.client.Serving[runner.triggers.Claimed[iface.Effect], repo.Fault]
+}
+
+pub type Worker {
+    home: runner.client.Client,
+    jobs: runner.client.Serving[runner.triggers.Claimed[directory.Job], directory.Fault],
+    repos: runner.client.Subscription[List[directory.RepoAt]],
+    /// The version of the repository list in `known`.
+    seen: u64,
+    known: List[directory.RepoAt],
+    reaches: List[Reach],
+    signer: std.jwt.Signer,
+    /// The digest of the `fank_plan` closure this release evaluates with (§2.2).
+    closure: plan.Digest,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks
+}
+
+const OPEN_MS: u64 = 10_000
+
+const CALL_MS: u32 = 30_000
+
+/// A token outlives the session it opens by little: the next session mints its own.
+const TOKEN_MS: u64 = 300_000
+
+/// The application key of a repository's Place, which is the audience of every token for it.
+pub fn place_name(repo: u64, epoch: u32) -> String {
+    "r-\(repo).\(epoch)"
+}
+
+fn session(w_signer: std.jwt.Signer, net: Net, clock: Clock, random: Random, tasks: Tasks,
+    address: Addr, authority: String, audience: String, keys: List[Bytes]) -> Option[
+    runner.client.Client] waits {
+    let text = token.mint(w_signer, token.Token(audience: string.from(audience), action: Directory,
+        subject: list.new(), expires_ms: host.wall_ms(clock) + TOKEN_MS))?
+    let mut held: Bytes = list.new()
+    list.append(mut held, string.as_bytes(text))
+    let source: runner.credential.Credential = Provider(fn() -> Option[Bytes] {
+        Some(clone(held))
+    })
+    let mut name: Bytes = list.new()
+    list.append(mut name, string.as_bytes(authority))
+    match runner.client.client_at(tasks, runner.client.worker_cost(SocketWithProvider), net, clock,
+        random, clone(keys), std.wsock.defaults(std.http_origin.native_origin()), address,
+        take name, take source, None, OPEN_MS) {
+        Ok(take c) => Some(take c),
+        Error(_) => None,
+    }
+}
+
+/// Opens the worker's session to its own Place at `address`.
+pub fn open(tasks: Tasks, net: Net, clock: Clock, random: Random, take signer: std.jwt.Signer,
+    address: Addr, authority: String, take closure: plan.Digest) -> Result[Worker, String] waits {
+    let Some(take made) = session(signer, net, clock, random, tasks, address, authority,
+        directory.AUDIENCE, directory.entry_keys()) else {
+        return Error("fank: the worker cannot reach the Directory's Place")
+    }
+    let mut home = take made
+    let jobs = match runner.client.serve(mut home, directory.jobs_view(),
+        runner.client.transact_entry(code.describe(directory.job_claim)), directory.work_queue(),
+        CALL_MS, OPEN_MS) {
+        Ok(take s) => take s,
+        Error(_) => {
+            runner.client.close(take home)
+            return Error("fank: the Directory's Place has no work queue")
+        },
+    }
+    let repos = match runner.client.subscribe(mut home, directory.repos_view(), (), OPEN_MS) {
+        Ok(take s) => take s,
+        Error(_) => {
+            runner.client.close(take home)
+            return Error("fank: the Directory's Place has no repository list")
+        },
+    }
+    Ok(Worker(home: take home, jobs: take jobs, repos: take repos, seen: 0, known: list.new(),
+        reaches: list.new(), signer: take signer, closure: take closure, net: net, clock: clock,
+        random: random, tasks: tasks))
+}
+
+pub fn close(take w: Worker) waits {
+    let Worker(home: take home, reaches: take reaches, ..) = take w
+    let mut left = take reaches
+    while let Some(take r) = list.pop(mut left) {
+        hang_up(take r)
+    }
+    runner.client.close(take home)
+}
+
+fn hang_up(take r: Reach) waits {
+    let Reach(c: take c, ..) = take r
+    runner.client.close(take c)
+}
+
+/// The session to a child at `reach`, serving its `directory` queue.
+fn dial(w: Worker, repo_id: u64, epoch: u32, reach: String) -> Option[Reach] waits {
+    let Ok(address) = std.net.parse_addr(reach) else {
+        return None
+    }
+    let mut c = session(w.signer, w.net, w.clock, w.random, w.tasks, address, reach, place_name(
+        repo_id, epoch), repo.entry_keys())?
+    match runner.client.serve(mut c, repo.effects_view(), runner.client.transact_entry(
+        code.describe(repo.effect_claim)), repo.effects_queue(), CALL_MS, OPEN_MS) {
+        Ok(take s) => Some(Reach(repo: repo_id, epoch: epoch, c: take c, effects: take s)),
+        Error(_) => {
+            runner.client.close(take c)
+            None
+        },
+    }
+}
+
+fn active(r: directory.RepoAt) -> bool {
+    match r.state {
+        Active => true,
+        _ => false,
+    }
+}
+
+/// Reads the repository list if it changed, closes the session of every repository that is no
+/// longer `Active` at that epoch, and opens one to every `Active` repository that has none.
+fn reconcile(mut w: Worker) -> Result[(), String] waits {
+    match runner.client.changed(mut w.home, w.repos, w.seen, 1u64) {
+        Ok(take image) => {
+            w.seen = image.version
+            w.known = clone(image.value)
+        },
+        Error(Deadline(_)) => {},
+        Error(_) => return Error("fank: the worker lost the Directory's Place"),
+    }
+    let mut kept: List[Reach] = list.new()
+    let mut held: List[Reach] = replace(mut w.reaches, list.new())
+    while let Some(take r) = list.pop(mut held) {
+        let mut wanted = false
+        for at in w.known {
+            wanted = wanted || (at.repo == r.repo && at.epoch == r.epoch && active(at))
+        }
+        if wanted {
+            list.push(mut kept, take r)
+        } else {
+            hang_up(take r)
+        }
+    }
+    let mut missing: List[(u64, u32, String)] = list.new()
+    for at in w.known {
+        let Some(reach) = at.reach else {
+            continue
+        }
+        if !active(at) {
+            continue
+        }
+        let mut have = false
+        for r in kept {
+            have = have || r.repo == at.repo
+        }
+        if !have {
+            list.push(mut missing, (at.repo, at.epoch, string.from(reach)))
+        }
+    }
+    for m in missing {
+        if let Some(take r) = dial(w, m.0, m.1, m.2) {
+            list.push(mut kept, take r)
+        }
+    }
+    w.reaches = take kept
+    Ok(())
+}
+
+/// Whether a `Repo` Place answered: with its reply, or with a refusal that sending the same
+/// call again would only repeat. A full Store or queue is not an answer.
+fn said[A: codec, R: codec](mut c: runner.client.Client, e: runner.client.Callee[A, Result[R,
+    repo.Fault]], take a: A) -> Result[bool, ()] waits {
+    match runner.client.call(mut c, e, take a, CALL_MS) {
+        Ok(runner.client.Replied(answer: Returned(Ok(_)), ..)) => Ok(true),
+        Ok(runner.client.Replied(answer: Returned(Error(Stored)), ..)) => Ok(false),
+        Ok(runner.client.Replied(answer: Returned(Error(Queue)), ..)) => Ok(false),
+        Ok(runner.client.Replied(answer: Returned(Error(_)), ..)) => Ok(true),
+        Ok(_) => Ok(false),
+        Error(_) => Error(()),
+    }
+}
+
+/// Sends one outbox message to its repository's Place. `Error` is a lost session.
+fn deliver(mut c: runner.client.Client, item: directory_kernel.OutItem, now_ms: u64) -> Result[bool,
+    ()] waits {
+    match item {
+        SlotEvent(pack, _, ev) => said(mut c, runner.client.transact_entry(code.describe(
+            repo.slot_event)), repo.SlotNote(pack: clone(pack), event: clone(ev))),
+        Tick(schedule, at_ms) => said(mut c, runner.client.transact_entry(code.describe(
+            repo.ingest)), iface.ForgeEvent(key: Tick(schedule, at_ms), received_ms: now_ms,
+            body: Schedule(schedule))),
+        Member(who, email, grant, version) => said(mut c, runner.client.transact_entry(
+            code.describe(repo.member)), repo.Member(who: clone(who), email: string.from(email),
+            grant: clone(grant), version: version)),
+        Ingest(ev) => said(mut c, runner.client.transact_entry(code.describe(repo.ingest)), clone(
+            ev)),
+    }
+}
+
+/// Takes the session to `repo_id` out of the worker, if it has one.
+fn reach_of(mut w: Worker, repo_id: u64) -> Option[Reach] {
+    let mut at: Option[u64] = None
+    for i in 0u64 .. list.len(w.reaches) {
+        if w.reaches[i].repo == repo_id {
+            at = Some(i)
+        }
+    }
+    let i = at?
+    Some(list.swap_remove(mut w.reaches, i))
+}
+
+/// Delivers one outbox message. True once its Place answered.
+fn send(mut w: Worker, out: directory_kernel.Out) -> bool waits {
+    let Some(take found) = reach_of(mut w, out.repo) else {
+        return false
+    }
+    let mut r = take found
+    match deliver(mut r.c, out.item, host.wall_ms(w.clock)) {
+        Ok(answered) => {
+            list.push(mut w.reaches, take r)
+            answered
+        },
+        Error(_) => {
+            hang_up(take r)
+            false
+        },
+    }
+}
+
+fn known_at(w: Worker, c: directory.Child) -> Option[directory.RepoAt] {
+    for at in w.known {
+        if at.repo == c.repo && at.epoch == c.epoch {
+            return Some(clone(at))
+        }
+    }
+    None
+}
+
+/// Sends a new child its repository's settings: the default branch is a ref there. The reply is
+/// the session to it.
+fn configure(w: Worker, c: directory.Child, reach: String) -> Option[Reach] waits {
+    let at = known_at(w, c)?
+    let mut r = dial(w, c.repo, c.epoch, reach)?
+    let setup = repo.Setup(config: repo_kernel.Config(trusted_refs: clone(at.trusted_refs),
+        default_ref: "refs/heads/\(at.default_branch)", closure: clone(w.closure)),
+        public: at.public)
+    match said(mut r.c, runner.client.transact_entry(code.describe(repo.configure)), take setup) {
+        Ok(true) => Some(take r),
+        _ => {
+            hang_up(take r)
+            None
+        },
+    }
+}
+
+fn home_call[A: codec, R: codec](mut w: Worker, e: runner.client.Callee[A, Result[R,
+    directory.Fault]], take a: A) -> Result[R, String] waits {
+    match runner.client.call(mut w.home, e, take a, CALL_MS) {
+        Ok(runner.client.Replied(answer: Returned(Ok(take got)), ..)) => Ok(take got),
+        Ok(runner.client.Replied(answer: Returned(Error(_)), ..)) => Error(
+            "fank: the Directory's Place refused its worker"),
+        _ => Error("fank: the worker lost the Directory's Place"),
+    }
+}
+
+/// Performs one claimed job and reports it.
+fn perform(mut w: Worker, take held: runner.triggers.Claimed[directory.Job], outside: Outside) ->
+    Result[(), String] waits {
+    let runner.triggers.Claimed(id: id, fence: fence, arg: take job, ..) = take held
+    let outcome: Option[directory_kernel.Outcome] = match job {
+        Ensure(c) => {
+            // The list may not hold the new repository yet: its row and this job were one commit.
+            reconcile(mut w)?
+            if let Reached(place_key, reach) = outside(Ensure(clone(c))) {
+                // The settings are in the child before anything is delivered to it.
+                if let Some(take r) = configure(w, c, reach) {
+                    if let Some(take old) = reach_of(mut w, c.repo) {
+                        hang_up(take old)
+                    }
+                    list.push(mut w.reaches, take r)
+                    return home_call(mut w, runner.client.transact_entry(code.describe(
+                        directory.activated)), directory.Activated(id: id, fence: fence,
+                        child: clone(c), place_key: string.from(place_key), reach: string.from(
+                        reach)))
+                }
+            }
+            None
+        },
+        Forget(c) => {
+            if let Some(take old) = reach_of(mut w, c.repo) {
+                hang_up(take old)
+            }
+            match outside(Forget(clone(c))) {
+                Forgotten => None,
+                // Left claimed: its lease runs out and the removal is queued again.
+                _ => return Ok(()),
+            }
+        },
+        Do(Send(sent, out)) => if send(mut w, out) {
+            Some(Delivered(sent))
+        } else {
+            None
+        },
+        Do(act) => match outside(Act(clone(act))) {
+            Acted(take seen) => Some(take seen),
+            _ => None,
+        },
+    }
+    home_call(mut w, runner.client.transact_entry(code.describe(directory.job_done)),
+        directory.Done(id: id, fence: fence, job: take job, outcome: take outcome))
+}
+
+/// Claims and completes one effect of a repository's `directory` queue, if one waits. An effect
+/// that could not be completed stays claimed until its lease runs out. `Error(None)` is a lost
+/// session to the repository; `Error(Some(_))` a lost Directory.
+fn effect(mut w: Worker, mut r: Reach, outside: Outside) -> Result[bool, Option[String]] waits {
+    let held = match runner.client.claim(mut r.c, r.effects, 1u64) {
+        Ok(Some(take item)) => take item,
+        Ok(None) => return Ok(false),
+        Error(_) => return Error(None),
+    }
+    let of_run = match held.arg {
+        Fetch(req) => req.run,
+        _ => 0u64,
+    }
+    let answer = home_call(mut w, runner.client.transact_entry(code.describe(directory.effect)),
+        directory_kernel.EffectItem(repo: r.repo, effect: clone(held.arg))) ?=> Some
+    let result = match answer {
+        Replied(done) => clone(done),
+        Read(git_url, req) => match outside(Read(string.from(git_url), clone(req))) {
+            Fetched(take got) => take got,
+            _ => return Ok(true),
+        },
+    }
+    match said(mut r.c, runner.client.transact_entry(code.describe(repo.effect_done)),
+        repo.EffectDone(id: held.id, fence: held.fence, run: of_run, result: take result)) {
+        Ok(_) => Ok(true),
+        Error(_) => Error(None),
+    }
+}
+
+/// One pass: the repository list, one job of the `work` queue (waiting up to `within_ms` for
+/// it), then one effect of each repository. False when it found nothing to do.
+pub fn turn(mut w: Worker, outside: Outside, within_ms: u64) -> Result[bool, String] waits {
+    reconcile(mut w)?
+    let mut did = false
+    match runner.client.claim(mut w.home, w.jobs, within_ms) {
+        Ok(Some(take held)) => {
+            perform(mut w, take held, outside)?
+            did = true
+        },
+        Ok(None) => {},
+        Error(_) => return Error("fank: the worker lost the Directory's Place"),
+    }
+    let mut kept: List[Reach] = list.new()
+    let mut all: List[Reach] = replace(mut w.reaches, list.new())
+    while let Some(take found) = list.pop(mut all) {
+        let mut r = take found
+        match effect(mut w, mut r, outside) {
+            Ok(worked) => {
+                did = did || worked
+                list.push(mut kept, take r)
+            },
+            Error(None) => hang_up(take r),
+            Error(Some(why)) => {
+                hang_up(take r)
+                while let Some(take other) = list.pop(mut all) {
+                    hang_up(take other)
+                }
+                return Error(string.from(why))
+            },
+        }
+    }
+    // `perform` may have opened a session meanwhile.
+    while let Some(take r) = list.pop(mut w.reaches) {
+        list.push(mut kept, take r)
+    }
+    w.reaches = take kept
+    Ok(did)
+}
+
+/// The worker's whole life: turns until its own Place is lost.
+pub fn run(take w: Worker, outside: Outside) -> String waits {
+    let mut held = take w
+    loop {
+        match turn(mut held, outside, 250u64) {
+            Ok(_) => {},
+            Error(take why) => {
+                close(take held)
+                return take why
+            },
+        }
+    }
+}
