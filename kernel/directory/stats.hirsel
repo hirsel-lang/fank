@@ -1,0 +1,149 @@
+// Exact rollup arithmetic (SPEC §6.3). Every function here is a pure fold over the raw
+// records it is given: `Sample` is one terminal attempt (a `Repo` `timings` row) or one
+// finished run (a `FleetDirectory` `fleet_timings` row). Nothing is sampled, capped or
+// sketched: a statistic is exact over the records passed in.
+
+pub type Verdict: codec + send = Pass | Fail | Cancelled | Other
+
+pub type Sample: codec + send {
+    verdict: Verdict,
+    queue_ms: u64,
+    boot_ms: u64,
+    exec_ms: u64,
+    cached: bool,
+    flaky: bool
+}
+
+/// The statistics of one set of samples. Percentiles are nearest-rank over `exec_ms`
+/// (`p50_ms`, `p95_ms`) and over `queue_ms` (`queue_p95_ms`); all are 0 for an empty set.
+pub type Tally: codec + send {
+    n: u64,
+    pass: u64,
+    fail: u64,
+    cancelled: u64,
+    cached: u64,
+    flaky: u64,
+    p50_ms: u64,
+    p95_ms: u64,
+    queue_p95_ms: u64,
+    queue_sum_ms: u64,
+    boot_sum_ms: u64,
+    exec_sum_ms: u64
+}
+
+/// Nearest-rank percentile of an ascending list: the value at rank `ceil(p * n / 100)`.
+pub fn percentile(sorted: List[u64], p: u64) -> u64 {
+    let n = list.len(sorted)
+    if n == 0 {
+        return 0
+    }
+    let rank = (p * n + 99) / 100
+    if rank == 0 {
+        return sorted[0]
+    }
+    sorted[rank - 1]
+}
+
+pub fn tally(samples: List[Sample]) -> Tally {
+    let mut out = Tally(n: 0, pass: 0, fail: 0, cancelled: 0, cached: 0, flaky: 0, p50_ms: 0,
+        p95_ms: 0, queue_p95_ms: 0, queue_sum_ms: 0, boot_sum_ms: 0, exec_sum_ms: 0)
+    let mut execs: List[u64] = list.new()
+    let mut queues: List[u64] = list.new()
+    for s in samples {
+        out.n += 1
+        match s.verdict {
+            Pass => {
+                out.pass += 1
+            },
+            Fail => {
+                out.fail += 1
+            },
+            Cancelled => {
+                out.cancelled += 1
+            },
+            Other => {},
+        }
+        if s.cached {
+            out.cached += 1
+        }
+        if s.flaky {
+            out.flaky += 1
+        }
+        out.queue_sum_ms += s.queue_ms
+        out.boot_sum_ms += s.boot_ms
+        out.exec_sum_ms += s.exec_ms
+        list.push(mut execs, s.exec_ms)
+        list.push(mut queues, s.queue_ms)
+    }
+    list.sort_ordered(mut execs)
+    list.sort_ordered(mut queues)
+    out.p50_ms = percentile(execs, 50)
+    out.p95_ms = percentile(execs, 95)
+    out.queue_p95_ms = percentile(queues, 95)
+    take out
+}
+
+pub type StepSample: codec + send {
+    name: String,
+    sample: Sample
+}
+
+pub type StepTally: codec + send {
+    name: String,
+    tally: Tally
+}
+
+/// One tally per step name, in name order, whatever order the records arrive in.
+pub fn by_step(records: List[StepSample]) -> List[StepTally] {
+    let mut sorted: List[StepSample] = list.new()
+    for r in records {
+        list.push(mut sorted, clone(r))
+    }
+    list.sort(mut sorted, fn(a: StepSample, b: StepSample) -> Order { order.compare(a.name, b.name) })
+    let mut out: List[StepTally] = list.new()
+    let mut bucket: List[Sample] = list.new()
+    let mut i: u64 = 0
+    while i < list.len(sorted) {
+        list.push(mut bucket, clone(sorted[i].sample))
+        if i + 1 == list.len(sorted) || sorted[i + 1].name != sorted[i].name {
+            list.push(mut out, StepTally(name: clone(sorted[i].name), tally: tally(bucket)))
+            list.clear(mut bucket)
+        }
+        i += 1
+    }
+    take out
+}
+
+/// Hotspots by time: step tallies ordered by summed `exec_ms`, largest first, then name.
+pub fn hottest(take rows: List[StepTally]) -> List[StepTally] {
+    let mut out = take rows
+    list.sort(mut out, fn(a: StepTally, b: StepTally) -> Order {
+        if a.tally.exec_sum_ms != b.tally.exec_sum_ms {
+            return order.compare(b.tally.exec_sum_ms, a.tally.exec_sum_ms)
+        }
+        order.compare(a.name, b.name)
+    })
+    take out
+}
+
+/// Hotspots by failure share (`fail / n`, compared exactly by cross-multiplication),
+/// largest first, then name.
+pub fn most_failing(take rows: List[StepTally]) -> List[StepTally] {
+    let mut out = take rows
+    list.sort(mut out, fn(a: StepTally, b: StepTally) -> Order {
+        let left = b.tally.fail * a.tally.n
+        let right = a.tally.fail * b.tally.n
+        if left != right {
+            return order.compare(left, right)
+        }
+        order.compare(a.name, b.name)
+    })
+    take out
+}
+
+/// Milliseconds the span `[a0, a1)` shares with the window `[b0, b1)`.
+pub fn overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let lo = if a0 > b0 { a0 } else { b0 }
+    let hi = if a1 < b1 { a1 } else { b1 }
+    if hi > lo { hi - lo } else { 0 }
+}

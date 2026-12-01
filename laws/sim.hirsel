@@ -1,2 +1,1124 @@
-// Deterministic simulation harness and models (SPEC §3.8). Lanes 10001 and 10002 add their laws here.
-// Lane 10001/10002 fills this module.
+// Laws of the two kernels (docs/SPEC.md §3.8).
+
+// ---- Directory side -----------------------------------------------------------------------
+//
+// The Directory kernel runs over a `memory@1` store with a virtual clock. Everything outside
+// it is a model written from what the specification says the outside does (§4.3 Boat, §4.4
+// fank-fcd), never from fank code. A seeded generator picks the demands, the delays, the
+// lost requests and answers, and the crashes. A crash throws away everything the Place
+// shell held in memory; the kernel's rows are all that continue.
+
+const SIM_MINUTE: u64 = 60000
+
+const SIM_HOUR: u64 = 3600000
+
+const SIM_DAY: u64 = 86400000
+
+/// A create may stay unanswered for 23 h; a fleet run goes on this long after its last
+/// scripted release.
+const SETTLE_MS: u64 = 93600000
+
+type Rng {
+    s: u64
+}
+
+// splitmix64
+fn draw(mut g: Rng) -> u64 {
+    g.s = int.wrapping_add(g.s, 0x9e3779b97f4a7c15u64)
+    let a = int.wrapping_mul(g.s ^ (g.s >> 30), 0xbf58476d1ce4e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27), 0x94d049bb133111ebu64)
+    b ^ (b >> 31)
+}
+
+fn under(mut g: Rng, n: u64) -> u64 {
+    draw(mut g) % n
+}
+
+fn chance(mut g: Rng, percent: u64) -> bool {
+    under(mut g, 100) < percent
+}
+
+fn decimal(n: u64) -> String {
+    let mut out = string.new()
+    string.push_uint(mut out, n, 10, 0, ' ')
+    take out
+}
+
+fn seeded(seed: u64, what: String) -> String {
+    let mut out = string.from("seed ")
+    string.push_uint(mut out, seed, 10, 0, ' ')
+    string.push(mut out, ": ")
+    string.push(mut out, what)
+    take out
+}
+
+// ---- The Directory under test ----------------------------------------------------------------
+
+type DirCall: send = DoEffect(directory_kernel.EffectItem) | DoOutcome(directory_kernel.Outcome) |
+    DoTick | DoHost(directory_kernel.HostEnrol) | DoLink(bool)
+
+type DirEnv: send {
+    t: directory_kernel.Tables,
+    now_ms: u64,
+    call: DirCall
+}
+
+fn dir_tx(mut tx: store.Tx, e: DirEnv) -> Result[List[directory_kernel.Act],
+    directory_kernel.Refusal] {
+    match e.call {
+        DoEffect(item) => directory_kernel.effect(mut tx, e.t, e.now_ms, item),
+        DoOutcome(seen) => directory_kernel.outcome(mut tx, e.t, e.now_ms, seen),
+        DoTick => directory_kernel.tick(mut tx, e.t, e.now_ms, ()),
+        DoHost(enrol) => directory_kernel.host_put(mut tx, e.t, e.now_ms, enrol),
+        DoLink(on) => directory_kernel.boat_link(mut tx, e.t, e.now_ms, on),
+    }
+}
+
+fn dir_call(mut db: store.Db, t: directory_kernel.Tables, now_ms: u64, take call: DirCall) -> List[
+    directory_kernel.Act] waits {
+    let env = DirEnv(t: clone(t), now_ms: now_ms, call: take call)
+    let Committed(take done) = result.unwrap(store.run(mut db, None, env, dir_tx)) else {
+        fail("a Directory transition did not commit")
+    }
+    let store.Done(value: take acts, ..) = take done
+    take acts
+}
+
+fn open_store() -> store.Db {
+    let (c, _hand) = provide.clock(0u64, 0u64)
+    let r = provide.random(5)
+    result.unwrap(store.memory(c, r, store.writer_opening(Memory, 67108864u64,
+        store.default_settings())))
+}
+
+fn declare_directory(mut db: store.Db) -> directory_kernel.Tables waits {
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let t = result.unwrap(directory_kernel.schema(mut d))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    take t
+}
+
+type AddEnv: send {
+    t: directory_kernel.Tables,
+    slug: String
+}
+
+fn add_tx(mut tx: store.Tx, e: AddEnv) -> Result[u64, directory_kernel.Refusal] {
+    directory_kernel.repo_add(mut tx, e.t, 0, directory_kernel.RepoAdd(slug: clone(e.slug),
+        git_url: "https://git.example/repo", public: false, default_branch: "main",
+        trusted_refs: list.new(), webhook_secret: list.new()))
+}
+
+fn add_repo(mut db: store.Db, t: directory_kernel.Tables, slug: String) -> u64 waits {
+    let env = AddEnv(t: clone(t), slug: clone(slug))
+    let Committed(take done) = result.unwrap(store.run(mut db, None, env, add_tx)) else {
+        fail("repo_add did not commit")
+    }
+    done.value
+}
+
+// ---- Boat, as §4.3 documents it ----------------------------------------------------------------
+//
+// A create with a new idempotency key makes a sandbox labelled with that key; the same key
+// within 24 h answers with the first sandbox and makes nothing. A sandbox ends when its TTL
+// runs out or when its deletion operation completes. A lookup by label lists the sandboxes
+// that still exist. Boat here never refuses a create for quota: it records every create it
+// accepts on its own clock, and `quota_broken` says whether real Boat would have had to.
+
+type Sandbox {
+    label: String,
+    made_ms: u64,
+    ttl_end_ms: u64,
+    /// A deletion operation exists.
+    deleting: bool,
+    /// When the operation completes; `None` with `deleting` is an operation that failed.
+    deleted_ms: Option[u64]
+}
+
+type Accept {
+    at_ms: u64,
+    trusted: bool,
+    /// Position of its first request among all first requests.
+    order: u64
+}
+
+type Boat {
+    boxes: List[Sandbox],
+    keys: Map[String, (u64, u64)],
+    accepts: List[Accept]
+}
+
+fn sandbox_exists(s: Sandbox, at_ms: u64) -> bool {
+    if at_ms < s.made_ms || at_ms >= s.ttl_end_ms {
+        return false
+    }
+    match s.deleted_ms {
+        Some(gone) => at_ms < gone,
+        None => true,
+    }
+}
+
+/// The sandbox index, and whether this request created it.
+fn boat_create(mut b: Boat, at_ms: u64, key: String, ttl_ms: u64, trusted: bool, order: u64) -> (
+    u64, bool) {
+    if let Some(known) = map.get(b.keys, key) {
+        if at_ms - known.1 < SIM_DAY {
+            return (known.0, false)
+        }
+    }
+    let index = list.len(b.boxes)
+    list.push(mut b.boxes, Sandbox(label: clone(key), made_ms: at_ms, ttl_end_ms: at_ms + ttl_ms,
+        deleting: false, deleted_ms: None))
+    map.insert(mut b.keys, clone(key), (index, at_ms))
+    list.push(mut b.accepts, Accept(at_ms: at_ms, trusted: trusted, order: order))
+    (index, true)
+}
+
+fn boat_find(b: Boat, at_ms: u64, label: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut i: u64 = 0
+    while i < list.len(b.boxes) {
+        if b.boxes[i].label == label && sandbox_exists(b.boxes[i], at_ms) {
+            list.push(mut out, decimal(i))
+        }
+        i += 1
+    }
+    take out
+}
+
+/// The operation id, or `None` for 404.
+fn boat_delete(mut b: Boat, mut g: Rng, at_ms: u64, vm: String) -> Option[String] {
+    let index: u64 = result.unwrap(int.parse(vm))
+    if !sandbox_exists(b.boxes[index], at_ms) {
+        return None
+    }
+    if !b.boxes[index].deleting {
+        let mut next: Sandbox = clone(b.boxes[index])
+        next.deleting = true
+        // A few operations fail and leave the sandbox running.
+        next.deleted_ms = if chance(mut g, 4) {
+            None
+        } else {
+            // Most operations take seconds; a few take a minute.
+            let slow = chance(mut g, 5)
+            Some(at_ms + 500 + under(mut g, if slow { SIM_MINUTE } else { 5000u64 }))
+        }
+        let _ = list.set(mut b.boxes, index, take next)
+    }
+    Some(clone(vm))
+}
+
+fn boat_poll(b: Boat, at_ms: u64, op: String) -> directory_kernel.Deletion {
+    let index: u64 = result.unwrap(int.parse(op))
+    match b.boxes[index].deleted_ms {
+        Some(gone) => if at_ms >= gone { Completed } else { Pending },
+        None => Failed("failed"),
+    }
+}
+
+fn accepted_since(b: Boat, at_ms: u64, span_ms: u64) -> u64 {
+    let mut n: u64 = 0
+    for a in b.accepts {
+        if a.at_ms + span_ms > at_ms {
+            n += 1
+        }
+    }
+    n
+}
+
+fn boat_active(b: Boat, at_ms: u64) -> u64 {
+    let mut n: u64 = 0
+    for s in b.boxes {
+        if sandbox_exists(s, at_ms) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn boat_limits(b: Boat, at_ms: u64) -> directory_kernel.Limits {
+    directory_kernel.Limits(day: int.saturating_sub(200u64, accepted_since(b, at_ms, SIM_DAY)),
+        hour: int.saturating_sub(60u64, accepted_since(b, at_ms, SIM_HOUR)),
+        minute: int.saturating_sub(12u64, accepted_since(b, at_ms, SIM_MINUTE)),
+        active: int.saturating_sub(100u64, boat_active(b, at_ms)))
+}
+
+/// Checks Boat's own record just after it accepted a create (§3.6): 200 a day, 60 an hour,
+/// 12 a minute, 100 at once; and a create that is not `Trusted` is not among the last 40 of
+/// its day, counting it and every create requested before it.
+fn quota_broken(b: Boat) -> Option[String] {
+    let last = b.accepts[list.len(b.accepts) - 1]
+    if accepted_since(b, last.at_ms, SIM_DAY) > 200 {
+        return Some("more than 200 creates accepted within a day")
+    }
+    if accepted_since(b, last.at_ms, SIM_HOUR) > 60 {
+        return Some("more than 60 creates accepted within an hour")
+    }
+    if accepted_since(b, last.at_ms, SIM_MINUTE) > 12 {
+        return Some("more than 12 creates accepted within a minute")
+    }
+    if boat_active(b, last.at_ms) > 100 {
+        return Some("more than 100 sandboxes at once")
+    }
+    if !last.trusted {
+        let mut n: u64 = 0
+        for a in b.accepts {
+            if a.at_ms + SIM_DAY > last.at_ms && a.order <= last.order {
+                n += 1
+            }
+        }
+        if n > 160 {
+            return Some("a create that is not Trusted used the reserved last 40 of a day")
+        }
+    }
+    None
+}
+
+// ---- The world around the Directory -------------------------------------------------------------
+
+/// What the generator decided about one demand. `fate`: 1 = every answer to its create is
+/// lost, 2 = its creates never arrive, 3 = Boat refuses it outright (a 422), 0 = none.
+type Want {
+    trusted: bool,
+    fate: u64
+}
+
+type Charge {
+    open: bool,
+    order: u64
+}
+
+/// A request on its way out (the flag: someone still waits for the answer) or an answer on
+/// its way back.
+type Wire = Request(directory_kernel.Act, bool) | Answer(directory_kernel.Outcome)
+
+type Flight {
+    at_ms: u64,
+    wire: Wire
+}
+
+type Step {
+    at_ms: u64,
+    item: iface.Effect
+}
+
+type World {
+    now_ms: u64,
+    wake_ms: Option[u64],
+    flights: List[Flight],
+    wants: List[Want],
+    charges: List[Charge],
+    next_order: u64,
+    boat: Boat,
+    /// fank-fcd (§4.4): VMs by id; a destroyed id is a tombstone and is never created again.
+    fcd_live: List[String],
+    fcd_tombs: List[String],
+    quota: Option[String]
+}
+
+fn lag(mut g: Rng) -> u64 {
+    if chance(mut g, 80) {
+        20 + under(mut g, 480)
+    } else {
+        // Up to the shell's call timeout.
+        under(mut g, 29000)
+    }
+}
+
+/// Takes what a transition asked for: requests go on the wire or are lost.
+fn route(mut w: World, mut g: Rng, acts: List[directory_kernel.Act]) {
+    w.wake_ms = None
+    for a in acts {
+        match a {
+            Wake(at) => {
+                w.wake_ms = Some(at)
+            },
+            Reply(_) => {},
+            Fetch(_, _) => {},
+            Alert(_, _) => {},
+            Send(id, _) => {
+                if !chance(mut g, 10) {
+                    list.push(mut w.flights, Flight(at_ms: w.now_ms + 1 + under(mut g, 300),
+                        wire: Answer(Delivered(id))))
+                }
+            },
+            _ => {
+                if let BoatCreate(key, _, _) = a {
+                    if !w.charges[key.run].open {
+                        let _ = list.set(mut w.charges, key.run, Charge(open: true,
+                            order: w.next_order))
+                        w.next_order += 1
+                    }
+                }
+                if !chance(mut g, 5) {
+                    list.push(mut w.flights, Flight(at_ms: w.now_ms + lag(mut g),
+                        wire: Request(clone(a), true)))
+                }
+            },
+        }
+    }
+}
+
+fn answer(mut w: World, mut g: Rng, wanted: bool, take seen: directory_kernel.Outcome) {
+    if wanted && !chance(mut g, 5) {
+        list.push(mut w.flights, Flight(at_ms: w.now_ms + lag(mut g), wire: Answer(take seen)))
+    }
+}
+
+/// A request arrives at Boat or at fank-fcd.
+fn arrive(mut w: World, mut g: Rng, act: directory_kernel.Act, wanted: bool) {
+    match act {
+        BoatCreate(key, name, ttl_ms) => {
+            let fate = w.wants[key.run].fate
+            if fate == 2 {
+                return
+            }
+            if fate == 3 {
+                answer(mut w, mut g, wanted, BoatRefused(key, "422"))
+                return
+            }
+            let made = boat_create(mut w.boat, w.now_ms, name, ttl_ms, w.wants[key.run].trusted,
+                w.charges[key.run].order)
+            if made.1 {
+                if let None = w.quota {
+                    w.quota = quota_broken(w.boat)
+                }
+            }
+            if fate != 1 {
+                answer(mut w, mut g, wanted, BoatCreated(key, decimal(made.0)))
+            }
+        },
+        BoatFind(key, name) => {
+            let found = boat_find(w.boat, w.now_ms, name)
+            answer(mut w, mut g, wanted, BoatFound(key, take found))
+        },
+        BoatDelete(key, vm) => {
+            let op = boat_delete(mut w.boat, mut g, w.now_ms, vm)
+            match op {
+                Some(id) => answer(mut w, mut g, wanted, BoatDeleting(key, clone(id))),
+                None => answer(mut w, mut g, wanted, BoatGone(key)),
+            }
+        },
+        BoatPoll(key, _, op) => {
+            let status = boat_poll(w.boat, w.now_ms, op)
+            answer(mut w, mut g, wanted, BoatDeletion(key, take status))
+        },
+        BoatLimits => {
+            let left = boat_limits(w.boat, w.now_ms)
+            answer(mut w, mut g, wanted, BoatLimitsRead(take left))
+        },
+        HostCreate(_, key, id) => {
+            if list.contains(w.fcd_tombs, id) {
+                answer(mut w, mut g, wanted, HostRefused(key, "gone"))
+            } else {
+                if !list.contains(w.fcd_live, id) {
+                    list.push(mut w.fcd_live, clone(id))
+                }
+                answer(mut w, mut g, wanted, HostUp(key))
+            }
+        },
+        HostDestroy(_, key, id) => {
+            list.retain(mut w.fcd_live, fn(x: String) -> bool { x != id })
+            if !list.contains(w.fcd_tombs, id) {
+                list.push(mut w.fcd_tombs, clone(id))
+            }
+            answer(mut w, mut g, wanted, HostDestroyed(key))
+        },
+        _ => {},
+    }
+}
+
+fn step(mut db: store.Db, t: directory_kernel.Tables, mut w: World, mut g: Rng,
+    take call: DirCall) waits {
+    let acts = dir_call(mut db, t, w.now_ms, take call)
+    route(mut w, mut g, acts)
+}
+
+/// An answer reaches the Directory.
+fn hear(mut db: store.Db, t: directory_kernel.Tables, mut w: World, mut g: Rng,
+    take seen: directory_kernel.Outcome) waits {
+    let settled: Option[u64] = match seen {
+        BoatCreated(key, _) => Some(key.run),
+        BoatRefused(key, _) => Some(key.run),
+        BoatFound(key, _) => Some(key.run),
+        _ => None,
+    }
+    if let Some(run) = settled {
+        let order = w.charges[run].order
+        let _ = list.set(mut w.charges, run, Charge(open: false, order: order))
+    }
+    step(mut db, t, mut w, mut g, DoOutcome(take seen))
+}
+
+/// The Directory process dies and starts again. Answers on their way back are lost with
+/// it. A request already sent may still arrive, and then nobody hears its answer.
+fn crash(mut w: World, mut g: Rng) {
+    let mut kept: List[Flight] = list.new()
+    for f in w.flights {
+        if let Request(act, _) = f.wire {
+            if chance(mut g, 50) {
+                list.push(mut kept, Flight(at_ms: f.at_ms, wire: Request(clone(act), false)))
+            }
+        }
+    }
+    w.flights = take kept
+    w.wake_ms = Some(w.now_ms)
+}
+
+fn earlier(a: Option[u64], b: u64) -> Option[u64] {
+    match a {
+        Some(x) => Some(if b < x { b } else { x }),
+        None => Some(b),
+    }
+}
+
+/// Runs the script to `end_ms` or to the first broken quota.
+fn run_world(mut db: store.Db, t: directory_kernel.Tables, mut w: World, mut g: Rng, script: List[
+    Step], end_ms: u64) waits {
+    let mut cursor: u64 = 0
+    loop {
+        if let Some(_) = w.quota {
+            break
+        }
+        let mut first: Option[u64] = None
+        let mut flight: u64 = 0
+        let mut i: u64 = 0
+        while i < list.len(w.flights) {
+            if w.flights[i].at_ms < w.flights[flight].at_ms {
+                flight = i
+            }
+            i += 1
+        }
+        let flying = list.len(w.flights) > 0
+        if flying {
+            first = earlier(first, w.flights[flight].at_ms)
+        }
+        if cursor < list.len(script) {
+            first = earlier(first, script[cursor].at_ms)
+        }
+        if let Some(at) = w.wake_ms {
+            first = earlier(first, at)
+        }
+        let Some(at) = first else {
+            break
+        }
+        if at > end_ms {
+            break
+        }
+        if at > w.now_ms {
+            w.now_ms = at
+        }
+        if under(mut g, 300) == 0 {
+            crash(mut w, mut g)
+            continue
+        }
+        if flying && w.flights[flight].at_ms <= w.now_ms {
+            list.swap(mut w.flights, flight, list.len(w.flights) - 1)
+            let Some(take f) = list.pop(mut w.flights) else {
+                fail("no flight")
+            }
+            let Flight(wire: take wire, ..) = take f
+            match take wire {
+                Request(take act, wanted) => arrive(mut w, mut g, act, wanted),
+                Answer(take seen) => hear(mut db, t, mut w, mut g, take seen),
+            }
+        } else if cursor < list.len(script) && script[cursor].at_ms <= w.now_ms {
+            let item = directory_kernel.EffectItem(repo: 1, effect: clone(script[cursor].item))
+            cursor += 1
+            step(mut db, t, mut w, mut g, DoEffect(take item))
+        } else {
+            step(mut db, t, mut w, mut g, DoTick)
+        }
+    }
+}
+
+/// How a fleet run is drawn. `early_percent` of the demands arrive in `bursts` bursts 20
+/// minutes apart, each far larger than a minute's allowance; the rest arrive between
+/// `late_from_ms` and an hour before `release_ms`, when every pack still held is released.
+/// `host_wants` of them are for the enrolled host. `long_lived` VMs live for hours.
+/// `silent_percent` of the creates never get an answer, and as many never arrive.
+type Shape {
+    wants: u64,
+    host_wants: u64,
+    bursts: u64,
+    early_percent: u64,
+    late_from_ms: u64,
+    long_lived: bool,
+    silent_percent: u64,
+    release_ms: u64
+}
+
+fn no_policy() -> iface.BrokerPolicy {
+    iface.BrokerPolicy(routes: list.new(), raw: list.new(), egress: list.new(),
+        cas_read: list.new(), cas_write: Shared, cas_quota_bytes: 0, oidc: None)
+}
+
+fn draw_fleet(mut g: Rng, shape: Shape, mut wants: List[Want]) -> List[Step] {
+    let mut script: List[Step] = list.new()
+    for i in 0u64 .. shape.wants {
+        let boat = i >= shape.host_wants
+        // Early demand is mostly not `Trusted`; later demand mostly is, and finds the day's
+        // unreserved starts already spent.
+        let early = chance(mut g, shape.early_percent)
+        let roll = under(mut g, 100)
+        let trusted = roll < (if early { 10u64 } else { 60u64 })
+        let class: iface.Class = if trusted {
+            Trusted
+        } else if roll < 80 {
+            Member
+        } else {
+            Untrusted
+        }
+        // A fifth of the VMs have a TTL short enough for Boat to reap them first.
+        let ttl_ms = if chance(mut g, 20) {
+            SIM_HOUR + under(mut g, 2 * SIM_HOUR)
+        } else {
+            100 * SIM_HOUR
+        }
+        let fated = under(mut g, 100)
+        let fate: u64 = if !boat {
+            0
+        } else if fated < shape.silent_percent {
+            1
+        } else if fated < 2 * shape.silent_percent {
+            2
+        } else if fated < 2 * shape.silent_percent + 2 {
+            3
+        } else {
+            0
+        }
+        list.push(mut wants, Want(trusted: trusted, fate: fate))
+        let ask_ms = if early {
+            under(mut g, shape.bursts) * 20 * SIM_MINUTE + under(mut g, 20000)
+        } else {
+            shape.late_from_ms + under(mut g, shape.release_ms - SIM_HOUR - shape.late_from_ms)
+        }
+        let life_ms = if chance(mut g, 15) {
+            // Released while still waiting or while the create is out.
+            under(mut g, 20000)
+        } else if shape.long_lived {
+            shape.release_ms / 3 + under(mut g, shape.release_ms)
+        } else {
+            SIM_MINUTE + under(mut g, 30 * SIM_MINUTE)
+        }
+        let release_ms = if ask_ms + life_ms < shape.release_ms {
+            ask_ms + life_ms
+        } else {
+            shape.release_ms
+        }
+        let pack = iface.PackRef(run: i, pack: 0, gen: 0)
+        let driver: plan.Driver = if boat { Boat("s") } else { Firecracker(4, 8192) }
+        let demand: iface.Effect = Demand(iface.DemandReq(pack: pack, class: class,
+            driver: take driver, policy: no_policy(), ttl_ms: ttl_ms))
+        list.push(mut script, Step(at_ms: ask_ms, item: clone(demand)))
+        // The queue redelivers an item whose completion was lost.
+        if chance(mut g, 10) {
+            list.push(mut script, Step(at_ms: ask_ms + under(mut g, SIM_MINUTE),
+                item: clone(demand)))
+        }
+        if chance(mut g, 3) {
+            list.push(mut script, Step(at_ms: int.saturating_sub(ask_ms, 1000u64),
+                item: Release(pack, Cancelled)))
+        }
+        list.push(mut script, Step(at_ms: release_ms, item: Release(pack, Finished)))
+        if chance(mut g, 10) {
+            list.push(mut script, Step(at_ms: release_ms + under(mut g, SIM_MINUTE),
+                item: Release(pack, Finished)))
+        }
+    }
+    list.sort_stable(mut script, fn(a: Step, b: Step) -> Order { order.compare(a.at_ms, b.at_ms) })
+    take script
+}
+
+fn run_fleet(mut db: store.Db, t: directory_kernel.Tables, seed: u64, shape: Shape) -> World waits {
+    let mut g = Rng(s: seed)
+    let _ = add_repo(mut db, t, "fleet")
+    let mut w = World(now_ms: 0, wake_ms: None, flights: list.new(), wants: list.new(),
+        charges: list.new(), next_order: 0, boat: Boat(boxes: list.new(), keys: map.new(),
+        accepts: list.new()), fcd_live: list.new(), fcd_tombs: list.new(), quota: None)
+    let script = draw_fleet(mut g, shape, mut w.wants)
+    for _ in 0u64 .. shape.wants {
+        list.push(mut w.charges, Charge(open: false, order: 0))
+    }
+    step(mut db, t, mut w, mut g, DoLink(true))
+    let mut drivers: List[String] = list.new()
+    list.push(mut drivers, "firecracker")
+    let mut host_id: Bytes = list.new()
+    list.append(mut host_id, string.as_bytes("h1"))
+    step(mut db, t, mut w, mut g, DoHost(directory_kernel.HostEnrol(id: take host_id,
+        host: directory_kernel.Host(name: "h1", labels: list.new(), vcpus: 8, mem_mib: 16384,
+        drivers: take drivers, broker_url: "https://h1.example", state: Active))))
+    run_world(mut db, t, mut w, mut g, script, shape.release_ms + SETTLE_MS)
+    take w
+}
+
+/// bug: the ledger lets a start leave a window before Boat's own window has let it go (it
+/// counts a create from when it was first sent, although Boat accepted it on a later
+/// resend), drops the charge of a create whose answer was lost, or lets a pack that is not
+/// `Trusted` take one of the last 40 starts of a day. Boat would answer 429.
+/// oracle: the Boat model's own record of the creates it accepted, on its own clock.
+@test
+fn quota_never_exceeded() -> Result[(), String] waits {
+    for seed in 0u64 .. 8 {
+        let mut db = open_store()
+        let t = declare_directory(mut db)
+        // Demand far above the limits, most of it at once; every third run keeps its VMs
+        // for hours so that the limit of 100 at once is the one that binds.
+        let shape = if seed < 2 {
+            Shape(wants: 360, host_wants: 0, bursts: 8, early_percent: 70,
+                late_from_ms: 3 * SIM_HOUR, long_lived: seed == 0, silent_percent: 1,
+                release_ms: 8 * SIM_HOUR)
+        } else {
+            Shape(wants: 90, host_wants: 0, bursts: 2, early_percent: 75, late_from_ms: 0,
+                long_lived: false, silent_percent: 2, release_ms: 2 * SIM_HOUR)
+        }
+        let w = run_fleet(mut db, t, seed, shape)
+        if let Some(what) = w.quota {
+            return Error(seeded(seed, what))
+        }
+    }
+    Ok(())
+}
+
+type OpEnv: send {
+    t: directory_kernel.Tables
+}
+
+fn operator_tx(mut tx: store.Tx, e: OpEnv) -> Result[List[(directory_kernel.SlotKey,
+    directory_kernel.SlotState)], directory_kernel.Refusal] {
+    directory_kernel.operator_slots(tx, e.t)
+}
+
+/// bug: a VM nobody will ever destroy. A pack released while its create was out is
+/// forgotten when the answer comes; a create whose answer never came is given up without
+/// looking the sandbox up; a delete or a poll whose answer was lost is not repeated; a
+/// crash loses the only note that a VM was being destroyed.
+/// oracle: the sandboxes the Boat model and the fcd model still hold when every pack has
+/// long been released.
+@test
+fn no_leaked_vm() -> Result[(), String] waits {
+    for seed in 100u64 .. 116 {
+        let mut db = open_store()
+        let t = declare_directory(mut db)
+        let end_ms = 6 * SIM_HOUR + SETTLE_MS
+        let w = run_fleet(mut db, t, seed, Shape(wants: 40, host_wants: 6, bursts: 2,
+            early_percent: 50, late_from_ms: 0, long_lived: false, silent_percent: 8,
+            release_ms: 6 * SIM_HOUR))
+        let Committed(done) = result.unwrap(store.run(mut db, None, OpEnv(t: clone(t)),
+            operator_tx)) else {
+            fail("read did not commit")
+        }
+        // The only VMs that may remain are the ones the Directory has handed to an operator.
+        let mut named: List[String] = list.new()
+        for held in done.value {
+            match held.1 {
+                Blocked(vm, _) => list.push(mut named, clone(vm)),
+                _ => {},
+            }
+        }
+        let mut i: u64 = 0
+        while i < list.len(w.boat.boxes) {
+            if sandbox_exists(w.boat.boxes[i], end_ms) && !list.contains(named, decimal(
+                i)) {
+                return Error(seeded(seed, "a Boat sandbox outlived its released pack"))
+            }
+            i += 1
+        }
+        if list.len(w.fcd_live) > 0 {
+            return Error(seeded(seed, "a host VM outlived its released pack"))
+        }
+    }
+    Ok(())
+}
+
+// ---- Rollups ---------------------------------------------------------------------------------
+
+type RunPlan {
+    repo: u64,
+    early: iface.RunSummary,
+    last: iface.RunSummary
+}
+
+type Arrival {
+    at_ms: u64,
+    run: u64,
+    terminal: bool
+}
+
+type Expect {
+    n: u64,
+    pass: u64,
+    fail: u64,
+    cancelled: u64,
+    p50_ms: u64,
+    p95_ms: u64,
+    queue_p95_ms: u64,
+    queue_sum_ms: u64,
+    boot_sum_ms: u64,
+    exec_sum_ms: u64,
+    steps: u64,
+    cached_steps: u64
+}
+
+/// The smallest value with at least `p` percent of the values at or below it (nearest
+/// rank), found by counting.
+fn naive_rank(xs: List[u64], p: u64) -> u64 {
+    let mut best: Option[u64] = None
+    for v in xs {
+        let mut at_or_below: u64 = 0
+        for x in xs {
+            if x <= v {
+                at_or_below += 1
+            }
+        }
+        if at_or_below * 100 >= p * list.len(xs) {
+            best = earlier(best, v)
+        }
+    }
+    match best {
+        Some(b) => b,
+        None => 0,
+    }
+}
+
+/// The statistics of the finished runs the Directory has been told about, of one
+/// repository or all, that finished in `[from_ms, to_ms)`: recomputed from the raw records.
+fn recompute(runs: List[RunPlan], told: List[bool], repo: Option[u64], from_ms: u64,
+    to_ms: u64) -> Expect {
+    let mut e = Expect(n: 0, pass: 0, fail: 0, cancelled: 0, p50_ms: 0, p95_ms: 0,
+        queue_p95_ms: 0, queue_sum_ms: 0, boot_sum_ms: 0, exec_sum_ms: 0, steps: 0,
+        cached_steps: 0)
+    let mut execs: List[u64] = list.new()
+    let mut queues: List[u64] = list.new()
+    let mut i: u64 = 0
+    while i < list.len(runs) {
+        let r = runs[i]
+        let wanted = match repo {
+            Some(id) => id == r.repo,
+            None => true,
+        }
+        if told[i] && wanted && r.last.updated_ms >= from_ms && r.last.updated_ms < to_ms {
+            e.n += 1
+            match r.last.outcome {
+                Success => {
+                    e.pass += 1
+                },
+                Failure => {
+                    e.fail += 1
+                },
+                TimedOut => {
+                    e.fail += 1
+                },
+                Cancelled => {
+                    e.cancelled += 1
+                },
+                _ => {},
+            }
+            e.queue_sum_ms += r.last.queue_ms
+            e.boot_sum_ms += r.last.boot_ms
+            e.exec_sum_ms += r.last.exec_ms
+            let steps: u64 = int.widen(r.last.steps)
+            let cached: u64 = int.widen(r.last.cached_steps)
+            e.steps += steps
+            e.cached_steps += cached
+            list.push(mut execs, r.last.exec_ms)
+            list.push(mut queues, r.last.queue_ms)
+        }
+        i += 1
+    }
+    e.p50_ms = naive_rank(execs, 50)
+    e.p95_ms = naive_rank(execs, 95)
+    e.queue_p95_ms = naive_rank(queues, 95)
+    take e
+}
+
+fn differs(got: directory_kernel.RunStat, want: Expect) -> Option[String] {
+    if got.runs.n != want.n {
+        return Some("run count")
+    }
+    if got.runs.pass != want.pass || got.runs.fail != want.fail ||
+        got.runs.cancelled != want.cancelled {
+        return Some("pass, fail or cancelled count")
+    }
+    if got.runs.p50_ms != want.p50_ms {
+        return Some("p50 duration")
+    }
+    if got.runs.p95_ms != want.p95_ms {
+        return Some("p95 duration")
+    }
+    if got.runs.queue_p95_ms != want.queue_p95_ms {
+        return Some("p95 queue wait")
+    }
+    if got.runs.queue_sum_ms != want.queue_sum_ms || got.runs.boot_sum_ms != want.boot_sum_ms ||
+        got.runs.exec_sum_ms != want.exec_sum_ms {
+        return Some("queue, boot or exec total")
+    }
+    if got.steps != want.steps || got.cached_steps != want.cached_steps {
+        return Some("step or cached-step total")
+    }
+    None
+}
+
+type DaysEnv: send {
+    t: directory_kernel.Tables,
+    repo: u64,
+    to_day: u64
+}
+
+fn days_tx(mut tx: store.Tx, e: DaysEnv) -> Result[List[(u64, directory_kernel.Daily)],
+    directory_kernel.Refusal] {
+    directory_kernel.fleet_days(tx, e.t, e.repo, 0, e.to_day)
+}
+
+type WindowEnv: send {
+    t: directory_kernel.Tables,
+    repo: Option[u64],
+    from_ms: u64,
+    to_ms: u64
+}
+
+fn window_tx(mut tx: store.Tx, e: WindowEnv) -> Result[directory_kernel.RunStat,
+    directory_kernel.Refusal] {
+    directory_kernel.fleet_window(tx, e.t, e.repo, e.from_ms, e.to_ms)
+}
+
+/// Compares every closed day's `fleet_daily` row, and a few live windows, with the
+/// recomputation.
+fn check_rollups(mut db: store.Db, t: directory_kernel.Tables, mut g: Rng, runs: List[RunPlan],
+    told: List[bool], now_ms: u64) -> Result[(), String] waits {
+    let today = now_ms / SIM_DAY
+    for repo in 1u64 .. 3 {
+        let Committed(done) = result.unwrap(store.run(mut db, None, DaysEnv(t: clone(t),
+            repo: repo, to_day: today), days_tx)) else {
+            fail("read did not commit")
+        }
+        for day in 0u64 .. today {
+            let want = recompute(runs, told, Some(repo), day * SIM_DAY, (day + 1) * SIM_DAY)
+            let mut found = false
+            for row in done.value {
+                if row.0 == day {
+                    found = true
+                    if let Some(what) = differs(row.1 .stat, want) {
+                        let mut out = string.from("fleet_daily differs from its day's records: ")
+                        string.push(mut out, what)
+                        return Error(take out)
+                    }
+                }
+            }
+            if !found && want.n > 0 {
+                return Error(string.from("a closed day with finished runs has no fleet_daily row"))
+            }
+        }
+    }
+    for _ in 0u64 .. 4 {
+        let from_ms = under(mut g, 6 * SIM_DAY)
+        let to_ms = from_ms + under(mut g, 3 * SIM_DAY)
+        let pick = under(mut g, 3)
+        let repo: Option[u64] = if pick == 0 { None } else { Some(pick) }
+        let Committed(done) = result.unwrap(store.run(mut db, None, WindowEnv(t: clone(t),
+            repo: repo, from_ms: from_ms, to_ms: to_ms), window_tx)) else {
+            fail("read did not commit")
+        }
+        if let Some(what) = differs(done.value, recompute(runs, told, repo, from_ms, to_ms)) {
+            let mut out = string.from("a live window differs from its records: ")
+            string.push(mut out, what)
+            return Error(take out)
+        }
+    }
+    Ok(())
+}
+
+fn draw_runs(mut g: Rng, count: u64) -> List[RunPlan] {
+    let sha = option.unwrap(plan.sha("0123456789abcdef0123456789abcdef01234567"))
+    let mut runs: List[RunPlan] = list.new()
+    for _ in 0u64 .. count {
+        let finished_ms = SIM_HOUR + under(mut g, 5 * SIM_DAY)
+        let roll = under(mut g, 10)
+        let outcome: iface.RunOutcome = if roll < 5 {
+            Success
+        } else if roll < 7 {
+            Failure
+        } else if roll < 8 {
+            TimedOut
+        } else if roll < 9 {
+            Cancelled
+        } else {
+            Refused
+        }
+        let steps: u32 = int.narrow(1 + under(mut g, 20))
+        let step_count: u64 = int.widen(steps)
+        let cached: u32 = int.narrow(under(mut g, step_count + 1))
+        // Few distinct durations, so that ranks fall on ties.
+        let last = iface.RunSummary(sha: clone(sha), ref_name: plan.forge("refs/heads/main"),
+            outcome: outcome, waiting: 0, updated_ms: finished_ms,
+            queue_ms: 100 * under(mut g, 30), boot_ms: under(mut g, 9000),
+            exec_ms: 1000 * under(mut g, 40), steps: steps, cached_steps: cached, class: Member)
+        let mut early: iface.RunSummary = clone(last)
+        early.outcome = Running
+        early.updated_ms = finished_ms - 1 - under(mut g, SIM_HOUR)
+        early.exec_ms = 0
+        list.push(mut runs, RunPlan(repo: 1 + under(mut g, 2), early: take early,
+            last: take last))
+    }
+    take runs
+}
+
+fn rollup_case(seed: u64) -> Result[(), String] waits {
+    let mut g = Rng(s: seed)
+    let mut db = open_store()
+    let t = declare_directory(mut db)
+    let _ = add_repo(mut db, t, "one")
+    let _ = add_repo(mut db, t, "two")
+    let runs = draw_runs(mut g, 110)
+    let mut arrivals: List[Arrival] = list.new()
+    let mut told: List[bool] = list.new()
+    let mut i: u64 = 0
+    while i < list.len(runs) {
+        list.push(mut told, false)
+        let finished_ms = runs[i].last.updated_ms
+        // Most reports arrive at once; some after hours; some after their day has closed.
+        let roll = under(mut g, 10)
+        let late_ms = if roll < 6 {
+            under(mut g, SIM_MINUTE)
+        } else if roll < 8 {
+            under(mut g, 6 * SIM_HOUR)
+        } else {
+            SIM_DAY + under(mut g, 2 * SIM_DAY)
+        }
+        list.push(mut arrivals, Arrival(at_ms: finished_ms + late_ms, run: i, terminal: true))
+        // The same report again: the queue redelivers after a crash before completion.
+        if chance(mut g, 25) {
+            list.push(mut arrivals, Arrival(at_ms: finished_ms + late_ms + under(mut g, SIM_DAY),
+                run: i, terminal: true))
+        }
+        // The report that the run started: in order, or overtaken by the final one.
+        if chance(mut g, 60) {
+            let at_ms = if chance(mut g, 70) {
+                runs[i].early.updated_ms
+            } else {
+                finished_ms + late_ms + under(mut g, SIM_HOUR)
+            }
+            list.push(mut arrivals, Arrival(at_ms: at_ms, run: i, terminal: false))
+        }
+        i += 1
+    }
+    list.sort_stable(mut arrivals, fn(a: Arrival, b: Arrival) -> Order {
+        order.compare(a.at_ms, b.at_ms)
+    })
+    let mut now_ms: u64 = 0
+    let mut wake_ms: Option[u64] = None
+    let mut seen: u64 = 0
+    for a in arrivals {
+        // The shell ticks at every wake time on the way; some are missed by a crash and made
+        // up for by the tick at restart.
+        while let Some(at) = wake_ms {
+            if at > a.at_ms {
+                break
+            }
+            now_ms = at
+            wake_ms = None
+            if !chance(mut g, 30) {
+                for act in dir_call(mut db, t, now_ms, DoTick) {
+                    if let Wake(next) = act {
+                        wake_ms = Some(next)
+                    }
+                }
+            }
+        }
+        now_ms = a.at_ms
+        let summary: iface.RunSummary = if a.terminal {
+            clone(runs[a.run].last)
+        } else {
+            clone(runs[a.run].early)
+        }
+        for act in dir_call(mut db, t, now_ms, DoEffect(directory_kernel.EffectItem(
+            repo: runs[a.run].repo, effect: Head(a.run, take summary)))) {
+            if let Wake(next) = act {
+                wake_ms = Some(next)
+            }
+        }
+        if a.terminal {
+            let _ = list.set(mut told, a.run, true)
+        }
+        seen += 1
+        if seen % 40 == 0 {
+            check_rollups(mut db, t, mut g, runs, told, now_ms)?
+        }
+    }
+    now_ms = 9 * SIM_DAY
+    let _ = dir_call(mut db, t, now_ms, DoTick)
+    check_rollups(mut db, t, mut g, runs, told, now_ms)
+}
+
+fn draw_step_samples(mut g: Rng) -> List[directory_kernel.stats.StepSample] {
+    let mut out: List[directory_kernel.stats.StepSample] = list.new()
+    for _ in 0u64 .. 120 {
+        let mut name = string.from("step")
+        string.push_uint(mut name, under(mut g, 6), 10, 0, ' ')
+        let failed = chance(mut g, 30)
+        list.push(mut out, directory_kernel.stats.StepSample(name: take name,
+            sample: directory_kernel.stats.Sample(verdict: if failed { Fail } else { Pass },
+            queue_ms: under(mut g, 5000), boot_ms: under(mut g, 5000),
+            exec_ms: 1000 * under(mut g, 30), cached: false, flaky: false)))
+    }
+    take out
+}
+
+/// Per-step rollups against the same recomputation: every step name has one row, exact
+/// over its records, and the hotspot list is ordered by total run time.
+fn step_case(seed: u64) -> Result[(), String] {
+    let mut g = Rng(s: seed)
+    let samples = draw_step_samples(mut g)
+    let rows = directory_kernel.stats.by_step(samples)
+    let mut counted: u64 = 0
+    for row in rows {
+        let mut execs: List[u64] = list.new()
+        let mut total: u64 = 0
+        let mut failed: u64 = 0
+        for s in samples {
+            if s.name == row.name {
+                list.push(mut execs, s.sample.exec_ms)
+                total += s.sample.exec_ms
+                if let Fail = s.sample.verdict {
+                    failed += 1
+                }
+            }
+        }
+        counted += row.tally.n
+        if row.tally.n != list.len(execs) || row.tally.exec_sum_ms != total ||
+            row.tally.fail != failed || row.tally.p50_ms != naive_rank(execs, 50) ||
+            row.tally.p95_ms != naive_rank(execs, 95) {
+            return Error(string.from("a step's rollup differs from its records"))
+        }
+    }
+    if counted != list.len(samples) {
+        return Error(string.from("step rollups do not cover every record once"))
+    }
+    let hot = directory_kernel.stats.hottest(clone(rows))
+    let mut j: u64 = 1
+    while j < list.len(hot) {
+        if hot[j - 1].tally.exec_sum_ms < hot[j].tally.exec_sum_ms {
+            return Error(string.from("hotspots are not ordered by total run time"))
+        }
+        j += 1
+    }
+    Ok(())
+}
+
+/// bug: a stored aggregate that is not the statistic of its raw records. A `fleet_daily`
+/// row frozen before a late report for that day arrived; a report counted twice when the
+/// queue redelivers it; a run-started report that overwrites a finished run; a percentile
+/// taken over a sample or an off-by-one rank; a day closed twice or skipped after a crash.
+/// oracle: the generator's own list of finished runs, recomputed by counting.
+@test
+fn rollup_equals_recompute() -> Result[(), String] waits {
+    for seed in 200u64 .. 216 {
+        if let Error(take what) = rollup_case(seed) {
+            return Error(seeded(seed, what))
+        }
+        if let Error(take what) = step_case(seed) {
+            return Error(seeded(seed, what))
+        }
+    }
+    Ok(())
+}

@@ -1,2 +1,1726 @@
-// Pure Directory kernel: slots, Boat quota ledger, host capacity, catalog, members, fleet rollups (SPEC §3.2, §3.6, §6.3).
-// Lane 10002 fills this module.
+// Pure `FleetDirectory` kernel (docs/SPEC.md §1.3, §3.2, §3.4, §3.6, §4.3, §6.3): VM slots,
+// the Boat quota ledger, enrolled-host capacity, the repository catalog, durable schedules,
+// run heads and the fleet rollups.
+//
+// Every transition is `fn(mut tx, t: Tables, now_ms, input) -> Result[List[Act], Refusal]`.
+// It takes no grant, reads no clock and draws no randomness. Outside work is data: an `Act`
+// names one call the Place shell makes, and the shell reports what happened with `outcome`.
+// Every `Act` is derived from a row and is safe to repeat, so after a crash the shell calls
+// `tick` and the pending work comes back from the `agenda` table alone.
+
+pub const DAY_MS: u64 = 86400000
+
+pub const HOUR_MS: u64 = 3600000
+
+pub const MINUTE_MS: u64 = 60000
+
+pub const DAY_LIMIT: u64 = 200
+
+pub const HOUR_LIMIT: u64 = 60
+
+pub const MINUTE_LIMIT: u64 = 12
+
+pub const ACTIVE_LIMIT: u64 = 100
+
+/// Starts of the rolling day kept for `Trusted` packs.
+pub const RESERVE: u64 = 40
+
+/// Interval between repeats of an unanswered create, delete, host order or forward.
+pub const RESEND_MS: u64 = 5000
+
+/// Interval between reads of a deletion operation.
+pub const POLL_MS: u64 = 2000
+
+/// A create is resent with its key for 23 h, then only looked up by label (§4.3).
+pub const RESEND_HORIZON_MS: u64 = 82800000
+
+/// The longest gap between two sends of one create. The gap starts at `RESEND_MS` and
+/// equals the time the create has been outstanding, up to this.
+pub const RESEND_MAX_MS: u64 = 600000
+
+/// The Place shell gives up on any Boat call after this long; a request it gave up on is
+/// never delivered later.
+pub const CALL_TIMEOUT_MS: u64 = 30000
+
+/// Interval between reads of Boat's own limits while a slot waits on quota.
+pub const LIMITS_MS: u64 = 60000
+
+/// Terminal run heads kept per repository.
+pub const HEADS_KEPT: u64 = 50
+
+// ---- Rows ---------------------------------------------------------------------------------
+
+pub type SlotKey: codec + key + send {
+    repo: u64,
+    run: u64,
+    pack: u32,
+    gen: u32
+}
+
+/// The VM's life (§3.4). `Creating(sent_ms)`; `Up(vm, up_ms)`; `Destroying(vm, op, up_ms)`
+/// with `op` the deletion operation once Boat named one; `Blocked(vm, up_ms)`.
+pub type SlotState: codec + send = Waiting(iface.WaitReason) | Creating(u64) | Up(String, u64) |
+    Destroying(String, Option[String], u64) | Destroyed(u64) | Stuck(String) | Ambiguous | Blocked(
+    String, u64)
+
+pub type Slot: codec + send {
+    driver: plan.Driver,
+    class: iface.Class,
+    state: SlotState,
+    host: Option[Bytes],
+    policy: iface.BrokerPolicy,
+    ttl_ms: u64,
+    token_exp_ms: u64,
+    submitted_ms: u64,
+    released: bool,
+    /// No `Waiting` event has been sent for the present wait.
+    unannounced: bool,
+    due_ms: Option[u64],
+    events: u32
+}
+
+pub type HostState: codec + send = Active | Draining | Gone
+
+pub type Host: codec + send {
+    name: String,
+    labels: List[String],
+    vcpus: u32,
+    mem_mib: u32,
+    drivers: List[String],
+    broker_url: String,
+    state: HostState
+}
+
+pub type RepoState: codec + send = Creating | Active | Suspended | Removed
+
+pub type Repo: codec + send {
+    slug: String,
+    git_url: String,
+    epoch: u32,
+    place_key: Option[String],
+    reach: Option[String],
+    state: RepoState,
+    public: bool,
+    default_branch: String,
+    trusted_refs: List[String],
+    webhook_secret: Bytes,
+    /// The Directory is claiming this repository's `directory` queue (§1.3 `Idle`).
+    claiming: bool
+}
+
+pub type Lease: codec + send {
+    policy: iface.BrokerPolicy,
+    exp_ms: u64
+}
+
+pub type Head: codec + send {
+    sha: plan.Sha,
+    ref_name: plan.Forge,
+    outcome: iface.RunOutcome,
+    waiting: u32,
+    updated_ms: u64
+}
+
+pub type CronRow: codec + send {
+    cron: String,
+    next_ms: u64
+}
+
+/// One VM lifetime, written when its slot reaches `Destroyed`. `place` is the host, or
+/// `None` for Boat.
+pub type Span: codec + send {
+    place: Option[Bytes],
+    up_ms: u64,
+    vcpus: u32,
+    mem_mib: u32,
+    class: iface.Class
+}
+
+/// One finished run, from its terminal `Head` effect.
+pub type Timing: codec + send {
+    outcome: iface.RunOutcome,
+    queue_ms: u64,
+    boot_ms: u64,
+    exec_ms: u64,
+    steps: u32,
+    cached_steps: u32,
+    class: iface.Class
+}
+
+pub type RunStat: codec + send {
+    runs: stats.Tally,
+    steps: u64,
+    cached_steps: u64
+}
+
+/// The `fleet_daily` row of one repository and one closed UTC day.
+pub type Daily: codec + send {
+    stat: RunStat,
+    boat_starts: u64,
+    vm_seconds: u64
+}
+
+/// Remaining counts Boat itself reported (`GET /api/v1/limits`), and when.
+pub type Limits: codec + send {
+    day: u64,
+    hour: u64,
+    minute: u64,
+    active: u64
+}
+
+pub type Observed: codec + send {
+    at_ms: u64,
+    left: Limits
+}
+
+pub type OutItem: codec + send = SlotEvent(iface.PackRef, u32, iface.SlotEvent) | Tick(u32, u64)
+
+/// A message for a `Repo` Place: a `slot_event` or the `ingest` of a schedule tick.
+pub type Out: codec + send {
+    repo: u64,
+    item: OutItem,
+    due_ms: u64
+}
+
+/// One entry of the agenda: a slot's outside work, a schedule's next fire, an undelivered
+/// message, or the close of the UTC day.
+pub type Item = Work(SlotKey) | Cron(u64, u32) | Outbox(u64) | DayClose
+
+pub type Tables: shareable + send {
+    hosts: store.Table[Bytes, Host],
+    repos: store.Table[u64, Repo],
+    repo_slugs: store.Table[String, u64],
+    slots: store.Table[SlotKey, Slot],
+    waiting: store.Table[(u8, u64, SlotKey), u8],
+    boat_live: store.Table[SlotKey, u8],
+    host_live: store.Table[(Bytes, SlotKey), (u32, u32)],
+    boat_open: store.Table[SlotKey, u64],
+    boat_starts: store.Table[(u64, SlotKey), u8],
+    leases: store.Table[SlotKey, Lease],
+    run_heads: store.Table[(u64, u64), Head],
+    heads_by_updated: store.Table[(u64, u64, u64), u8],
+    crons: store.Table[(u64, u32), CronRow],
+    slot_spans: store.Table[(u64, SlotKey), Span],
+    fleet_timings: store.Table[(u64, u64, u64), Timing],
+    fleet_daily: store.Table[(u64, u64), Daily],
+    outbox: store.Table[u64, Out],
+    agenda: store.Table[(u64, u8, SlotKey), u8],
+    next_out: store.Cell[u64],
+    open_day: store.Cell[u64],
+    boat_linked: store.Cell[bool],
+    boat_observed: store.Cell[Observed],
+    limits_asked: store.Cell[u64]
+}
+
+pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let hosts_decl = store.declare_table(mut d, "hosts", std.codec.key_bytes(), (std.codec.of() : std.codec.Codec[Host]))?
+    let hosts = store.finish(mut d, take hosts_decl)?
+    let repos_decl = store.declare_table(mut d, "repos", std.codec.key_u64(), (std.codec.of() : std.codec.Codec[Repo]))?
+    let repos = store.finish(mut d, take repos_decl)?
+    let repo_slugs_decl = store.declare_table(mut d, "repos.by_slug", std.codec.key_string(), (std.codec.of() : std.codec.Codec[u64]))?
+    let repo_slugs = store.finish(mut d, take repo_slugs_decl)?
+    let slots_decl = store.declare_table(mut d, "slots", (std.codec.key_of() : std.codec.Key[SlotKey]), (std.codec.of() : std.codec.Codec[Slot]))?
+    let slots = store.finish(mut d, take slots_decl)?
+    let waiting_decl = store.declare_table(mut d, "slots.waiting", (std.codec.key_of() : std.codec.Key[(u8, u64, SlotKey)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let waiting = store.finish(mut d, take waiting_decl)?
+    let boat_live_decl = store.declare_table(mut d, "slots.boat_live", (std.codec.key_of() : std.codec.Key[SlotKey]), (std.codec.of() : std.codec.Codec[u8]))?
+    let boat_live = store.finish(mut d, take boat_live_decl)?
+    let host_live_decl = store.declare_table(mut d, "slots.host_live", (std.codec.key_of() : std.codec.Key[(Bytes, SlotKey)]), (std.codec.of() : std.codec.Codec[(u32, u32)]))?
+    let host_live = store.finish(mut d, take host_live_decl)?
+    let boat_open_decl = store.declare_table(mut d, "boat_starts.open", (std.codec.key_of() : std.codec.Key[SlotKey]), (std.codec.of() : std.codec.Codec[u64]))?
+    let boat_open = store.finish(mut d, take boat_open_decl)?
+    let boat_starts_decl = store.declare_table(mut d, "boat_starts", (std.codec.key_of() : std.codec.Key[(u64, SlotKey)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let boat_starts = store.finish(mut d, take boat_starts_decl)?
+    let leases_decl = store.declare_table(mut d, "leases", (std.codec.key_of() : std.codec.Key[SlotKey]), (std.codec.of() : std.codec.Codec[Lease]))?
+    let leases = store.finish(mut d, take leases_decl)?
+    let run_heads_decl = store.declare_table(mut d, "run_heads", (std.codec.key_of() : std.codec.Key[(u64, u64)]), (std.codec.of() : std.codec.Codec[Head]))?
+    let run_heads = store.finish(mut d, take run_heads_decl)?
+    let heads_by_updated_decl = store.declare_table(mut d, "run_heads.by_updated", (std.codec.key_of() : std.codec.Key[(u64, u64, u64)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let heads_by_updated = store.finish(mut d, take heads_by_updated_decl)?
+    let crons_decl = store.declare_table(mut d, "crons", (std.codec.key_of() : std.codec.Key[(u64, u32)]), (std.codec.of() : std.codec.Codec[CronRow]))?
+    let crons = store.finish(mut d, take crons_decl)?
+    let slot_spans_decl = store.declare_table(mut d, "slot_spans", (std.codec.key_of() : std.codec.Key[(u64, SlotKey)]), (std.codec.of() : std.codec.Codec[Span]))?
+    let slot_spans = store.finish(mut d, take slot_spans_decl)?
+    let fleet_timings_decl = store.declare_table(mut d, "fleet_timings", (std.codec.key_of() : std.codec.Key[(u64, u64, u64)]), (std.codec.of() : std.codec.Codec[Timing]))?
+    let fleet_timings = store.finish(mut d, take fleet_timings_decl)?
+    let fleet_daily_decl = store.declare_table(mut d, "fleet_daily", (std.codec.key_of() : std.codec.Key[(u64, u64)]), (std.codec.of() : std.codec.Codec[Daily]))?
+    let fleet_daily = store.finish(mut d, take fleet_daily_decl)?
+    let outbox_decl = store.declare_table(mut d, "outbox", std.codec.key_u64(), (std.codec.of() : std.codec.Codec[Out]))?
+    let outbox = store.finish(mut d, take outbox_decl)?
+    let agenda_decl = store.declare_table(mut d, "agenda", (std.codec.key_of() : std.codec.Key[(u64, u8, SlotKey)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let agenda = store.finish(mut d, take agenda_decl)?
+    let next_out = store.declare_cell(mut d, "outbox.next", (std.codec.of() : std.codec.Codec[u64]))?
+    let open_day = store.declare_cell(mut d, "fleet_daily.open_day", (std.codec.of() : std.codec.Codec[u64]))?
+    let boat_linked = store.declare_cell(mut d, "boat.linked", (std.codec.of() : std.codec.Codec[bool]))?
+    let boat_observed = store.declare_cell(mut d, "boat.observed", (std.codec.of() : std.codec.Codec[Observed]))?
+    let limits_asked = store.declare_cell(mut d, "boat.limits_asked", (std.codec.of() : std.codec.Codec[u64]))?
+    Ok(Tables(hosts: take hosts, repos: take repos, repo_slugs: take repo_slugs, slots: take slots, waiting: take waiting, boat_live: take boat_live, host_live: take host_live, boat_open: take boat_open, boat_starts: take boat_starts, leases: take leases, run_heads: take run_heads, heads_by_updated: take heads_by_updated, crons: take crons, slot_spans: take slot_spans, fleet_timings: take fleet_timings, fleet_daily: take fleet_daily, outbox: take outbox, agenda: take agenda, next_out: take next_out, open_day: take open_day, boat_linked: take boat_linked, boat_observed: take boat_observed, limits_asked: take limits_asked))
+}
+
+// ---- Acts, outcomes, refusals -------------------------------------------------------------
+
+/// One piece of outside work for the Place shell. Each is idempotent under its own key.
+pub type Act: codec + send =
+    /// The completion result of the effect item being handled.
+    Reply(iface.EffectResult) |
+    /// Read the repository over git (D13); the shell completes the item with the result.
+    Fetch(u64, iface.FetchReq) |
+    /// `POST /sandboxes` with this idempotency key and `ttlSeconds` (§4.3).
+    BoatCreate(SlotKey, String, u64) |
+    /// `GET /sandboxes?limit=2&label=fank.slot=<key>`.
+    BoatFind(SlotKey, String) |
+    /// `DELETE /sandboxes/{vm}`.
+    BoatDelete(SlotKey, String) |
+    /// `GET /deletion-operations/{op}`.
+    BoatPoll(SlotKey, String, String) |
+    /// `GET /api/v1/limits`.
+    BoatLimits |
+    /// A provision order on queue `host/<host>` for the VM id given (§4.4).
+    HostCreate(Bytes, SlotKey, String) |
+    HostDestroy(Bytes, SlotKey, String) |
+    /// Call the `Repo` Place (`slot_event` or `ingest`), then report `Delivered(id)`.
+    Send(u64, Out) |
+    /// Operator alert.
+    Alert(SlotKey, String) |
+    /// Call `tick` no later than this time.
+    Wake(u64)
+
+pub type Deletion: codec + send = Completed | Pending | Failed(String)
+
+/// What an outside call returned. A call that timed out reports nothing: the act repeats.
+pub type Outcome: codec + send =
+    /// 202, or 200 for a replayed key: the sandbox id.
+    BoatCreated(SlotKey, String) |
+    /// A definite refusal (a 4xx other than 409 and 429): nothing was created.
+    BoatRefused(SlotKey, String) |
+    /// The owned sandboxes carrying the slot's label.
+    BoatFound(SlotKey, List[String]) |
+    /// The deletion operation id.
+    BoatDeleting(SlotKey, String) |
+    /// The sandbox no longer exists (404 on delete: Boat's TTL reaped it).
+    BoatGone(SlotKey) |
+    BoatDeletion(SlotKey, Deletion) |
+    BoatLimitsRead(Limits) |
+    HostUp(SlotKey) |
+    HostRefused(SlotKey, String) |
+    HostDestroyed(SlotKey) |
+    Delivered(u64)
+
+pub type Refusal = Store(store.Error) | UnknownRepo(u64) | UnknownHost | SlugTaken(u64) | BadCron(
+    u32)
+
+// ---- Small helpers ------------------------------------------------------------------------
+
+fn day_of(ms: u64) -> u64 {
+    ms / DAY_MS
+}
+
+fn zero_key() -> SlotKey {
+    SlotKey(repo: 0, run: 0, pack: 0, gen: 0)
+}
+
+fn rank(class: iface.Class) -> u8 {
+    match class {
+        Trusted => 0,
+        Member => 1,
+        Untrusted => 2,
+    }
+}
+
+fn is_boat(driver: plan.Driver) -> bool {
+    match driver {
+        Boat(_) => true,
+        _ => false,
+    }
+}
+
+/// A VM exists or may exist: the slot holds its capacity (§3.6 "active").
+fn is_live(state: SlotState) -> bool {
+    match state {
+        Creating(_) => true,
+        Up(_, _) => true,
+        Destroying(_, _, _) => true,
+        Ambiguous => true,
+        Blocked(_, _) => true,
+        _ => false,
+    }
+}
+
+fn is_terminal(o: iface.RunOutcome) -> bool {
+    match o {
+        Running => false,
+        _ => true,
+    }
+}
+
+/// `hex(SHA-256("fank" ‖ repo ‖ run ‖ pack ‖ gen))[..32]`: the Boat idempotency key, the
+/// `fank.slot` label and the fcd VM id of a slot (§4.3, §4.4).
+pub fn slot_name(key: SlotKey) -> String {
+    let mut input: Bytes = list.new()
+    list.append(mut input, string.as_bytes("fank"))
+    list.put_word_be(mut input, key.repo)
+    list.put_word_be(mut input, key.run)
+    list.put_word_be(mut input, key.pack)
+    list.put_word_be(mut input, key.gen)
+    let digest = std.sha256.hash(input)
+    let mut half: Bytes = list.new()
+    let mut i: u64 = 0
+    while i < 16 {
+        list.push(mut half, digest[i])
+        i += 1
+    }
+    std.hex.encode(half)
+}
+
+fn size_of(driver: plan.Driver) -> (u32, u32) {
+    match driver {
+        Firecracker(cpu, mem) => (cpu, mem),
+        _ => (0, 0),
+    }
+}
+
+fn pack_of(key: SlotKey) -> iface.PackRef {
+    iface.PackRef(run: key.run, pack: key.pack, gen: key.gen)
+}
+
+fn window_rank(w: iface.Window) -> u8 {
+    match w {
+        Day => 0,
+        Hour => 1,
+        Minute => 2,
+        Active => 3,
+    }
+}
+
+/// The cause of a wait as one number, kept in the `waiting` index so that a pass of the
+/// scheduler reads a slot row only when the slot's state changes.
+fn cause_code(r: iface.WaitReason) -> u8 {
+    match r {
+        Quota(w, _) => 1 + window_rank(w),
+        Capacity(_) => 5,
+        Probe => 6,
+    }
+}
+
+fn waiting_code(slot: Slot) -> u8 {
+    let cause: u8 = if slot.unannounced {
+        0
+    } else {
+        match slot.state {
+            Waiting(r) => cause_code(r),
+            _ => 0,
+        }
+    }
+    if is_boat(slot.driver) { cause + 128 } else { cause }
+}
+
+// ---- Agenda and outbox --------------------------------------------------------------------
+
+/// The agenda key of an item due at `at_ms`: the time, the item's kind, and its id packed
+/// into a `SlotKey`.
+fn agenda_key(at_ms: u64, item: Item) -> (u64, u8, SlotKey) {
+    match item {
+        Work(key) => (at_ms, 0, key),
+        Cron(repo, sched) => (at_ms, 1, SlotKey(repo: repo, run: 0, pack: sched, gen: 0)),
+        Outbox(id) => (at_ms, 2, SlotKey(repo: 0, run: id, pack: 0, gen: 0)),
+        DayClose => (at_ms, 3, zero_key()),
+    }
+}
+
+fn agenda_item(k: (u64, u8, SlotKey)) -> Item {
+    if k.1 == 0 {
+        Work(k.2)
+    } else if k.1 == 1 {
+        Cron(k.2 .repo, k.2 .pack)
+    } else if k.1 == 2 {
+        Outbox(k.2 .run)
+    } else {
+        DayClose
+    }
+}
+
+fn arm(mut tx: store.Tx, t: Tables, at_ms: u64, item: Item) -> Result[(), Refusal] {
+    Ok(store.put(mut tx, t.agenda, agenda_key(at_ms, item), 0) ?=> Store)
+}
+
+fn disarm(mut tx: store.Tx, t: Tables, at_ms: u64, item: Item) -> Result[(), Refusal] {
+    let _ = store.delete(mut tx, t.agenda, agenda_key(at_ms, item)) ?=> Store
+    Ok(())
+}
+
+fn post(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64, take item: OutItem) -> Result[(),
+    Refusal] {
+    let id = match store.cell_fetch(tx, t.next_out) ?=> Store {
+        Some(n) => n,
+        None => 0,
+    }
+    store.cell_set(mut tx, t.next_out, id + 1) ?=> Store
+    store.put(mut tx, t.outbox, id, Out(repo: repo, item: take item, due_ms: now_ms)) ?=> Store
+    arm(mut tx, t, now_ms, Outbox(id))
+}
+
+fn tell(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, mut slot: Slot,
+    take ev: iface.SlotEvent) -> Result[(), Refusal] {
+    slot.events += 1
+    post(mut tx, t, now_ms, key.repo, SlotEvent(pack_of(key), slot.events, take ev))
+}
+
+// ---- Slot storage: the row and its three indexes move together -----------------------------
+
+fn index(mut tx: store.Tx, t: Tables, key: SlotKey, slot: Slot, on: bool) -> Result[(), Refusal] {
+    if let Waiting(_) = slot.state {
+        let at = (rank(slot.class), slot.submitted_ms, key)
+        if on {
+            store.put(mut tx, t.waiting, at, waiting_code(slot)) ?=> Store
+        } else {
+            let _ = store.delete(mut tx, t.waiting, at) ?=> Store
+        }
+    }
+    if is_live(slot.state) {
+        if is_boat(slot.driver) {
+            if on {
+                store.put(mut tx, t.boat_live, key, 0) ?=> Store
+            } else {
+                let _ = store.delete(mut tx, t.boat_live, key) ?=> Store
+            }
+        } else if let Some(host) = slot.host {
+            if on {
+                store.put(mut tx, t.host_live, (clone(host), key), size_of(slot.driver)) ?=> Store
+            } else {
+                let _ = store.delete(mut tx, t.host_live, (clone(host), key)) ?=> Store
+            }
+        }
+    }
+    if let Some(due) = slot.due_ms {
+        if on {
+            arm(mut tx, t, due, Work(key))?
+        } else {
+            disarm(mut tx, t, due, Work(key))?
+        }
+    }
+    Ok(())
+}
+
+fn save(mut tx: store.Tx, t: Tables, key: SlotKey, before: Option[Slot], after: Slot) -> Result[(),
+    Refusal] {
+    if let Some(old) = before {
+        index(mut tx, t, key, old, false)?
+    }
+    index(mut tx, t, key, after, true)?
+    Ok(store.put(mut tx, t.slots, key, after) ?=> Store)
+}
+
+fn has_work(state: SlotState) -> bool {
+    match state {
+        Creating(_) => true,
+        Destroying(_, _, _) => true,
+        _ => false,
+    }
+}
+
+/// Moves a slot to `state` and does what the new state implies: its agenda entry, its
+/// lease, its span, the `slot_event` for the `Repo` Place and the operator alert.
+fn enter(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, before: Slot,
+    take state: SlotState, mut acts: List[Act]) -> Result[(), Refusal] {
+    let mut after: Slot = clone(before)
+    after.state = take state
+    after.due_ms = if has_work(after.state) { Some(now_ms) } else { None }
+    let entered: SlotState = clone(after.state)
+    match entered {
+        Waiting(_) => {
+            after.host = None
+        },
+        Creating(_) => {
+            after.token_exp_ms = now_ms + after.ttl_ms
+            store.put(mut tx, t.leases, key, Lease(policy: clone(after.policy),
+                exp_ms: after.token_exp_ms)) ?=> Store
+        },
+        Up(vm, _) => {
+            tell(mut tx, t, now_ms, key, mut after, Up(clone(vm)))?
+        },
+        Destroying(_, _, _) => {},
+        Destroyed(_) => {
+            tell(mut tx, t, now_ms, key, mut after, Destroyed)?
+        },
+        Stuck(reason) => {
+            tell(mut tx, t, now_ms, key, mut after, Stuck(clone(reason)))?
+        },
+        Ambiguous => {
+            tell(mut tx, t, now_ms, key, mut after, Stuck("ambiguous create"))?
+            list.push(mut acts, Alert(key, "more than one sandbox carries this slot's label"))
+        },
+        Blocked(vm, _) => {
+            tell(mut tx, t, now_ms, key, mut after, Stuck("deletion blocked"))?
+            list.push(mut acts, Alert(key, clone(vm)))
+        },
+    }
+    let keeps_lease = match after.state {
+        Creating(_) => true,
+        Up(_, _) => true,
+        _ => false,
+    }
+    if !keeps_lease {
+        let _ = store.delete(mut tx, t.leases, key) ?=> Store
+    }
+    if let Destroyed(_) = after.state {
+        let up = match before.state {
+            Up(_, at) => Some(at),
+            Destroying(_, _, at) => Some(at),
+            Blocked(_, at) => Some(at),
+            _ => None,
+        }
+        if let Some(up_ms) = up {
+            let (vcpus, mem_mib) = size_of(after.driver)
+            store.put(mut tx, t.slot_spans, (now_ms, key), Span(place: clone(after.host),
+                up_ms: up_ms, vcpus: vcpus, mem_mib: mem_mib, class: after.class)) ?=> Store
+        }
+    }
+    save(mut tx, t, key, Some(clone(before)), after)
+}
+
+// ---- Boat quota ledger (§3.6) --------------------------------------------------------------
+//
+// A create is charged before it is sent: a `boat_open` row. It stays there, counted in
+// every window, until Boat's answer settles it. A definite refusal deletes it. A success,
+// or a find-by-label after the resend horizon, moves it to `boat_starts` keyed by the
+// time it was settled, and it leaves a window of length L once that time is more than L
+// ago. Boat accepted the create at some moment between the charge and the settlement, so
+// on Boat's own clock no window ever holds more accepted creates than this ledger counted.
+// Counting a create from the time it was first sent would not give that: a create Boat
+// accepts on a resend, minutes after the first send, would leave the window too early.
+
+fn settle_charge(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, keep: bool) -> Result[(),
+    Refusal] {
+    if store.delete(mut tx, t.boat_open, key) ?=> Store {
+        if keep {
+            store.put(mut tx, t.boat_starts, (now_ms, key), 0) ?=> Store
+        }
+    }
+    Ok(())
+}
+
+fn since(tx: store.Tx, t: Tables, from_ms: u64) -> Result[u64, Refusal] {
+    Ok(store.count(tx, t.boat_starts, Included((from_ms, zero_key())), Unbounded) ?=> Store)
+}
+
+fn open_count(tx: store.Tx, t: Tables) -> Result[u64, Refusal] {
+    Ok(store.count(tx, t.boat_open, Unbounded, Unbounded) ?=> Store)
+}
+
+/// Starts counted in the rolling window of `span_ms` ending now, settled ones only.
+fn settled(tx: store.Tx, t: Tables, now_ms: u64, span_ms: u64) -> Result[u64, Refusal] {
+    if now_ms < span_ms {
+        Ok(store.count(tx, t.boat_starts, Unbounded, Unbounded) ?=> Store)
+    } else {
+        since(tx, t, now_ms - span_ms)
+    }
+}
+
+/// What the ledger counts now. `open` is in `day`, `hour` and `minute` already.
+type Usage {
+    day: u64,
+    hour: u64,
+    minute: u64,
+    active: u64,
+    open: u64,
+    /// Boat's own remaining counts, and the starts settled since it reported them.
+    seen: Option[(Limits, u64)]
+}
+
+fn usage(tx: store.Tx, t: Tables, now_ms: u64) -> Result[Usage, Refusal] {
+    let open = store.count(tx, t.boat_open, Unbounded, Unbounded) ?=> Store
+    let seen = match store.cell_fetch(tx, t.boat_observed) ?=> Store {
+        Some(obs) => {
+            let left: Limits = clone(obs.left)
+            Some((take left, since(tx, t, obs.at_ms)?))
+        },
+        None => None,
+    }
+    Ok(Usage(day: open + settled(tx, t, now_ms, DAY_MS)?,
+        hour: open + settled(tx, t, now_ms, HOUR_MS)?,
+        minute: open + settled(tx, t, now_ms, MINUTE_MS)?,
+        active: store.count(tx, t.boat_live, Unbounded, Unbounded) ?=> Store, open: open,
+        seen: take seen))
+}
+
+/// When the oldest settled start leaves the window; while only unsettled creates fill it,
+/// the next resend.
+fn frees_at(tx: store.Tx, t: Tables, now_ms: u64, span_ms: u64) -> Result[u64, Refusal] {
+    let from: u64 = if now_ms < span_ms { 0 } else { now_ms - span_ms }
+    let mut rows = store.range(tx, t.boat_starts, Included((from, zero_key())),
+        Unbounded) ?=> Store
+    match store.next_in(tx, mut rows) ?=> Store {
+        Some((k, _)) => Ok(k.0 + span_ms + 1),
+        None => Ok(now_ms + RESEND_MS),
+    }
+}
+
+fn reserve(class: iface.Class) -> u64 {
+    match class {
+        Trusted => 0,
+        _ => RESERVE,
+    }
+}
+
+/// `None` grants a Boat start to `class`; otherwise the window that refuses it.
+fn boat_wait(tx: store.Tx, t: Tables, now_ms: u64, u: Usage, class: iface.Class) -> Result[Option[
+    iface.WaitReason], Refusal] {
+    if u.day >= DAY_LIMIT - reserve(class) {
+        return Ok(Some(Quota(Day, frees_at(tx, t, now_ms, DAY_MS)?)))
+    }
+    if u.hour >= HOUR_LIMIT {
+        return Ok(Some(Quota(Hour, frees_at(tx, t, now_ms, HOUR_MS)?)))
+    }
+    if u.minute >= MINUTE_LIMIT {
+        return Ok(Some(Quota(Minute, frees_at(tx, t, now_ms, MINUTE_MS)?)))
+    }
+    if u.active >= ACTIVE_LIMIT {
+        return Ok(Some(Quota(Active, 0)))
+    }
+    // The smaller remaining count wins: what Boat reported, less what was charged since.
+    if let Some(seen) = u.seen {
+        let spent = seen.1 + u.open
+        let again = now_ms + LIMITS_MS
+        if int.saturating_sub(seen.0 .day, spent) <= reserve(class) {
+            return Ok(Some(Quota(Day, again)))
+        }
+        if int.saturating_sub(seen.0 .hour, spent) == 0 {
+            return Ok(Some(Quota(Hour, again)))
+        }
+        if int.saturating_sub(seen.0 .minute, spent) == 0 {
+            return Ok(Some(Quota(Minute, again)))
+        }
+        if int.saturating_sub(seen.0 .active, spent) == 0 {
+            return Ok(Some(Quota(Active, again)))
+        }
+    }
+    Ok(None)
+}
+
+pub type Gauges: codec + send {
+    day: u64,
+    hour: u64,
+    minute: u64,
+    active: u64,
+    observed: Option[Observed]
+}
+
+/// The four Boat windows as the ledger counts them now, and Boat's last own report.
+pub fn boat_gauges(tx: store.Tx, t: Tables, now_ms: u64) -> Result[Gauges, Refusal] {
+    let u = usage(tx, t, now_ms)?
+    Ok(Gauges(day: u.day, hour: u.hour, minute: u.minute, active: u.active,
+        observed: store.cell_fetch(tx, t.boat_observed) ?=> Store))
+}
+
+// ---- Scheduler (§3.6) ----------------------------------------------------------------------
+
+fn host_fits(tx: store.Tx, t: Tables, id: Bytes, host: Host, cpu: u32, mem: u32) -> Result[bool,
+    Refusal] {
+    let mut used_cpu: u32 = 0
+    let mut used_mem: u32 = 0
+    let mut rows = store.range_prefix(tx, t.host_live, id, std.codec.key_bytes()) ?=> Store
+    while let Some((_, size)) = store.next_in(tx, mut rows) ?=> Store {
+        used_cpu += size.0
+        used_mem += size.1
+    }
+    Ok(used_cpu + cpu <= host.vcpus && used_mem + mem <= host.mem_mib)
+}
+
+/// The first `Active` host, in id order, that can take the driver.
+fn pick_host(tx: store.Tx, t: Tables, driver: plan.Driver) -> Result[Option[Bytes], Refusal] {
+    let mut candidates: List[(Bytes, Host)] = list.new()
+    {
+        let mut rows = store.range(tx, t.hosts, Unbounded, Unbounded) ?=> Store
+        while let Some((id, take host)) = store.next_in(tx, mut rows) ?=> Store {
+            if let Active = host.state {
+                list.push(mut candidates, (clone(id), take host))
+            }
+        }
+    }
+    for c in candidates {
+        match driver {
+            Firecracker(cpu, mem) => {
+                if list.contains(c.1 .drivers, "firecracker") && host_fits(tx, t, c.0, c.1, cpu,
+                    mem)? {
+                    return Ok(Some(clone(c.0)))
+                }
+            },
+            Host(label) => {
+                if list.contains(c.1 .labels, label) {
+                    return Ok(Some(clone(c.0)))
+                }
+            },
+            Boat(_) => {},
+        }
+    }
+    Ok(None)
+}
+
+fn capacity_name(driver: plan.Driver) -> String {
+    match driver {
+        Boat(_) => "boat",
+        Firecracker(_, _) => "firecracker",
+        Host(label) => clone(label),
+    }
+}
+
+/// The ledger's counts and the Boat verdict for each class, read once per pass. A grant
+/// adds itself to the counts and drops the verdicts.
+type Verdicts {
+    usage: Option[Usage],
+    by_rank: Option[List[Option[iface.WaitReason]]]
+}
+
+fn boat_verdict(tx: store.Tx, t: Tables, now_ms: u64, linked: bool, mut v: Verdicts,
+    class_rank: u8) -> Result[Option[iface.WaitReason], Refusal] {
+    if !linked {
+        return Ok(Some(Capacity("boat")))
+    }
+    if let None = v.usage {
+        v.usage = Some(usage(tx, t, now_ms)?)
+    }
+    if let None = v.by_rank {
+        let u: Usage = match v.usage {
+            Some(known) => clone(known),
+            None => fail("no usage"),
+        }
+        let mut fresh: List[Option[iface.WaitReason]] = list.new()
+        list.push(mut fresh, boat_wait(tx, t, now_ms, u, Trusted)?)
+        list.push(mut fresh, boat_wait(tx, t, now_ms, u, Member)?)
+        list.push(mut fresh, boat_wait(tx, t, now_ms, u, Untrusted)?)
+        v.by_rank = Some(take fresh)
+    }
+    match v.by_rank {
+        Some(verdicts) => Ok(clone(verdicts[int.widen(class_rank)])),
+        None => fail("no verdicts"),
+    }
+}
+
+fn charged(mut v: Verdicts) {
+    v.by_rank = None
+    if let Some(u) = v.usage {
+        v.usage = Some(Usage(day: u.day + 1, hour: u.hour + 1, minute: u.minute + 1,
+            active: u.active + 1, open: u.open + 1, seen: clone(u.seen)))
+    }
+}
+
+/// Tries every waiting slot, `Trusted` first, then by submission time. Returns the
+/// earliest time a quota wait may end.
+fn schedule(mut tx: store.Tx, t: Tables, now_ms: u64, mut acts: List[Act]) -> Result[Option[u64],
+    Refusal] {
+    let mut queue: List[((u8, u64, SlotKey), u8)] = list.new()
+    {
+        let mut rows = store.range(tx, t.waiting, Unbounded, Unbounded) ?=> Store
+        while let Some((k, code)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut queue, (k, code))
+        }
+    }
+    let linked = match store.cell_fetch(tx, t.boat_linked) ?=> Store {
+        Some(yes) => yes,
+        None => false,
+    }
+    let mut verdicts = Verdicts(usage: None, by_rank: None)
+    let mut retry: Option[u64] = None
+    let mut quota_wait = false
+    for q in queue {
+        let key = q.0 .2
+        let boat = q.1 >= 128
+        let cause = q.1 & 127
+        let mut host: Option[Bytes] = None
+        let mut wait: Option[iface.WaitReason] = None
+        if boat {
+            wait = boat_verdict(tx, t, now_ms, linked, mut verdicts, q.0 .0)?
+        }
+        if let Some(Quota(_, at)) = wait {
+            quota_wait = true
+            if at > now_ms {
+                retry = match retry {
+                    Some(r) => Some(if at < r { at } else { r }),
+                    None => Some(at),
+                }
+            }
+        }
+        if let Some(reason) = wait {
+            if cause_code(reason) == cause {
+                continue
+            }
+        }
+        let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store else {
+            fail("waiting index names a missing slot")
+        }
+        if !boat {
+            host = pick_host(tx, t, slot.driver)?
+            if let None = host {
+                if cause == 5 {
+                    continue
+                }
+                wait = Some(Capacity(capacity_name(slot.driver)))
+            }
+        }
+        match wait {
+            None => {
+                let mut granted: Slot = clone(slot)
+                granted.host = take host
+                if boat {
+                    store.put(mut tx, t.boat_open, key, now_ms) ?=> Store
+                    charged(mut verdicts)
+                }
+                save(mut tx, t, key, Some(clone(slot)), granted)?
+                enter(mut tx, t, now_ms, key, granted, Creating(now_ms), mut acts)?
+            },
+            Some(reason) => {
+                let mut after: Slot = clone(slot)
+                after.state = Waiting(clone(reason))
+                after.unannounced = false
+                tell(mut tx, t, now_ms, key, mut after, Waiting(clone(reason)))?
+                save(mut tx, t, key, Some(clone(slot)), after)?
+            },
+        }
+    }
+    if quota_wait {
+        let asked = store.cell_fetch(tx, t.limits_asked) ?=> Store
+        let due = match asked {
+            Some(at) => now_ms >= at + LIMITS_MS,
+            None => true,
+        }
+        if due {
+            store.cell_set(mut tx, t.limits_asked, now_ms) ?=> Store
+            list.push(mut acts, BoatLimits)
+        }
+    }
+    Ok(retry)
+}
+
+// ---- Rollups (§6.3) ------------------------------------------------------------------------
+
+fn sample_of(row: Timing) -> stats.Sample {
+    let verdict: stats.Verdict = match row.outcome {
+        Success => Pass,
+        Failure => Fail,
+        TimedOut => Fail,
+        Cancelled => Cancelled,
+        _ => Other,
+    }
+    stats.Sample(verdict: verdict, queue_ms: row.queue_ms, boot_ms: row.boot_ms,
+        exec_ms: row.exec_ms, cached: false, flaky: false)
+}
+
+/// The exact statistics of a set of finished runs.
+pub fn run_stat(rows: List[Timing]) -> RunStat {
+    let mut samples: List[stats.Sample] = list.new()
+    let mut steps: u64 = 0
+    let mut cached_steps: u64 = 0
+    for r in rows {
+        list.push(mut samples, sample_of(r))
+        steps += int.widen(r.steps)
+        cached_steps += int.widen(r.cached_steps)
+    }
+    RunStat(runs: stats.tally(samples), steps: steps, cached_steps: cached_steps)
+}
+
+fn timings_in(tx: store.Tx, t: Tables, repo: Option[u64], from_ms: u64, to_ms: u64) -> Result[List[
+    (u64, Timing)], Refusal] {
+    let mut out: List[(u64, Timing)] = list.new()
+    let mut rows = store.range(tx, t.fleet_timings, Included((from_ms, 0, 0)), Excluded((to_ms, 0,
+        0))) ?=> Store
+    while let Some((k, take row)) = store.next_in(tx, mut rows) ?=> Store {
+        let wanted = match repo {
+            Some(r) => r == k.1,
+            None => true,
+        }
+        if wanted {
+            list.push(mut out, (k.1, take row))
+        }
+    }
+    Ok(take out)
+}
+
+/// Live statistics of the runs that finished in `[from_ms, to_ms)`, for one repository or
+/// the fleet: one range read of `fleet_timings`, exact over that window.
+pub fn fleet_window(tx: store.Tx, t: Tables, repo: Option[u64], from_ms: u64, to_ms: u64) ->
+    Result[RunStat, Refusal] {
+    let mut rows: List[Timing] = list.new()
+    for r in timings_in(tx, t, repo, from_ms, to_ms)? {
+        list.push(mut rows, clone(r.1))
+    }
+    Ok(run_stat(rows))
+}
+
+/// One repository's `fleet_daily` rows for the closed days in `[from_day, to_day)`.
+pub fn fleet_days(tx: store.Tx, t: Tables, repo: u64, from_day: u64, to_day: u64) -> Result[List[(
+    u64, Daily)], Refusal] {
+    let mut out: List[(u64, Daily)] = list.new()
+    let mut day = from_day
+    while day < to_day {
+        if let Some(take row) = store.fetch(tx, t.fleet_daily, (day, repo)) ?=> Store {
+            list.push(mut out, (day, take row))
+        }
+        day += 1
+    }
+    Ok(take out)
+}
+
+/// The slots only an operator can finish: `Ambiguous` and `Blocked`.
+pub fn operator_slots(tx: store.Tx, t: Tables) -> Result[List[(SlotKey, SlotState)], Refusal] {
+    let mut out: List[(SlotKey, SlotState)] = list.new()
+    let mut rows = store.range(tx, t.boat_live, Unbounded, Unbounded) ?=> Store
+    while let Some((key, _)) = store.next_in(tx, mut rows) ?=> Store {
+        let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store else {
+            fail("live index names a missing slot")
+        }
+        let held = match slot.state {
+            Ambiguous => true,
+            Blocked(_, _) => true,
+            _ => false,
+        }
+        if held {
+            list.push(mut out, (key, clone(slot.state)))
+        }
+    }
+    Ok(take out)
+}
+
+/// Rewrites one repository's `fleet_daily` row from that day's `fleet_timings` rows. The
+/// Boat start count and VM seconds of a day cannot change after it closes, so a row that
+/// exists keeps them.
+fn roll_runs(mut tx: store.Tx, t: Tables, day: u64, repo: u64) -> Result[(), Refusal] {
+    let stat = fleet_window(tx, t, Some(repo), day * DAY_MS, (day + 1) * DAY_MS)?
+    let row = match store.fetch(tx, t.fleet_daily, (day, repo)) ?=> Store {
+        Some(old) => Daily(stat: take stat, boat_starts: old.boat_starts,
+            vm_seconds: old.vm_seconds),
+        None => Daily(stat: take stat, boat_starts: 0, vm_seconds: 0),
+    }
+    Ok(store.put(mut tx, t.fleet_daily, (day, repo), row) ?=> Store)
+}
+
+fn bump(mut m: Map[u64, u64], repo: u64, by: u64) {
+    let had = map.get_or(m, repo, 0)
+    map.insert(mut m, repo, had + by)
+}
+
+/// Writes the `fleet_daily` rows of `day` and trims the Boat starts of earlier days, which
+/// no window can still count.
+fn close_day(mut tx: store.Tx, t: Tables, day: u64) -> Result[(), Refusal] {
+    let from = day * DAY_MS
+    let to = from + DAY_MS
+    let mut repos: Map[u64, u64] = map.new()
+    let mut starts: Map[u64, u64] = map.new()
+    let mut vm_ms: Map[u64, u64] = map.new()
+    for r in timings_in(tx, t, None, from, to)? {
+        bump(mut repos, r.0, 0)
+    }
+    let mut stale: List[(u64, SlotKey)] = list.new()
+    {
+        let mut rows = store.range(tx, t.boat_starts, Unbounded, Excluded((to, zero_key(
+            )))) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k.0 < from {
+                list.push(mut stale, k)
+            } else {
+                bump(mut repos, k.1 .repo, 0)
+                bump(mut starts, k.1 .repo, 1)
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.slot_spans, Included((from, zero_key())), Excluded((to,
+            zero_key()))) ?=> Store
+        while let Some((k, span)) = store.next_in(tx, mut rows) ?=> Store {
+            bump(mut repos, k.1 .repo, 0)
+            bump(mut vm_ms, k.1 .repo, k.0 - span.up_ms)
+        }
+    }
+    for k in stale {
+        let _ = store.delete(mut tx, t.boat_starts, k) ?=> Store
+    }
+    for (repo, _) in repos {
+        let stat = fleet_window(tx, t, Some(repo), from, to)?
+        store.put(mut tx, t.fleet_daily, (day, repo), Daily(stat: take stat,
+            boat_starts: map.get_or(starts, repo, 0),
+            vm_seconds: map.get_or(vm_ms, repo, 0) / 1000)) ?=> Store
+    }
+    Ok(())
+}
+
+pub type Util: codec + send {
+    used_vcpu_ms: u64,
+    capacity_vcpu_ms: u64
+}
+
+/// Host utilisation over `[from_ms, to_ms)`: Σ(vCPU × overlap) over the host's finished
+/// spans and its live slots, against vCPU × window.
+pub fn host_utilisation(tx: store.Tx, t: Tables, id: Bytes, from_ms: u64, to_ms: u64,
+    now_ms: u64) -> Result[Util, Refusal] {
+    let Some(host) = store.fetch(tx, t.hosts, id) ?=> Store else {
+        return Error(UnknownHost)
+    }
+    let mut busy: u64 = 0
+    {
+        let mut rows = store.range(tx, t.slot_spans, Included((from_ms, zero_key())),
+            Unbounded) ?=> Store
+        while let Some((k, span)) = store.next_in(tx, mut rows) ?=> Store {
+            if span.place == Some(clone(id)) {
+                let cpus: u64 = int.widen(span.vcpus)
+                busy += cpus * stats.overlap(span.up_ms, k.0, from_ms, to_ms)
+            }
+        }
+    }
+    let mut live: List[SlotKey] = list.new()
+    {
+        let mut rows = store.range_prefix(tx, t.host_live, id, std.codec.key_bytes()) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut live, k.1)
+        }
+    }
+    for key in live {
+        let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store else {
+            fail("host index names a missing slot")
+        }
+        let up = match slot.state {
+            Up(_, at) => Some(at),
+            Destroying(_, _, at) => Some(at),
+            Blocked(_, at) => Some(at),
+            _ => None,
+        }
+        if let Some(up_ms) = up {
+            let size = size_of(slot.driver)
+            let cpus: u64 = int.widen(size.0)
+            busy += cpus * stats.overlap(up_ms, now_ms, from_ms, to_ms)
+        }
+    }
+    let size: u64 = int.widen(host.vcpus)
+    Ok(Util(used_vcpu_ms: busy, capacity_vcpu_ms: size * (to_ms - from_ms)))
+}
+
+// ---- The agenda: everything due ------------------------------------------------------------
+
+fn next_cron(cron: String, after_ms: u64) -> Option[u64] {
+    let Ok(spec) = std.cron.parse(cron) else {
+        return None
+    }
+    let secs: i64 = option.unwrap(int.try_narrow(after_ms / 1000))
+    let next = std.cron.next_after(spec, secs)?
+    let at: u64 = option.unwrap(int.try_narrow(next))
+    Some(at * 1000)
+}
+
+fn work(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, mut acts: List[Act]) -> Result[(),
+    Refusal] {
+    let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store else {
+        fail("agenda names a missing slot")
+    }
+    let name = slot_name(key)
+    let mut again = RESEND_MS
+    match slot.state {
+        Creating(sent_ms) => match slot.host {
+            Some(host) => list.push(mut acts, HostCreate(clone(host), key, take name)),
+            None => {
+                let waited = now_ms - sent_ms
+                if waited < RESEND_HORIZON_MS {
+                    list.push(mut acts, BoatCreate(key, take name, slot.ttl_ms))
+                    if waited > RESEND_MS {
+                        again = if waited < RESEND_MAX_MS { waited } else { RESEND_MAX_MS }
+                    }
+                    // The last send's deadline passes before the first lookup.
+                    if waited + again > RESEND_HORIZON_MS {
+                        again = RESEND_HORIZON_MS + 2 * CALL_TIMEOUT_MS - waited
+                    }
+                } else if waited >= RESEND_HORIZON_MS + 2 * CALL_TIMEOUT_MS {
+                    list.push(mut acts, BoatFind(key, take name))
+                    again = RESEND_MAX_MS
+                } else {
+                    again = RESEND_HORIZON_MS + 2 * CALL_TIMEOUT_MS - waited
+                }
+            },
+        },
+        Destroying(vm, op, _) => match slot.host {
+            Some(host) => list.push(mut acts, HostDestroy(clone(host), key, clone(vm))),
+            None => match op {
+                Some(id) => {
+                    again = POLL_MS
+                    list.push(mut acts, BoatPoll(key, clone(vm), clone(id)))
+                },
+                None => list.push(mut acts, BoatDelete(key, clone(vm))),
+            },
+        },
+        _ => fail("agenda names a slot with no outside work"),
+    }
+    let mut after: Slot = clone(slot)
+    after.due_ms = Some(now_ms + again)
+    save(mut tx, t, key, Some(clone(slot)), after)
+}
+
+fn fire(mut tx: store.Tx, t: Tables, now_ms: u64, at_ms: u64, item: Item, mut acts: List[
+    Act]) -> Result[(), Refusal] {
+    match item {
+        Work(key) => work(mut tx, t, now_ms, key, mut acts),
+        Cron(repo, sched) => {
+            disarm(mut tx, t, at_ms, Cron(repo, sched))?
+            let Some(row) = store.fetch(tx, t.crons, (repo, sched)) ?=> Store else {
+                fail("agenda names a missing sched")
+            }
+            post(mut tx, t, now_ms, repo, Tick(sched, row.next_ms))?
+            if let Some(next) = next_cron(row.cron, now_ms) {
+                arm(mut tx, t, next, Cron(repo, sched))?
+                store.put(mut tx, t.crons, (repo, sched), CronRow(cron: clone(row.cron),
+                    next_ms: next)) ?=> Store
+            } else {
+                let _ = store.delete(mut tx, t.crons, (repo, sched)) ?=> Store
+            }
+            Ok(())
+        },
+        Outbox(id) => {
+            disarm(mut tx, t, at_ms, Outbox(id))?
+            let Some(out) = store.fetch(tx, t.outbox, id) ?=> Store else {
+                fail("agenda names a missing outbox row")
+            }
+            let mut again: Out = clone(out)
+            again.due_ms = now_ms + RESEND_MS
+            arm(mut tx, t, again.due_ms, Outbox(id))?
+            list.push(mut acts, Send(id, clone(out)))
+            Ok(store.put(mut tx, t.outbox, id, again) ?=> Store)
+        },
+        DayClose => {
+            disarm(mut tx, t, at_ms, DayClose)?
+            let open = option.unwrap(store.cell_fetch(tx, t.open_day) ?=> Store)
+            let today = day_of(now_ms)
+            let mut day = open
+            while day < today {
+                close_day(mut tx, t, day)?
+                day += 1
+            }
+            store.cell_set(mut tx, t.open_day, today) ?=> Store
+            arm(mut tx, t, (today + 1) * DAY_MS, DayClose)
+        },
+    }
+}
+
+/// Runs at the end of every transition: schedules waiting slots, fires every agenda item
+/// that is due, and names the next time `tick` must run.
+fn finish(mut tx: store.Tx, t: Tables, now_ms: u64, mut acts: List[Act]) -> Result[(), Refusal] {
+    if let None = store.cell_fetch(tx, t.open_day) ?=> Store {
+        store.cell_set(mut tx, t.open_day, day_of(now_ms)) ?=> Store
+        arm(mut tx, t, (day_of(now_ms) + 1) * DAY_MS, DayClose)?
+    }
+    let retry = schedule(mut tx, t, now_ms, mut acts)?
+    let mut wake = retry
+    loop {
+        let mut due: List[(u64, u8, SlotKey)] = list.new()
+        let mut later: Option[u64] = None
+        {
+            let mut rows = store.range(tx, t.agenda, Unbounded, Unbounded) ?=> Store
+            while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+                if k.0 > now_ms {
+                    later = Some(k.0)
+                    break
+                }
+                list.push(mut due, k)
+            }
+        }
+        if list.len(due) == 0 {
+            if let Some(at) = later {
+                wake = match wake {
+                    Some(w) => Some(if at < w { at } else { w }),
+                    None => Some(at),
+                }
+            }
+            break
+        }
+        for k in due {
+            fire(mut tx, t, now_ms, k.0, agenda_item(k), mut acts)?
+        }
+    }
+    if let Some(at) = wake {
+        list.push(mut acts, Wake(at))
+    }
+    Ok(())
+}
+
+// ---- Transitions ---------------------------------------------------------------------------
+
+/// Fires whatever is due. The shell calls it at each `Wake` time and once after a restart.
+pub fn tick(mut tx: store.Tx, t: Tables, now_ms: u64, take _input: ()) -> Result[List[Act],
+    Refusal] {
+    let mut acts: List[Act] = list.new()
+    finish(mut tx, t, now_ms, mut acts)?
+    Ok(take acts)
+}
+
+pub type HostEnrol: codec + send {
+    id: Bytes,
+    host: Host
+}
+
+/// Enrols a host or replaces its row (labels, size, `Draining`, `Gone`).
+pub fn host_put(mut tx: store.Tx, t: Tables, now_ms: u64, input: HostEnrol) -> Result[List[Act],
+    Refusal] {
+    store.put(mut tx, t.hosts, input.id, input.host) ?=> Store
+    tick(mut tx, t, now_ms, ())
+}
+
+/// Records whether a Boat account is linked (§4.3). Without one every Boat slot waits.
+pub fn boat_link(mut tx: store.Tx, t: Tables, now_ms: u64, linked: bool) -> Result[List[Act],
+    Refusal] {
+    store.cell_set(mut tx, t.boat_linked, linked) ?=> Store
+    tick(mut tx, t, now_ms, ())
+}
+
+pub type RepoAdd: codec + send {
+    slug: String,
+    git_url: String,
+    public: bool,
+    default_branch: String,
+    trusted_refs: List[String],
+    webhook_secret: Bytes
+}
+
+/// Allocates the next repository id and writes its row in `Creating` (§3.7). Re-adding a
+/// `Removed` slug keeps the id and bumps the epoch.
+pub fn repo_add(mut tx: store.Tx, t: Tables, _now_ms: u64, input: RepoAdd) -> Result[u64,
+    Refusal] {
+    let mut epoch: u32 = 1
+    let id = match store.fetch(tx, t.repo_slugs, input.slug) ?=> Store {
+        Some(known) => {
+            let Some(old) = store.fetch(tx, t.repos, known) ?=> Store else {
+                fail("slug index names a missing repository")
+            }
+            let Removed = old.state else {
+                return Error(SlugTaken(known))
+            }
+            epoch = old.epoch + 1
+            known
+        },
+        None => {
+            let mut last = store.range_reverse(tx, t.repos, Unbounded, Unbounded) ?=> Store
+            match store.next_in(tx, mut last) ?=> Store {
+                Some((k, _)) => k + 1,
+                None => 1,
+            }
+        },
+    }
+    store.put(mut tx, t.repo_slugs, input.slug, id) ?=> Store
+    store.put(mut tx, t.repos, id, Repo(slug: clone(input.slug), git_url: clone(input.git_url),
+        epoch: epoch, place_key: None, reach: None, state: Creating, public: input.public,
+        default_branch: clone(input.default_branch), trusted_refs: clone(input.trusted_refs),
+        webhook_secret: clone(input.webhook_secret), claiming: false)) ?=> Store
+    Ok(id)
+}
+
+fn repo_row(tx: store.Tx, t: Tables, repo: u64) -> Result[Repo, Refusal] {
+    let Some(take row) = store.fetch(tx, t.repos, repo) ?=> Store else {
+        return Error(UnknownRepo(repo))
+    }
+    if let Removed = row.state {
+        return Error(UnknownRepo(repo))
+    }
+    Ok(take row)
+}
+
+pub type RepoReach: codec + send {
+    repo: u64,
+    place_key: String,
+    reach: String
+}
+
+/// `places.ensure` answered: the repository is `Active` at `reach`.
+pub fn repo_activate(mut tx: store.Tx, t: Tables, _now_ms: u64, input: RepoReach) -> Result[(),
+    Refusal] {
+    let mut row = repo_row(tx, t, input.repo)?
+    row.state = Active
+    row.place_key = Some(clone(input.place_key))
+    row.reach = Some(clone(input.reach))
+    Ok(store.put(mut tx, t.repos, input.repo, row) ?=> Store)
+}
+
+/// An `ingest` or an observatory action reached the repository: claim its queue again.
+pub fn repo_wake(mut tx: store.Tx, t: Tables, _now_ms: u64, repo: u64) -> Result[(), Refusal] {
+    let mut row = repo_row(tx, t, repo)?
+    row.claiming = true
+    Ok(store.put(mut tx, t.repos, repo, row) ?=> Store)
+}
+
+fn release(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, slot: Slot, mut acts: List[
+    Act]) -> Result[(), Refusal] {
+    match slot.state {
+        Waiting(_) => enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts),
+        Creating(_) => {
+            let mut after: Slot = clone(slot)
+            after.released = true
+            save(mut tx, t, key, Some(clone(slot)), after)
+        },
+        Up(vm, up_ms) => enter(mut tx, t, now_ms, key, slot, Destroying(clone(vm), None, up_ms),
+            mut acts),
+        _ => Ok(()),
+    }
+}
+
+fn repo_slots(tx: store.Tx, t: Tables, repo: u64) -> Result[List[SlotKey], Refusal] {
+    let mut out: List[SlotKey] = list.new()
+    let mut rows = store.range(tx, t.slots, Included(SlotKey(repo: repo, run: 0, pack: 0, gen: 0)),
+        Excluded(SlotKey(repo: repo + 1, run: 0, pack: 0, gen: 0))) ?=> Store
+    while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+        list.push(mut out, k)
+    }
+    Ok(take out)
+}
+
+/// `fank repo remove`: the row becomes `Removed`, every live slot is released and the
+/// repository's schedules and undelivered messages are dropped.
+pub fn repo_remove(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64) -> Result[List[Act],
+    Refusal] {
+    let mut row = repo_row(tx, t, repo)?
+    row.state = Removed
+    row.claiming = false
+    store.put(mut tx, t.repos, repo, row) ?=> Store
+    let mut acts: List[Act] = list.new()
+    for key in repo_slots(tx, t, repo)? {
+        let slot = option.unwrap(store.fetch(tx, t.slots, key) ?=> Store)
+        release(mut tx, t, now_ms, key, slot, mut acts)?
+    }
+    replace_crons(mut tx, t, now_ms, repo, list.new())?
+    finish(mut tx, t, now_ms, mut acts)?
+    Ok(take acts)
+}
+
+fn replace_crons(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64, crons: List[
+    iface.Cron]) -> Result[(), Refusal] {
+    let mut old: List[(u32, u64)] = list.new()
+    {
+        let mut rows = store.range(tx, t.crons, Included((repo, 0)), Excluded((repo + 1,
+            0))) ?=> Store
+        while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut old, (k.1, row.next_ms))
+        }
+    }
+    for c in crons {
+        if let Error(_) = std.cron.parse(c.cron) {
+            return Error(BadCron(c.schedule))
+        }
+    }
+    for o in old {
+        disarm(mut tx, t, o.1, Cron(repo, o.0))?
+        let _ = store.delete(mut tx, t.crons, (repo, o.0)) ?=> Store
+    }
+    for c in crons {
+        // A schedule with no future occurrence has no row: it never fires.
+        if let Some(next) = next_cron(c.cron, now_ms) {
+            store.put(mut tx, t.crons, (repo, c.schedule), CronRow(cron: clone(c.cron),
+                next_ms: next)) ?=> Store
+            arm(mut tx, t, next, Cron(repo, c.schedule))?
+        }
+    }
+    Ok(())
+}
+
+fn narrow(policy: iface.BrokerPolicy, gone: List[String]) -> iface.BrokerPolicy {
+    let mut out: iface.BrokerPolicy = clone(policy)
+    list.retain(mut out.routes, fn(r: iface.SlotRoute) -> bool { !list.contains(gone, r.slot) })
+    list.retain(mut out.raw, fn(name: String) -> bool { !list.contains(gone, name) })
+    take out
+}
+
+/// Keeps `run_heads` to the non-terminal runs plus the newest `HEADS_KEPT` terminal ones.
+fn trim_heads(mut tx: store.Tx, t: Tables, repo: u64) -> Result[(), Refusal] {
+    let mut done: List[(u64, u64)] = list.new()
+    {
+        let mut rows = store.range(tx, t.run_heads, Included((repo, 0)), Excluded((repo + 1,
+            0))) ?=> Store
+        while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+            if is_terminal(row.outcome) {
+                list.push(mut done, (k.1, row.updated_ms))
+            }
+        }
+    }
+    let mut i: u64 = 0
+    while i + HEADS_KEPT < list.len(done) {
+        let _ = store.delete(mut tx, t.run_heads, (repo, done[i].0)) ?=> Store
+        let _ = store.delete(mut tx, t.heads_by_updated, (done[i].1, repo, done[i].0)) ?=> Store
+        i += 1
+    }
+    Ok(())
+}
+
+/// A non-terminal `Head` for a run older than a full window of finished runs is a late
+/// copy of a head that was already trimmed.
+fn is_trimmed(tx: store.Tx, t: Tables, repo: u64, run: u64) -> Result[bool, Refusal] {
+    let mut newer: u64 = 0
+    let mut rows = store.range(tx, t.run_heads, Excluded((repo, run)), Excluded((repo + 1,
+        0))) ?=> Store
+    while let Some((_, row)) = store.next_in(tx, mut rows) ?=> Store {
+        if is_terminal(row.outcome) {
+            newer += 1
+        }
+    }
+    Ok(newer >= HEADS_KEPT)
+}
+
+fn head(mut tx: store.Tx, t: Tables, repo: u64, run: u64, s: iface.RunSummary) -> Result[(),
+    Refusal] {
+    let known = store.fetch(tx, t.run_heads, (repo, run)) ?=> Store
+    let done = is_terminal(s.outcome)
+    match known {
+        Some(old) => {
+            // A finished run stays finished; an older report never replaces a newer one.
+            if is_terminal(old.outcome) || (!done && old.updated_ms > s.updated_ms) {
+                return Ok(())
+            }
+            let _ = store.delete(mut tx, t.heads_by_updated, (old.updated_ms, repo,
+                run)) ?=> Store
+        },
+        None => {
+            if !done && is_trimmed(tx, t, repo, run)? {
+                return Ok(())
+            }
+        },
+    }
+    store.put(mut tx, t.run_heads, (repo, run), Head(sha: clone(s.sha),
+        ref_name: clone(s.ref_name), outcome: s.outcome, waiting: s.waiting,
+        updated_ms: s.updated_ms)) ?=> Store
+    store.put(mut tx, t.heads_by_updated, (s.updated_ms, repo, run), 0) ?=> Store
+    if !done {
+        return Ok(())
+    }
+    store.put(mut tx, t.fleet_timings, (s.updated_ms, repo, run), Timing(outcome: s.outcome,
+        queue_ms: s.queue_ms, boot_ms: s.boot_ms, exec_ms: s.exec_ms, steps: s.steps,
+        cached_steps: s.cached_steps, class: s.class)) ?=> Store
+    // A run that finished in a day already closed: that day's row is rewritten here, so a
+    // `fleet_daily` row always equals the statistic of its day's rows.
+    if let Some(open) = store.cell_fetch(tx, t.open_day) ?=> Store {
+        if day_of(s.updated_ms) < open {
+            roll_runs(mut tx, t, day_of(s.updated_ms), repo)?
+        }
+    }
+    trim_heads(mut tx, t, repo)
+}
+
+pub type EffectItem: codec + send {
+    repo: u64,
+    effect: iface.Effect
+}
+
+/// Handles one item claimed from a repository's `directory` queue (§1.3). The acts hold
+/// the item's completion result as `Reply`, except for `Fetch`, which the shell completes
+/// with what git returned.
+pub fn effect(mut tx: store.Tx, t: Tables, now_ms: u64, input: EffectItem) -> Result[List[Act],
+    Refusal] {
+    let repo = input.repo
+    let mut row = repo_row(tx, t, repo)?
+    let mut acts: List[Act] = list.new()
+    match input.effect {
+        Fetch(req) => list.push(mut acts, Fetch(repo, clone(req))),
+        Demand(req) => {
+            let key = SlotKey(repo: repo, run: req.pack.run, pack: req.pack.pack,
+                gen: req.pack.gen)
+            if let None = store.fetch(tx, t.slots, key) ?=> Store {
+                save(mut tx, t, key, None, Slot(driver: clone(req.driver), class: req.class,
+                    state: Waiting(Probe), host: None, policy: clone(req.policy),
+                    ttl_ms: req.ttl_ms, token_exp_ms: 0, submitted_ms: now_ms, released: false,
+                    unannounced: true, due_ms: None, events: 0))?
+            }
+            list.push(mut acts, Reply(Accepted))
+        },
+        Release(pack, _) => {
+            let key = SlotKey(repo: repo, run: pack.run, pack: pack.pack, gen: pack.gen)
+            match store.fetch(tx, t.slots, key) ?=> Store {
+                Some(slot) => release(mut tx, t, now_ms, key, slot, mut acts)?,
+                None => {
+                    // The release overtook its demand: the tombstone makes that demand a no-op.
+                    let tomb = Slot(driver: Boat(""), class: Untrusted, state: Waiting(Probe),
+                        host: None, policy: iface.BrokerPolicy(routes: list.new(),
+                        raw: list.new(), egress: list.new(), cas_read: list.new(),
+                        cas_write: Shared, cas_quota_bytes: 0, oidc: None), ttl_ms: 0,
+                        token_exp_ms: 0, submitted_ms: now_ms, released: true, unannounced: false,
+                        due_ms: None, events: 0)
+                    save(mut tx, t, key, None, tomb)?
+                    enter(mut tx, t, now_ms, key, tomb, Destroyed(now_ms), mut acts)?
+                },
+            }
+            list.push(mut acts, Reply(Releasing))
+        },
+        Narrow(pack, gone) => {
+            let key = SlotKey(repo: repo, run: pack.run, pack: pack.pack, gen: pack.gen)
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                let mut after: Slot = clone(slot)
+                after.policy = narrow(slot.policy, gone)
+                if let Some(lease) = store.fetch(tx, t.leases, key) ?=> Store {
+                    store.put(mut tx, t.leases, key, Lease(policy: clone(after.policy),
+                        exp_ms: lease.exp_ms)) ?=> Store
+                }
+                save(mut tx, t, key, Some(clone(slot)), after)?
+            }
+            list.push(mut acts, Reply(Narrowed))
+        },
+        Head(run, summary) => {
+            head(mut tx, t, repo, run, summary)?
+            list.push(mut acts, Reply(Done))
+        },
+        Schedules(crons) => {
+            replace_crons(mut tx, t, now_ms, repo, crons)?
+            list.push(mut acts, Reply(Done))
+        },
+        Idle => {
+            row.claiming = false
+            store.put(mut tx, t.repos, repo, row) ?=> Store
+            list.push(mut acts, Reply(Done))
+        },
+    }
+    finish(mut tx, t, now_ms, mut acts)?
+    Ok(take acts)
+}
+
+fn boat_up(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, slot: Slot, vm: String,
+    mut acts: List[Act]) -> Result[(), Refusal] {
+    settle_charge(mut tx, t, now_ms, key, true)?
+    if slot.released {
+        enter(mut tx, t, now_ms, key, slot, Destroying(clone(vm), None, now_ms), mut acts)
+    } else {
+        enter(mut tx, t, now_ms, key, slot, Up(clone(vm), now_ms), mut acts)
+    }
+}
+
+/// Applies what an outside call returned. An outcome that no longer matches its slot's
+/// state (a late or repeated answer) changes nothing.
+pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Result[List[Act],
+    Refusal] {
+    let mut acts: List[Act] = list.new()
+    match input {
+        BoatCreated(key, vm) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Creating(_) = slot.state {
+                    if is_boat(slot.driver) {
+                        boat_up(mut tx, t, now_ms, key, slot, vm, mut acts)?
+                    }
+                }
+            }
+        },
+        BoatRefused(key, reason) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Creating(_) = slot.state {
+                    if is_boat(slot.driver) {
+                        settle_charge(mut tx, t, now_ms, key, false)?
+                        enter(mut tx, t, now_ms, key, slot, Stuck(clone(reason)), mut acts)?
+                    }
+                }
+            }
+        },
+        BoatFound(key, vms) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Creating(sent_ms) = slot.state {
+                    if is_boat(slot.driver) {
+                        if list.len(vms) == 1 {
+                            boat_up(mut tx, t, now_ms, key, slot, vms[0], mut acts)?
+                        } else if list.len(vms) > 1 {
+                            settle_charge(mut tx, t, now_ms, key, true)?
+                            enter(mut tx, t, now_ms, key, slot, Ambiguous, mut acts)?
+                        } else if now_ms - sent_ms >= RESEND_HORIZON_MS + 2 * CALL_TIMEOUT_MS {
+                            // Nothing was created. The charge stays for its rolling day.
+                            settle_charge(mut tx, t, now_ms, key, true)?
+                            if slot.released {
+                                enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts)?
+                            } else {
+                                let mut again: Slot = clone(slot)
+                                again.unannounced = true
+                                save(mut tx, t, key, Some(clone(slot)), again)?
+                                enter(mut tx, t, now_ms, key, again, Waiting(Probe), mut acts)?
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        BoatDeleting(key, op) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Destroying(vm, None, up_ms) = slot.state {
+                    let mut after: Slot = clone(slot)
+                    after.state = Destroying(clone(vm), Some(clone(op)), up_ms)
+                    after.due_ms = Some(now_ms + POLL_MS)
+                    save(mut tx, t, key, Some(clone(slot)), after)?
+                }
+            }
+        },
+        BoatGone(key) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Destroying(_, _, _) = slot.state {
+                    enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts)?
+                }
+            }
+        },
+        BoatDeletion(key, status) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Destroying(vm, Some(_), up_ms) = slot.state {
+                    match status {
+                        Completed => enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms),
+                            mut acts)?,
+                        Pending => {},
+                        Failed(_) => enter(mut tx, t, now_ms, key, slot, Blocked(clone(vm), up_ms),
+                            mut acts)?,
+                    }
+                }
+            }
+        },
+        BoatLimitsRead(left) => {
+            store.cell_set(mut tx, t.boat_observed, Observed(at_ms: now_ms,
+                left: clone(left))) ?=> Store
+        },
+        HostUp(key) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Creating(_) = slot.state {
+                    if !is_boat(slot.driver) {
+                        let vm = slot_name(key)
+                        if slot.released {
+                            enter(mut tx, t, now_ms, key, slot, Destroying(take vm, None, now_ms),
+                                mut acts)?
+                        } else {
+                            enter(mut tx, t, now_ms, key, slot, Up(take vm, now_ms), mut acts)?
+                        }
+                    }
+                }
+            }
+        },
+        HostRefused(key, reason) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Creating(_) = slot.state {
+                    if !is_boat(slot.driver) {
+                        enter(mut tx, t, now_ms, key, slot, Stuck(clone(reason)), mut acts)?
+                    }
+                }
+            }
+        },
+        HostDestroyed(key) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Destroying(_, _, _) = slot.state {
+                    if !is_boat(slot.driver) {
+                        enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts)?
+                    }
+                }
+            }
+        },
+        Delivered(id) => {
+            if let Some(out) = store.fetch(tx, t.outbox, id) ?=> Store {
+                disarm(mut tx, t, out.due_ms, Outbox(id))?
+                let _ = store.delete(mut tx, t.outbox, id) ?=> Store
+            }
+        },
+    }
+    finish(mut tx, t, now_ms, mut acts)?
+    Ok(take acts)
+}
+
+/// The operator confirms that an `Ambiguous` or `Blocked` slot has no VM left: the slot
+/// is `Destroyed` and its capacity is free again.
+pub fn operator_clear(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey) -> Result[List[Act],
+    Refusal] {
+    let mut acts: List[Act] = list.new()
+    if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+        let held = match slot.state {
+            Ambiguous => true,
+            Blocked(_, _) => true,
+            _ => false,
+        }
+        if held {
+            enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts)?
+        }
+    }
+    finish(mut tx, t, now_ms, mut acts)?
+    Ok(take acts)
+}
