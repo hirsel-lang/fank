@@ -114,10 +114,12 @@ pkg fn record(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32, at
     }
     st(store.put(mut tx, t.timings, (string.from(name), a.finished_ms, run, step, attempt), TimingRow(
         outcome: outcome, queue_ms: queue, boot_ms: boot, exec_ms: exec, cached: cached,
-        flaky: false)))
+        flaky: false)))?
+    timed(mut tx, t, name, a.finished_ms)
 }
 
-/// A later attempt passed: every earlier attempt of the step that did not is flaky (§6.3).
+/// A later attempt passed: every earlier attempt of the step that failed or was lost is flaky
+/// (§6.3). One that was cancelled or skipped is not.
 pkg fn mark_flaky(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32, attempt: u32) ->
     Result[(), Refusal] {
     let mut k: u32 = 0
@@ -125,9 +127,17 @@ pkg fn mark_flaky(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32
         let prior = need_attempt(tx, t, run, step, k)?
         let key = (string.from(name), prior.finished_ms, run, step, k)
         if let Some(take row) = st(store.fetch(tx, t.timings, key))? {
-            let mut next = take row
-            next.flaky = true
-            st(store.put(mut tx, t.timings, key, take next))?
+            let failed = match row.outcome {
+                Fail => true,
+                Gone => true,
+                _ => false,
+            }
+            if failed && !row.flaky {
+                let mut next = take row
+                next.flaky = true
+                st(store.put(mut tx, t.timings, key, take next))?
+                timed(mut tx, t, name, prior.finished_ms)?
+            }
         }
         k += 1
     }
@@ -879,7 +889,7 @@ pkg fn lose_pack(mut tx: store.Tx, t: Tables, now: u64, run: u64, pack: u32, cau
             st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
             if started && f.derived[wide(i)].effectful {
                 s.state = Undecided(s.attempt)
-            } else if s.attempt < AUTO_RETRIES {
+            } else if lost_before(tx, t, run, i, s.attempt)? < AUTO_RETRIES {
                 s.attempt = s.attempt + 1
                 s.state = Ready
                 st(store.put(mut tx, t.attempts, (run, i, s.attempt), new_attempt(now, Requested)))?
@@ -918,6 +928,26 @@ pkg fn lose_pack(mut tx: store.Tx, t: Tables, now: u64, run: u64, pack: u32, cau
         release(mut tx, t, run, pack, take q, reason, Lost, mut fx)?
     }
     settle(mut tx, t, now, run, mut fx)
+}
+
+/// How many attempts directly before `attempt` were lost: the automatic retries already spent
+/// (§3.4 rule 6). A person's rerun starts the count again.
+fn lost_before(tx: store.Tx, t: Tables, run: u64, step: u32, attempt: u32) -> Result[u32, Refusal] {
+    let mut n: u32 = 0
+    let mut k = attempt
+    while k > 0 {
+        let prior = need_attempt(tx, t, run, step, k - 1)?
+        let lost = match prior.state {
+            Lost(_) => true,
+            _ => false,
+        }
+        if !lost {
+            return Ok(n)
+        }
+        n += 1
+        k -= 1
+    }
+    Ok(n)
 }
 
 /// The exit an ended attempt recorded.

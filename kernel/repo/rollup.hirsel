@@ -1,0 +1,159 @@
+// The day-close rollup (docs/SPEC.md §6.3). `step_daily[(day, name)]` is the exact statistic of
+// the `timings` rows of step `name` that finished on UTC day `day`. It is written when the day
+// closes and again only by a transaction that changes one of that day's rows (a later pass
+// marking an attempt flaky), so a row always equals the rows it summarises.
+//
+// `unrolled` is the earliest day that has `timings` rows and no rollup yet; it is absent when
+// there is none. Every day before it is closed. The close is a deadline like the others: its
+// time is read from that cell, and `tick` applies it.
+
+/// Nearest-rank percentile of an ascending list: the value at rank `ceil(p * n / 100)`, the
+/// smallest value with at least `p` % of the values at or below it. 0 for no values.
+fn nearest_rank(sorted: List[u64], p: u64) -> u64 {
+    let n = list.len(sorted)
+    if n == 0 {
+        return 0
+    }
+    let nth = (p * n + 99) / 100
+    sorted[nth - 1]
+}
+
+fn daily(rows: List[TimingRow]) -> DailyRow {
+    let mut out = DailyRow(runs: 0, pass: 0, fail: 0, cancelled: 0, cached: 0, flaky: 0, p50_ms: 0,
+        p95_ms: 0, queue_p95_ms: 0)
+    let mut execs: List[u64] = list.new()
+    let mut queues: List[u64] = list.new()
+    for r in rows {
+        out.runs += 1
+        match r.outcome {
+            Pass => {
+                out.pass += 1
+            },
+            Fail => {
+                out.fail += 1
+            },
+            Stop => {
+                out.cancelled += 1
+            },
+            Gone => {},
+        }
+        if r.cached {
+            out.cached += 1
+        }
+        if r.flaky {
+            out.flaky += 1
+        }
+        list.push(mut execs, r.exec_ms)
+        list.push(mut queues, r.queue_ms)
+    }
+    list.sort_ordered(mut execs)
+    list.sort_ordered(mut queues)
+    out.p50_ms = nearest_rank(execs, 50)
+    out.p95_ms = nearest_rank(execs, 95)
+    out.queue_p95_ms = nearest_rank(queues, 95)
+    take out
+}
+
+/// The `timings` rows of one step name that finished in `[from_ms, to_ms)`, oldest first.
+fn span(tx: store.Tx, t: Tables, name: String, from_ms: u64, to_ms: u64) -> Result[List[(u64,
+    TimingRow)], Refusal] {
+    let mut out: List[(u64, TimingRow)] = list.new()
+    let mut rows = store.range(tx, t.timings, Included((string.from(name), from_ms, 0u64, 0u32,
+        0u32)), Excluded((string.from(name), to_ms, 0u64, 0u32, 0u32))) ?=> |e| Store(take e)
+    while let Some((k, take v)) = st(store.next_in(tx, mut rows))? {
+        list.push(mut out, (k.1, take v))
+    }
+    Ok(take out)
+}
+
+/// Writes the rollup of every day in `[from, to)` on which step `name` has `timings` rows.
+fn roll(mut tx: store.Tx, t: Tables, name: String, from: u64, to: u64) -> Result[(), Refusal] {
+    let rows = span(tx, t, name, from * DAY_MS, to * DAY_MS)?
+    let n = list.len(rows)
+    let mut bucket: List[TimingRow] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        let day = rows[i].0 / DAY_MS
+        list.push(mut bucket, clone(rows[i].1))
+        if i + 1 == n || rows[i + 1].0 / DAY_MS != day {
+            st(store.put(mut tx, t.step_daily, (day, string.from(name)), daily(bucket)))?
+            list.clear(mut bucket)
+        }
+        i += 1
+    }
+    Ok(())
+}
+
+/// A `timings` row of step `name` that finished at `at_ms` was written or changed. In a closed
+/// day that day's rollup is written again in this transaction; otherwise the day waits for its
+/// close.
+pkg fn timed(mut tx: store.Tx, t: Tables, name: String, at_ms: u64) -> Result[(), Refusal] {
+    let day = at_ms / DAY_MS
+    match st(store.cell_fetch(tx, t.unrolled))? {
+        None => st(store.cell_set(mut tx, t.unrolled, day)),
+        Some(from) => if day < from {
+            roll(mut tx, t, name, day, day + 1)
+        } else {
+            Ok(())
+        },
+    }
+}
+
+/// When the earliest unrolled day ends.
+pkg fn close_due(tx: store.Tx, t: Tables) -> Result[Option[u64], Refusal] {
+    match st(store.cell_fetch(tx, t.unrolled))? {
+        Some(from) => Ok(Some((from + 1) * DAY_MS)),
+        None => Ok(None),
+    }
+}
+
+/// The first step name in `timings` after `after`.
+fn name_after(tx: store.Tx, t: Tables, after: Option[String]) -> Result[Option[String], Refusal] {
+    let mut rows = match after {
+        None => store.range(tx, t.timings, Unbounded, Unbounded) ?=> |e| Store(take e),
+        Some(name) => store.range(tx, t.timings, Excluded((string.from(name),
+            18446744073709551615u64, 18446744073709551615u64, 4294967295u32, 4294967295u32)),
+            Unbounded) ?=> |e| Store(take e),
+    }
+    match st(store.next_in(tx, mut rows))? {
+        Some((k, _)) => Ok(Some(string.from(k.0))),
+        None => Ok(None),
+    }
+}
+
+fn any_since(tx: store.Tx, t: Tables, name: String, from_ms: u64) -> Result[bool, Refusal] {
+    let mut rows = store.range(tx, t.timings, Included((string.from(name), from_ms, 0u64, 0u32,
+        0u32)), Included((string.from(name), 18446744073709551615u64, 18446744073709551615u64,
+        4294967295u32, 4294967295u32))) ?=> |e| Store(take e)
+    match st(store.next_in(tx, mut rows))? {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// Closes every unrolled day that ended at or before `now`: one pass over the step names, each
+/// reading only its own rows of those days. Before the earliest unrolled day ends it reads one
+/// cell and writes nothing.
+pkg fn close_days(mut tx: store.Tx, t: Tables, now: u64) -> Result[(), Refusal] {
+    let Some(from) = st(store.cell_fetch(tx, t.unrolled))? else {
+        return Ok(())
+    }
+    let today = now / DAY_MS
+    if from >= today {
+        return Ok(())
+    }
+    let mut open = false
+    let mut after: Option[String] = None
+    while let Some(take name) = name_after(tx, t, take after)? {
+        roll(mut tx, t, name, from, today)?
+        if any_since(tx, t, name, today * DAY_MS)? {
+            open = true
+        }
+        after = Some(take name)
+    }
+    if open {
+        st(store.cell_set(mut tx, t.unrolled, today))
+    } else {
+        st(store.cell_clear(mut tx, t.unrolled))
+    }
+}

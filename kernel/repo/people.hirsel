@@ -1,6 +1,7 @@
 // Observatory actions (docs/SPEC.md §2.5, §3.4 rules 6 and 8, §5.5, §6.6) and the deadlines of
 // §3.4 rules 4, 5, 7 and 8. A deadline is not an effect: `next_wake` reads the earliest one from
-// rows and `tick` applies every one that has passed, so a restart loses none.
+// rows and `tick` applies every one that has passed, so a restart loses none. The day close of
+// §6.3 is one of them.
 
 fn need_rank(tx: store.Tx, t: Tables, who: iface.Subject, least: u8, what: String) -> Result[u8,
     Refusal] {
@@ -134,6 +135,148 @@ pub fn resolve(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u6
     }
     st(store.put(mut tx, t.steps, (run, at), take s))?
     settle(mut tx, t, now, run, mut fx)?
+    Ok(take fx)
+}
+
+// ---- Reruns (§6.6) -----------------------------------------------------------------------------
+
+/// A run of a `Supersede` group is the past once a later run of its key was admitted: it is
+/// not run again, in place or as a new run, so the group's newest commit is never stopped by
+/// an older one.
+fn need_newest(tx: store.Tx, t: Tables, run: u64, r: RunRow) -> Result[(), Refusal] {
+    let key: String = match r.group {
+        Some(g) => match g.strategy {
+            Supersede => string.from(g.key),
+            Serialize => return Ok(()),
+        },
+        None => return Ok(()),
+    }
+    let mut rows = store.range(tx, t.runs, Excluded(run), Unbounded) ?=> |e| Store(take e)
+    while let Some((_, later)) = st(store.next_in(tx, mut rows))? {
+        let same = match later.group {
+            Some(other) => other.key == key,
+            None => false,
+        }
+        if same && later.admitted_ms != 0 {
+            return Error(Denied("a newer run of its group was admitted"))
+        }
+    }
+    Ok(())
+}
+
+fn shelled(tx: store.Tx, t: Tables, run: u64) -> Result[bool, Refusal] {
+    let mut rows = store.range(tx, t.shell_leases, Included((run, 0u32, 0u32)), Excluded((run + 1,
+        0u32, 0u32))) ?=> |e| Store(take e)
+    match st(store.next_in(tx, mut rows))? {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// An ended run that was admitted, for a rerun.
+fn need_ended(tx: store.Tx, t: Tables, run: u64) -> Result[RunRow, Refusal] {
+    let r = need_run(tx, t, run)?
+    if run_live(r.state) {
+        return Error(Invalid("run has not ended"))
+    }
+    if r.admitted_ms == 0 || !has_plan(r) {
+        return Error(Invalid("run was never admitted"))
+    }
+    need_newest(tx, t, run, r)?
+    Ok(take r)
+}
+
+/// §6.6 rerun failed: every step of an ended run that did not pass gets a new attempt in that
+/// run, which is open again. Passed and cached steps keep their result. A run still stopping
+/// its attempts is refused, and so is one with a shell grant: what a tainted attempt made stays
+/// upstream of the steps that would run, so that run is rerun whole. An effectful step waits for
+/// its old VM to be destroyed like any other new attempt (§3.4 rule 6).
+pub fn rerun_failed(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64) -> Result[
+    List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let _ = need_rank(tx, t, by, 2, "rerun needs Write")?
+    let mut r = need_ended(tx, t, run)?
+    if !r.settled {
+        return Error(Invalid("run is still stopping"))
+    }
+    if shelled(tx, t, run)? {
+        return Error(Denied("a run with a shell grant is rerun whole"))
+    }
+    let mut any = false
+    let mut i: u32 = 0
+    while i < r.steps {
+        let mut s = need_step(tx, t, run, i)?
+        let again = match s.state {
+            Done(e) => !exit_ok(e),
+            Failed(_) => true,
+            Skipped(_) => true,
+            _ => false,
+        }
+        if again {
+            any = true
+            s.attempt = s.attempt + 1
+            s.state = Ready
+            st(store.put(mut tx, t.attempts, (run, i, s.attempt), new_attempt(now, Requested)))?
+            st(store.put(mut tx, t.steps, (run, i), take s))?
+        }
+        i += 1
+    }
+    if !any {
+        return Error(Invalid("no step failed"))
+    }
+    r.state = Running
+    r.ended_ms = 0
+    r.settled = false
+    st(store.put(mut tx, t.runs, run, take r))?
+    head(tx, t, now, run, mut fx)?
+    settle(mut tx, t, now, run, mut fx)?
+    Ok(take fx)
+}
+
+/// §6.6 rerun all: a new run on the commit and frozen plan of an ended run, admitted at that
+/// run's class with its approval. It starts no fetch: the plan is the stored one. `key` is the
+/// new run's event key, so a repeated call starts nothing.
+pub fn rerun_all(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64,
+    key: iface.EventKey) -> Result[List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let ek = event_key(key)?
+    if let Some(_) = st(store.fetch(tx, t.events, ek))? {
+        return Ok(take fx)
+    }
+    let _ = need_rank(tx, t, by, 2, "rerun needs Write")?
+    let r = need_ended(tx, t, run)?
+    let f = need_frozen(tx, t, r)?
+    let next = next_run(tx, t)?
+    st(store.put(mut tx, t.events, ek, EventRow(kind: ManualEvent, received_ms: now,
+        sha: clone(r.sha), run: Some(next), ref_name: clone(r.ref_name), title: None,
+        author: plan.forge(string.from(by.id)))))?
+    let packs = run_packs(tx, t, run)?
+    for entry in packs {
+        st(store.put(mut tx, t.packs, (next, entry.0), PackRow(gen: 0, steps: clone(entry.1.steps),
+            driver: clone(entry.1.driver), policy: clone(entry.1.policy), state: Planned, vm: None,
+            requested_ms: 0, creating_ms: 0, up_ms: 0, destroyed_ms: 0)))?
+    }
+    let mut i: u32 = 0
+    while i < r.steps {
+        let old = need_step(tx, t, run, i)?
+        let state: StepState = match list.first(f.derived[wide(i)].needs) {
+            Some(d) => Blocked(d),
+            None => Ready,
+        }
+        st(store.put(mut tx, t.steps, (next, i), StepRow(pack: old.pack, attempt: 0,
+            state: take state, cache_key: clone(old.cache_key))))?
+        st(store.put(mut tx, t.attempts, (next, i, 0u32), new_attempt(now, Approval)))?
+        i += 1
+    }
+    if let Some(take seal) = st(store.fetch(tx, t.approvals, run))? {
+        st(store.put(mut tx, t.approvals, next, take seal))?
+    }
+    st(store.put(mut tx, t.runs, next, RunRow(event: clone(key), sha: clone(r.sha),
+        base: clone(r.base), ref_name: clone(r.ref_name), base_ref: clone(r.base_ref), pr: r.pr,
+        class: r.class, plan: clone(r.plan), state: Evaluating, group: clone(r.group),
+        author_email: string.from(r.author_email), steps: r.steps, created_ms: now,
+        admitted_ms: 0, ended_ms: 0, settled: false)))?
+    admit(mut tx, t, now, next, mut fx)?
     Ok(take fx)
 }
 
@@ -343,9 +486,10 @@ fn open_run_ids(tx: store.Tx, t: Tables) -> Result[List[u64], Refusal] {
     Ok(take out)
 }
 
-/// The earliest pending deadline, for the shell's one `At` trigger.
+/// The earliest pending deadline, for the shell's one `At` trigger: a deadline of an open run, or
+/// the UTC midnight that closes the earliest day with unrolled `timings`.
 pub fn next_wake(tx: store.Tx, t: Tables) -> Result[Option[u64], Refusal] {
-    let mut soonest: Option[u64] = None
+    let mut soonest: Option[u64] = close_due(tx, t)?
     let runs = open_run_ids(tx, t)?
     for run in runs {
         let ds = deadlines(tx, t, run)?
@@ -425,7 +569,8 @@ fn apply(mut tx: store.Tx, t: Tables, now: u64, run: u64, what: Due, mut fx: Lis
     }
 }
 
-/// Applies every deadline that has passed. With none passed it writes nothing.
+/// Applies every deadline that has passed, then closes every day that has ended. With none
+/// passed it writes nothing.
 pub fn tick(mut tx: store.Tx, t: Tables, now: u64) -> Result[List[iface.Effect], Refusal] {
     let mut fx: List[iface.Effect] = list.new()
     let runs = open_run_ids(tx, t)?
@@ -453,5 +598,6 @@ pub fn tick(mut tx: store.Tx, t: Tables, now: u64) -> Result[List[iface.Effect],
             }
         }
     }
+    close_days(mut tx, t, now)?
     Ok(take fx)
 }

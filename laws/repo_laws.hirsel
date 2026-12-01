@@ -1,8 +1,8 @@
-// The Repo-side laws of docs/SPEC.md §3.8, as cases of the one harness in `sim.hirsel`. Every
+// The Repo-side laws of docs/SPEC.md §3.8, as cases of the one harness in `repo_sim.hirsel`. Every
 // schedule checks every law; a case owns a seed range and requires that its own law's situation
 // arose in it, so a law cannot pass on schedules that never reach it.
 
-const SEEDS: u64 = 4
+const SEEDS: u64 = 12
 const TURNS: u64 = 160
 
 fn reached(n: u64, law: String) -> Result[(), String] {
@@ -14,58 +14,61 @@ fn reached(n: u64, law: String) -> Result[(), String] {
     Ok(())
 }
 
-/// Bug: a redelivery or a `forward` retry starts a second run.
+/// Bug: a redelivery, a `forward` retry or a repeated rerun all starts a second run.
 @test
 fn one_run_per_event(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = sweep(c, r, 100, SEEDS, TURNS, false)?
-    reached(t.replayed, "one_run_per_event")
+    let t = sweep(c, r, 100, SEEDS, TURNS)?
+    reached(t.replayed, "one_run_per_event")?
+    reached(t.reran_twice, "one_run_per_event, rerun all")
 }
 
 /// Bug: a zombie guest finishes or logs into a newer attempt.
 @test
 fn stale_changes_nothing(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = sweep(c, r, 200, SEEDS, TURNS, false)?
+    let t = sweep(c, r, 200, SEEDS, TURNS)?
     reached(t.stale, "stale_changes_nothing")
 }
 
 /// Bug: two VMs run one step.
 @test
 fn one_live_attempt(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = sweep(c, r, 300, SEEDS, TURNS, false)?
+    let t = sweep(c, r, 300, SEEDS, TURNS)?
     reached(t.starts, "one_live_attempt")
 }
 
 /// Bug: a deploy runs twice after a lost lease.
 @test
 fn effectful_fence(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = sweep(c, r, 400, SEEDS, TURNS, false)?
+    let t = sweep(c, r, 400, SEEDS, TURNS)?
     reached(t.fenced, "effectful_fence")
 }
 
 /// Bug: a force-push leaves the old push running.
 @test
 fn supersede_stops(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = sweep(c, r, 500, SEEDS, TURNS, false)?
+    let t = sweep(c, r, 500, SEEDS, TURNS)?
     reached(t.superseded, "supersede_stops")
 }
 
-/// Bug: a run that hangs silently.
+/// Bug: a run that hangs silently; a rerun whose new attempts nothing schedules.
 @test
 fn waits_have_causes(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = sweep(c, r, 600, SEEDS, TURNS, false)?
-    reached(t.waits, "waits_have_causes")
+    let t = sweep(c, r, 600, SEEDS, TURNS)?
+    reached(t.waits, "waits_have_causes")?
+    reached(t.reran, "waits_have_causes, rerun failed")
 }
 
 /// Bug: a shelled build is signed or deployed.
 @test
 fn taint_blocks(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = sweep(c, r, 700, SEEDS, TURNS, false)?
+    let t = sweep(c, r, 700, SEEDS, TURNS)?
     reached(t.tainted, "taint_blocks")
 }
 
-/// Bug: an effect lost or doubled across a restart.
+/// Bug: a rollup that drifts from the rows it summarises.
 @test
-fn crash_is_invisible(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = sweep(c, r, 800, SEEDS, TURNS, true)?
-    reached(t.redelivered, "crash_is_invisible")
+fn rollups_match_rows(c: Clock, r: Random) -> Result[(), String] waits {
+    let t = sweep(c, r, 800, SEEDS, TURNS)?
+    reached(t.rolled, "rollups_match_rows")?
+    reached(t.rerolled, "rollups_match_rows, after the day closed")
 }

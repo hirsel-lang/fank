@@ -5,6 +5,7 @@ pkg_v1.Package(
     sources: [
         ("types.hirsel", "repo_kernel"),
         ("sched.hirsel", "repo_kernel"),
+        ("rollup.hirsel", "repo_kernel"),
         ("intake.hirsel", "repo_kernel"),
         ("guest.hirsel", "repo_kernel"),
         ("people.hirsel", "repo_kernel"),

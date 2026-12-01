@@ -210,6 +210,8 @@ pub type TimingRow: codec + send {
     flaky: bool
 }
 
+/// One step name's closed day (§6.3). `runs` counts the day's terminal attempts; the percentiles
+/// are nearest-rank over every one of them.
 pub type DailyRow: codec + send {
     runs: u64,
     pass: u64,
@@ -248,7 +250,8 @@ pub type Tables: shareable + send {
     members: store.Table[String, MemberRow],
     shell_leases: store.Table[(u64, u32, u32), ShellLease],
     timings: store.Table[(String, u64, u64, u32, u32), TimingRow],
-    step_daily: store.Table[(u64, String), DailyRow]
+    step_daily: store.Table[(u64, String), DailyRow],
+    unrolled: store.Cell[u64]
 }
 
 pub fn run_live(s: RunState) -> bool {
@@ -319,7 +322,8 @@ pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
     let timings = store.finish(mut d, take timings_decl)?
     let step_daily_decl = store.declare_table(mut d, "step_daily", (std.codec.key_of() : std.codec.Key[(u64, String)]), (std.codec.of() : std.codec.Codec[DailyRow]))?
     let step_daily = store.finish(mut d, take step_daily_decl)?
-    Ok(Tables(config: take config, events: take events, runs: take runs, open_runs: take open_runs, by_group: take by_group, by_sha: take by_sha, plans: take plans, steps: take steps, attempts: take attempts, packs: take packs, log_chunks: take log_chunks, artifacts: take artifacts, cache: take cache, approvals: take approvals, members: take members, shell_leases: take shell_leases, timings: take timings, step_daily: take step_daily))
+    let unrolled = store.declare_cell(mut d, "unrolled", std.codec.of_u64())?
+    Ok(Tables(config: take config, events: take events, runs: take runs, open_runs: take open_runs, by_group: take by_group, by_sha: take by_sha, plans: take plans, steps: take steps, attempts: take attempts, packs: take packs, log_chunks: take log_chunks, artifacts: take artifacts, cache: take cache, approvals: take approvals, members: take members, shell_leases: take shell_leases, timings: take timings, step_daily: take step_daily, unrolled: take unrolled))
 }
 
 pkg fn st[T](take r: Result[T, store.Error]) -> Result[T, Refusal] {

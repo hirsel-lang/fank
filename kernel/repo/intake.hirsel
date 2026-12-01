@@ -42,7 +42,7 @@ fn trusted_ref(cfg: Config, name: plan.Forge) -> bool {
     false
 }
 
-fn next_run(tx: store.Tx, t: Tables) -> Result[u64, Refusal] {
+pkg fn next_run(tx: store.Tx, t: Tables) -> Result[u64, Refusal] {
     let mut rows = store.range_reverse(tx, t.runs, Unbounded, Unbounded) ?=> |e| Store(take e)
     let last = st(store.next_in(tx, mut rows))?
     match last {

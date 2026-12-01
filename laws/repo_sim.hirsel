@@ -1,15 +1,20 @@
 // Deterministic simulation of the Repo kernel (docs/SPEC.md §3.8): a seeded scheduler and a virtual
 // clock over a `memory@1` store. One `turn` is one event: a webhook (new or redelivered), an
-// effect handed to the outside, a callback, a guest call, a person's action, a VM loss, a jump
-// of the clock, or a crash. `settle_down` then runs everything to quiescence.
+// effect handed to the outside, a callback, a guest call, a person's action (a rerun among them),
+// a VM loss, a jump of the clock, or a crash. `settle_down` then runs everything to quiescence.
+// Every schedule starts a few minutes before a UTC midnight, so its attempts end on both sides of
+// a day close.
 //
 // The Repo kernel's shell is modelled here: each transition runs in one `store.run`, and the
 // effects it returns are written to an outbox table in the same commit. Nothing else is kept
-// across a crash; the wake time is read from rows.
+// across a crash; the wake time is read from rows. A crash therefore shows the kernel nothing but
+// an effect handed over twice, and every schedule has them: no law is about the crash itself.
 //
 // Seams for the other lanes:
 //   - `deliver` is the outside of the Repo kernel: a minimal model in which a `Demand` makes a
-//     VM and a `Release` destroys it. The Directory kernel and the Boat model replace it.
+//     VM and a `Release` asks for its end: the VM is destroyed when the `Destroyed` callback is
+//     delivered, and until then its guest goes on calling. The Directory kernel and the Boat
+//     model replace it.
 //   - `check` (after every turn) and `final_check` (at quiescence) are where more laws attach.
 //   - `guest_byte` is the known byte string the model guest logs.
 
@@ -34,7 +39,8 @@ pub type Call: send = Setup | Deliver(iface.ForgeEvent) | Answer(u64, repo_kerne
     iface.StepRef) | Renew(iface.PackRef, iface.StepRef, u32) | Log(iface.PackRef, iface.StepRef, u32,
     u8, u64, Bytes) | End(iface.PackRef, iface.StepRef, u32, iface.Exit, List[u64], List[
     iface.Artifact]) | Leave(iface.PackRef) | Ask(iface.PackRef) | CancelRun(u64) | Approve(u64) |
-    Attach(u64, u32, u32) | Resolve(u64, u32, bool) | Ack(u64) | Look
+    Attach(u64, u32, u32) | Resolve(u64, u32, bool) | RerunFailed(u64) | RerunAll(u64,
+    iface.EventKey) | Ack(u64) | Look
 
 /// Every row the laws read, taken in the commit that answered the call.
 pub type Rows: send {
@@ -46,6 +52,8 @@ pub type Rows: send {
     cached: List[(u64, u32, u32)],
     promotable: List[(u64, u32, u32)],
     outbox: List[(u64, iface.Effect)],
+    timings: List[(String, u64, repo_kernel.TimingRow)],
+    daily: List[(u64, String, repo_kernel.DailyRow)],
     wake: Option[u64]
 }
 
@@ -67,7 +75,7 @@ type Env: send {
 fn empty_rows() -> Rows {
     Rows(runs: list.new(), steps: list.new(), attempts: list.new(), packs: list.new(),
         leases: list.new(), cached: list.new(), promotable: list.new(), outbox: list.new(),
-        wake: None)
+        timings: list.new(), daily: list.new(), wake: None)
 }
 
 fn empty_reply() -> Reply {
@@ -156,6 +164,14 @@ fn look(tx: store.Tx, t: SimTables) -> Result[Rows, repo_kernel.Refusal] {
     let mut outbox = store.range(tx, t.outbox, Unbounded, Unbounded) ?=> |e| Store(take e)
     while let Some((k, take v)) = sto(store.next_in(tx, mut outbox))? {
         list.push(mut rows.outbox, (k, take v))
+    }
+    let mut timings = store.range(tx, t.k.timings, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((k, take v)) = sto(store.next_in(tx, mut timings))? {
+        list.push(mut rows.timings, (string.from(k.0), k.1, take v))
+    }
+    let mut daily = store.range(tx, t.k.step_daily, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((k, take v)) = sto(store.next_in(tx, mut daily))? {
+        list.push(mut rows.daily, (k.0, string.from(k.1), take v))
     }
     rows.wake = repo_kernel.next_wake(tx, t.k)?
     Ok(take rows)
@@ -269,6 +285,14 @@ fn transact(mut tx: store.Tx, env: Env) -> Result[Reply, repo_kernel.Refusal] {
             let fx = repo_kernel.resolve(mut tx, env.t.k, now, maintainer(), run, at, how)?
             emit(mut tx, env.t, fx)?
         },
+        RerunFailed(run) => {
+            let fx = repo_kernel.rerun_failed(mut tx, env.t.k, now, maintainer(), run)?
+            emit(mut tx, env.t, fx)?
+        },
+        RerunAll(run, key) => {
+            let fx = repo_kernel.rerun_all(mut tx, env.t.k, now, maintainer(), run, key)?
+            emit(mut tx, env.t, fx)?
+        },
         Ack(seq) => {
             let _ = sto(store.delete(mut tx, env.t.outbox, seq))?
         },
@@ -280,7 +304,8 @@ fn transact(mut tx: store.Tx, env: Env) -> Result[Reply, repo_kernel.Refusal] {
 
 // ---- The outside, as models ---------------------------------------------------------------------
 
-/// A VM of the minimal model: made by `Demand`, destroyed by `Release` or by loss.
+/// A VM of the minimal model: made by `Demand`, destroyed by loss or when the `Destroyed` that
+/// answers a `Release` is delivered.
 pub type Vm {
     pack: iface.PackRef,
     alive: bool,
@@ -309,29 +334,34 @@ pub type Began {
 pub type Wire = FetchBack(u64, String, bool) | SlotBack(iface.PackRef, u8)
 
 /// A trigger the forge or a person sent: 0 push to main, 1 and 2 pull request update, 3 pull
-/// request closed, 4 `fank run`, 5 schedule tick.
+/// request closed, 4 `fank run`, 5 schedule tick, 6 rerun all of `run`. `took` says a rerun's
+/// key was accepted once, which is when it starts its one run.
 pub type Sent {
     id: u64,
     kind: u8,
-    pr: u32
+    pr: u32,
+    run: u64,
+    took: bool
 }
 
 /// How often each law's situation arose, so a law cannot pass on schedules that never reach it.
 pub type Tally {
-    redelivered: u64,
     stale: u64,
     starts: u64,
     fenced: u64,
     superseded: u64,
     waits: u64,
     tainted: u64,
-    replayed: u64
+    replayed: u64,
+    reran: u64,
+    reran_twice: u64,
+    rolled: u64,
+    rerolled: u64
 }
 
 pub type World {
     t: SimTables,
     rng: std.rand.Pcg,
-    crashes: bool,
     now: u64,
     last: Reply,
     silent: bool,
@@ -344,13 +374,12 @@ pub type World {
     shapes: List[(u64, u64)],
     expected_runs: u64,
     applied: Option[u64],
-    delivered: u64,
     tally: Tally
 }
 
 pub fn empty_tally() -> Tally {
-    Tally(redelivered: 0, stale: 0, starts: 0, fenced: 0, superseded: 0, waits: 0, tainted: 0,
-        replayed: 0)
+    Tally(stale: 0, starts: 0, fenced: 0, superseded: 0, waits: 0, tainted: 0, replayed: 0,
+        reran: 0, reran_twice: 0, rolled: 0, rerolled: 0)
 }
 
 fn fault(law: String, what: String, run: u64, at: u32) -> String {
@@ -361,6 +390,31 @@ fn fault(law: String, what: String, run: u64, at: u32) -> String {
     string.push_u64(mut m, run)
     string.push(mut m, ", step ")
     string.push_u64(mut m, int.widen(at))
+    string.push(mut m, ")")
+    take m
+}
+
+/// How many closed days' rollups one commit wrote again.
+fn rewritten(before: List[(u64, String, repo_kernel.DailyRow)], after: List[(u64, String,
+    repo_kernel.DailyRow)]) -> u64 {
+    let mut n: u64 = 0
+    for b in before {
+        for a in after {
+            if a.0 == b.0 && a.1 == b.1 && !same_daily(a.2, b.2) {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+fn day_fault(what: String, day: u64, name: String) -> String {
+    let mut m = string.from("rollups_match_rows: ")
+    string.push(mut m, what)
+    string.push(mut m, " (day ")
+    string.push_u64(mut m, day)
+    string.push(mut m, ", step ")
+    string.push(mut m, name)
     string.push(mut m, ")")
     take m
 }
@@ -380,6 +434,7 @@ fn act(mut db: store.Db, mut w: World, take call: Call) -> Result[(), String] wa
                 Some(_) => false,
             }
             w.aborted = false
+            w.tally.rerolled += rewritten(w.last.rows.daily, d.value.rows.daily)
             w.last = replace(mut d.value, empty_reply())
             Ok(())
         },
@@ -514,7 +569,8 @@ fn destroy(mut w: World, i: u64) {
     let _ = list.set(mut w.vms, i, take gone)
 }
 
-/// Hands one effect to the outside. `Demand` and `Release` are idempotent by `PackRef`.
+/// Hands one effect to the outside. `Demand` and `Release` are idempotent by `PackRef`. A
+/// released VM lives until its `Destroyed` is delivered.
 pub fn deliver(mut w: World, e: iface.Effect) {
     match e {
         Fetch(req) => {
@@ -549,10 +605,6 @@ pub fn deliver(mut w: World, e: iface.Effect) {
             }
         },
         Release(p, _) => {
-            match vm_of(w, p) {
-                Some(i) => destroy(mut w, i),
-                None => {},
-            }
             list.push(mut w.wires, SlotBack(pk(p), 1))
         },
         _ => {},
@@ -666,7 +718,90 @@ pub fn check(w: World) -> Result[(), String] {
             }
         }
     }
+    // rollups_match_rows: a rollup that exists equals its day's rows, counted here.
+    for d in rows.daily {
+        if !same_daily(d.2, naive_daily(rows.timings, d.0, d.1)) {
+            return Error(day_fault("a rollup differs from its day's timings", d.0, d.1))
+        }
+    }
     Ok(())
+}
+
+const DAY: u64 = 86400000
+
+/// The oracle's percentile, from the definition: the smallest value that at least `p` % of the
+/// values are at or below.
+fn naive_rank(values: List[u64], p: u64) -> u64 {
+    let mut sorted: List[u64] = list.new()
+    list.append(mut sorted, values)
+    list.sort_ordered(mut sorted)
+    let n = list.len(sorted)
+    for v in sorted {
+        let mut below: u64 = 0
+        for x in sorted {
+            if x <= v {
+                below += 1
+            }
+        }
+        if below * 100 >= p * n {
+            return v
+        }
+    }
+    0
+}
+
+/// The oracle of `rollups_match_rows`: one pass over the `timings` rows of a step name that
+/// finished on a day, then sort and index.
+fn naive_daily(timings: List[(String, u64, repo_kernel.TimingRow)], day: u64, name: String) ->
+    repo_kernel.DailyRow {
+    let mut out = repo_kernel.DailyRow(runs: 0, pass: 0, fail: 0, cancelled: 0, cached: 0,
+        flaky: 0, p50_ms: 0, p95_ms: 0, queue_p95_ms: 0)
+    let mut execs: List[u64] = list.new()
+    let mut queues: List[u64] = list.new()
+    for row in timings {
+        if row.0 == name && row.1 / DAY == day {
+            out.runs += 1
+            let passed = match row.2.outcome {
+                Pass => true,
+                _ => false,
+            }
+            let failed = match row.2.outcome {
+                Fail => true,
+                _ => false,
+            }
+            let stopped = match row.2.outcome {
+                Stop => true,
+                _ => false,
+            }
+            if passed {
+                out.pass += 1
+            }
+            if failed {
+                out.fail += 1
+            }
+            if stopped {
+                out.cancelled += 1
+            }
+            if row.2.cached {
+                out.cached += 1
+            }
+            if row.2.flaky {
+                out.flaky += 1
+            }
+            list.push(mut execs, row.2.exec_ms)
+            list.push(mut queues, row.2.queue_ms)
+        }
+    }
+    out.p50_ms = naive_rank(execs, 50)
+    out.p95_ms = naive_rank(execs, 95)
+    out.queue_p95_ms = naive_rank(queues, 95)
+    take out
+}
+
+fn same_daily(a: repo_kernel.DailyRow, b: repo_kernel.DailyRow) -> bool {
+    a.runs == b.runs && a.pass == b.pass && a.fail == b.fail && a.cancelled == b.cancelled
+        && a.cached == b.cached && a.flaky == b.flaky && a.p50_ms == b.p50_ms && a.p95_ms
+        == b.p95_ms && a.queue_p95_ms == b.queue_p95_ms
 }
 
 /// The laws about a `start` the guest was just answered, against the models' own records.
@@ -781,6 +916,19 @@ pub fn final_check(mut w: World) -> Result[(), String] {
                 r.0, 0))
         }
     }
+    // rollups_match_rows: nothing is left to wake for, so every day with rows is closed.
+    for row in w.last.rows.timings {
+        let mut rolled = false
+        for d in w.last.rows.daily {
+            if d.0 == row.1 / DAY && d.1 == row.0 {
+                rolled = true
+            }
+        }
+        if !rolled {
+            return Error(day_fault("a day with timings has no rollup", row.1 / DAY, row.0))
+        }
+    }
+    w.tally.rolled += list.len(w.last.rows.daily)
     Ok(())
 }
 
@@ -831,6 +979,9 @@ fn wait_cause(w: World, run: u64, at: u32, attempt: u32) -> Result[(), String] {
 // ---- Turns --------------------------------------------------------------------------------------
 
 fn send_event(mut db: store.Db, mut w: World, i: u64, first: bool) -> Result[(), String] waits {
+    if w.sent[i].kind == 6 {
+        return send_rerun(mut db, mut w, i)
+    }
     let ev = event_of(w.sent[i], w.now)
     let starts = w.sent[i].kind != 3
     must(mut db, mut w, Deliver(take ev), "an event was refused")?
@@ -843,11 +994,93 @@ fn send_event(mut db: store.Db, mut w: World, i: u64, first: bool) -> Result[(),
     Ok(())
 }
 
+/// Rerun all, under its key. The kernel may refuse it (the run has not ended, or is the past of
+/// its pull request); the first time it does not, the key has started its one run.
+fn send_rerun(mut db: store.Db, mut w: World, i: u64) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    list.put_word_be(mut raw, w.sent[i].id)
+    let run = w.sent[i].run
+    act(mut db, mut w, RerunAll(run, Manual(take raw)))?
+    if w.aborted {
+        return Ok(())
+    }
+    if w.sent[i].took {
+        w.tally.reran_twice += 1
+    } else {
+        w.expected_runs += 1
+        let taken = Sent(id: w.sent[i].id, kind: 6, pr: 0, run: run, took: true)
+        let _ = list.set(mut w.sent, i, take taken)
+        // The new run is the newest row, and its pipeline is the one it reran.
+        let made = w.last.rows.runs[list.len(w.last.rows.runs) - 1].0
+        let shape = shape_for(w, run)
+        note_shape(mut w, made, shape)
+    }
+    Ok(())
+}
+
+/// An ended run; with `failed`, one that has a step that did not pass.
+fn ended_run(mut w: World, failed: bool) -> Option[u64] {
+    let mut over: List[u64] = list.new()
+    for r in w.last.rows.runs {
+        if !repo_kernel.run_live(r.1.state) {
+            let mut fits = !failed
+            for s in w.last.rows.steps {
+                let passed = match s.2.state {
+                    Done(Code(c)) => c == 0,
+                    Cached(_, _) => true,
+                    _ => false,
+                }
+                if s.0 == r.0 && !passed {
+                    fits = true
+                }
+            }
+            if fits {
+                list.push(mut over, r.0)
+            }
+        }
+    }
+    if list.len(over) == 0 {
+        return None
+    }
+    Some(over[std.rand.below(mut w.rng, list.len(over))])
+}
+
+/// A person reruns an ended run: its failed steps, the whole run under a new key, or a rerun
+/// all they already sent.
+fn rerun(mut db: store.Db, mut w: World) -> Result[(), String] waits {
+    let op = std.rand.below(mut w.rng, 4)
+    if op == 3 {
+        let mut last: Option[u64] = None
+        for i in 0u64 .. list.len(w.sent) {
+            if w.sent[i].kind == 6 {
+                last = Some(i)
+            }
+        }
+        if let Some(i) = last {
+            return send_rerun(mut db, mut w, i)
+        }
+        return Ok(())
+    }
+    let Some(run) = ended_run(mut w, op < 2) else {
+        return Ok(())
+    }
+    if op == 2 {
+        let id = list.len(w.sent) + 1
+        list.push(mut w.sent, Sent(id: id, kind: 6, pr: 0, run: run, took: false))
+        return send_rerun(mut db, mut w, id - 1)
+    }
+    act(mut db, mut w, RerunFailed(run))?
+    if !w.aborted {
+        w.tally.reran += 1
+    }
+    Ok(())
+}
+
 fn fresh_event(mut db: store.Db, mut w: World) -> Result[(), String] waits {
     let id = list.len(w.sent) + 1
     let kind: u8 = int.narrow(std.rand.below(mut w.rng, 6))
     let pr: u32 = int.narrow(1 + std.rand.below(mut w.rng, 2))
-    list.push(mut w.sent, Sent(id: id, kind: kind, pr: pr))
+    list.push(mut w.sent, Sent(id: id, kind: kind, pr: pr, run: 0, took: false))
     send_event(mut db, mut w, id - 1, true)
 }
 
@@ -875,11 +1108,6 @@ fn pump(mut db: store.Db, mut w: World) -> Result[(), String] waits {
         w.applied = None
         return must(mut db, mut w, Ack(seq), "an acknowledgement was refused")
     }
-    if seq <= w.delivered {
-        w.tally.redelivered += 1
-    } else {
-        w.delivered = seq
-    }
     let e: iface.Effect = clone(w.last.rows.outbox[0].1)
     deliver(mut w, e)
     w.applied = Some(seq)
@@ -892,6 +1120,17 @@ fn callback(mut db: store.Db, mut w: World, i: u64, keep: bool) -> Result[(), St
         note_shape(mut w, seen.0, seen.1)
     }
     let call = call_of(w.wires[i])
+    let ended: Option[u64] = match w.wires[i] {
+        SlotBack(p, kind) => if kind == 1 {
+            vm_of(w, p)
+        } else {
+            None
+        },
+        _ => None,
+    }
+    if let Some(v) = ended {
+        destroy(mut w, v)
+    }
     if !keep {
         list.swap(mut w.wires, i, n - 1)
         let _ = list.pop(mut w.wires)
@@ -1143,7 +1382,7 @@ fn person(mut db: store.Db, mut w: World) -> Result[(), String] waits {
 }
 
 fn turn(mut db: store.Db, mut w: World) -> Result[(), String] waits {
-    let op = std.rand.below(mut w.rng, 28)
+    let op = std.rand.below(mut w.rng, 30)
     if op < 2 {
         fresh_event(mut db, mut w)?
     } else if op < 3 {
@@ -1186,9 +1425,11 @@ fn turn(mut db: store.Db, mut w: World) -> Result[(), String] waits {
         }
     } else if op < 27 {
         let _ = drive(mut db, mut w)?
-    } else if w.crashes {
+    } else if op < 28 {
         // A crash: what was handed over but not acknowledged is forgotten and handed over again.
         w.applied = None
+    } else {
+        rerun(mut db, mut w)?
     }
     check(w)
 }
@@ -1203,8 +1444,24 @@ fn drive(mut db: store.Db, mut w: World) -> Result[bool, String] waits {
         moved = true
     }
     while list.len(w.wires) > 0 {
-        callback(mut db, mut w, list.len(w.wires) - 1, false)?
+        let last = list.len(w.wires) - 1
+        let booted: Option[u64] = match w.wires[last] {
+            SlotBack(p, kind) => if kind == 0 {
+                vm_of(w, p)
+            } else {
+                None
+            },
+            _ => None,
+        }
+        callback(mut db, mut w, last, false)?
         check(w)?
+        // The agent of a VM that just came up claims at once, before anything older arrives.
+        if let Some(v) = booted {
+            if w.vms[v].alive {
+                let _ = claim(mut db, mut w, v, true)?
+                check(w)?
+            }
+        }
         moved = true
     }
     for v in 0u64 .. list.len(w.vms) {
@@ -1269,7 +1526,6 @@ fn settle_down(mut db: store.Db, mut w: World) -> Result[(), String] waits {
 }
 
 fn add(mut total: Tally, t: Tally) {
-    total.redelivered += t.redelivered
     total.stale += t.stale
     total.starts += t.starts
     total.fenced += t.fenced
@@ -1277,19 +1533,22 @@ fn add(mut total: Tally, t: Tally) {
     total.waits += t.waits
     total.tainted += t.tainted
     total.replayed += t.replayed
+    total.reran += t.reran
+    total.reran_twice += t.reran_twice
+    total.rolled += t.rolled
+    total.rerolled += t.rerolled
 }
 
 /// One schedule: `turns` seeded events, then quiescence, every law checked along the way.
-pub fn schedule(c: Clock, r: Random, seed: u64, turns: u64, crashes: bool) -> Result[Tally,
-    String] waits {
+pub fn schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[Tally, String] waits {
     let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864, store.default_settings()))
         ?=> |_| string.from("harness: no memory store")
     let t = store.bind_declaration(mut db, Migrate, schema) ?=> |_| string.from(
         "harness: schema refused")
-    let mut w = World(t: take t, rng: std.rand.new(seed, 54), crashes: crashes, now: 1000000,
+    let mut w = World(t: take t, rng: std.rand.new(seed, 54), now: 20000 * DAY - 400000,
         last: empty_reply(), silent: true, aborted: false, vms: list.new(), jobs: list.new(),
         began: list.new(), wires: list.new(), sent: list.new(), shapes: list.new(),
-        expected_runs: 0, applied: None, delivered: 0, tally: empty_tally())
+        expected_runs: 0, applied: None, tally: empty_tally())
     must(mut db, mut w, Setup, "setup aborted")?
     for _ in 0u64 .. turns {
         turn(mut db, mut w)?
@@ -1301,11 +1560,11 @@ pub fn schedule(c: Clock, r: Random, seed: u64, turns: u64, crashes: bool) -> Re
 }
 
 /// `seeds` schedules from `first`. The first violated law ends the sweep, named with its seed.
-pub fn sweep(c: Clock, r: Random, first: u64, seeds: u64, turns: u64, crashes: bool) -> Result[
-    Tally, String] waits {
+pub fn sweep(c: Clock, r: Random, first: u64, seeds: u64, turns: u64) -> Result[Tally,
+    String] waits {
     let mut total = empty_tally()
     for seed in first .. first + seeds {
-        match schedule(c, r, seed, turns, crashes) {
+        match schedule(c, r, seed, turns) {
             Ok(t) => add(mut total, t),
             Error(e) => {
                 let mut m = string.from("seed ")
