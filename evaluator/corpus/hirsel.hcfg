@@ -16,7 +16,10 @@ pkg_v1.Package(
         ("repo_kernel", Path(package: "hirsel.ai/fank/repo_kernel", major: 1,
             path: "../../kernel/repo", authority: [])),
         ("repo", Path(package: "hirsel.ai/fank/repo", major: 1, path: "../../places/repo",
-            authority: [Clock, Compiler, Dir, Random, Secret, Tasks])),
+            authority: [Clock, Dir, Random, Tasks])),
+        ("serving", Path(package: "hirsel.ai/fank/repo_serving", major: 1,
+            path: "../../places/repo/serving", authority: [Clock, Compiler, Dir, Random, Secret,
+            Tasks])),
     ],
     program: Some(Program(
         module: Some("corpus"),

@@ -19,10 +19,10 @@ pub fn main(d: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, a: Args, pro
         let Some((repo_id, epoch)) = iface.repo_child(places.seed_key(seed)) else {
             return Error(usage())
         }
-        let started = repo.Start(directory_key: clone(born.body), audience: iface.place_name(
+        let started = serving.Start(directory_key: clone(born.body), audience: iface.place_name(
             repo_id, epoch), repo: repo_id, compiler: pipelines, backing: runner.disk_backing(d),
             selection: runner.launch_selection(a) ?=> Usage, listen: Tcp(std.net.localhost(0u16)))
-        Ok(repo.settings(take started, c, random, tasks, n, telemetry))
+        Ok(serving.settings(take started, c, random, tasks, n, telemetry))
     }, scoped fn(take configured: runner.PlaceConfig[repo.Grant, repo.Tables, repo.Grant],
         take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
         Ok(runner.operate_report(take configured, take stop, result.unwrap(runner.status_root()),

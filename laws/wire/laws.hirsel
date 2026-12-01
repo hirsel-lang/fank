@@ -23,11 +23,11 @@
 @test
 fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Net,
     compiler: Compiler, telemetry: Telemetry) -> Result[(), String] waits {
-    let started = repo.Start(directory_key: unhex(VERIFY_KEY), audience: string.from(PLACE),
+    let started = serving.Start(directory_key: unhex(VERIFY_KEY), audience: string.from(PLACE),
         repo: REPO, compiler: compiler, backing: runner.memory_backing(), selection: Current(0u64),
         listen: Tcp(std.net.localhost(0u16)))
-    let running = match runner.fixture.start(repo.settings(take started, clock, random, tasks, net,
-        telemetry), 5000u64) {
+    let running = match runner.fixture.start(serving.settings(take started, clock, random, tasks,
+        net, telemetry), 5000u64) {
         Ok(take f) => take f,
         Error(Start(problem)) => return Error(runner.start_text(problem)),
         Error(_) => return Error("the Place did not start in time"),
@@ -232,10 +232,10 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     }
     let home = option.unwrap(runner.fixture.status(fleet).addr)
     // The child, as the platform starts it at `places.ensure`: from its seed, under its key.
-    let child_start = repo.Start(directory_key: unhex(VERIFY_KEY), audience: string.from("r-1.1"),
-        repo: 1u64, compiler: compiler, backing: runner.memory_backing(), selection: Current(0u64),
-        listen: Tcp(std.net.localhost(0u16)))
-    let child = match runner.fixture.start(repo.settings(take child_start, clock, random, tasks,
+    let child_start = serving.Start(directory_key: unhex(VERIFY_KEY), audience: string.from(
+        "r-1.1"), repo: 1u64, compiler: compiler, backing: runner.memory_backing(),
+        selection: Current(0u64), listen: Tcp(std.net.localhost(0u16)))
+    let child = match runner.fixture.start(serving.settings(take child_start, clock, random, tasks,
         net, telemetry), 5000u64) {
         Ok(take f) => take f,
         Error(Start(problem)) => return Error(runner.start_text(problem)),

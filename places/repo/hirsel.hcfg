@@ -6,7 +6,6 @@ pkg_v1.Package(
         "The Repo Place: the Repo kernel behind wire entries, the pack queues and the directory queue"),
     charge: ChargeV1,
     sources: [("repo.hirsel", "repo")],
-    guest_archives: Some([("closure", "pipeline")]),
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
@@ -15,13 +14,9 @@ pkg_v1.Package(
             authority: [])),
         ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../../plan", authority: [])),
         ("logs", Path(package: "hirsel.ai/fank/logs", major: 1, path: "../../logs", authority: [])),
-        ("token", Path(package: "hirsel.ai/fank/token", major: 1, path: "../../token", authority: [
-            Random, Secret])),
         ("repo_kernel", Path(package: "hirsel.ai/fank/repo_kernel", major: 1,
             path: "../../kernel/repo", authority: [])),
         ("evaluator", Path(package: "hirsel.ai/fank/evaluator", major: 1, path: "../../evaluator",
-            authority: [])),
-        ("pipeline", Path(package: "hirsel.ai/fank/pipeline", major: 1, path: "../../pipeline",
             authority: [])),
     ],
 )

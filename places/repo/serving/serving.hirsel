@@ -1,0 +1,226 @@
+// The `Repo` Place's serving side (docs/SPEC.md §1.3, §2.2): what its program starts it with, how
+// it admits a connection, and the evaluation of a fetched pipeline. The entries themselves are
+// `hirsel.ai/fank/repo`, which a client binds without the designation that evaluates pipelines.
+const ANONYMOUS: String = "anonymous"
+
+// ---- Evaluation (§2.2) ------------------------------------------------------------------------
+/// The bounds of one evaluation (§2.2 step 2). They are constants, so one pipeline has one
+/// plan or one stop on every host; a designation whose `host.compiler.evaluate_steps` or
+/// `evaluate_bytes` is lower refuses the request (`OverLimit`).
+pub const EVALUATE_STEPS: u64 = 50000000
+
+pub const EVALUATE_BYTES: u64 = 16777216
+
+pub const SOURCE_LIMIT: u64 = 262144
+
+/// Holds the closure pipelines are evaluated in: `fank_plan` under the `pipeline` head package,
+/// whose one member a repository's `.fank/pipeline.hirsel` replaces.
+pub fn pipeline_closure(c: Compiler) -> Result[compiler.Closure, evaluator.Stop] waits {
+    match compiler.closure(c, closure.archive()) {
+        Ok(take k) => Ok(take k),
+        Error(Diagnostics(report)) => Error(evaluator.stop_of(Diagnostics(clone(report)))),
+        Error(Refused(why)) => Error(evaluator.stop_of(Refused(clone(why)))),
+    }
+}
+
+/// What the pipeline is handed for one event: its facts and the host's `answers`. Nothing
+/// here is forge text; the ref name, title, author and changed paths stay in `job`.
+pub fn event_of(repo_id: u64, job: repo.EvalJob, take answers: Option[List[plan.Answer]]) ->
+    plan.Event {
+    let kind: plan.EventKind = match job.kind {
+        PushEvent => if iface.forge_starts_with(job.ref_name, "refs/tags/") {
+            Tag
+        } else {
+            Push
+        },
+        PullRequestEvent => PullRequest,
+        ManualEvent => Manual,
+        ScheduleEvent => Schedule(job.schedule),
+    }
+    plan.Event(kind: take kind, repo: repo_id, sha: clone(job.fetched.sha), base: clone(job.base),
+        pr: job.pr, answers: take answers)
+}
+
+/// Whether a declared pattern holds for the event, matched against the text the host keeps.
+pub fn holds(job: repo.EvalJob, g: plan.Glob) -> bool {
+    match g.field {
+        Of(Ref) => iface.forge_matches_glob(job.ref_name, g.pattern),
+        Of(Author) => iface.forge_matches_glob(job.author, g.pattern),
+        Of(Title) => match job.title {
+            Some(text) => iface.forge_matches_glob(text, g.pattern),
+            None => iface.forge_matches_glob(iface.forge(string.new()), g.pattern),
+        },
+        Changed => {
+            for path in job.fetched.changed {
+                if iface.forge_matches_glob(path, g.pattern) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// The guest call: one interpreted call of the pipeline's `plan` on `ev` (§2.2 step 2).
+fn run_pipeline(k: compiler.Closure, source: String, take ev: plan.Event) -> Result[plan.Plan,
+    evaluator.Stop] waits {
+    let mut sources: List[compiler.Source] = list.new()
+    list.push(mut sources, compiler.Source(path: "pipeline.hirsel", text: string.from(source)))
+    let request = compiler.Guest(sources: take sources, module: "pipeline", export: "plan",
+        source_limit: SOURCE_LIMIT)
+    let abi: compiler.ExportAbi[fn(plan.Event) -> plan.Plan] = compiler.export_abi()
+    match std.guest.evaluate(k, request, abi, ev, EVALUATE_STEPS, EVALUATE_BYTES) {
+        Ok(take p) => Ok(take p),
+        Error(why) => Error(evaluator.stop_of(why)),
+    }
+}
+
+/// Evaluates pipeline source for one event. A pipeline that declares no pattern is evaluated
+/// once. One that declares patterns is evaluated again with the host's answer to each; the
+/// first plan only carries the declarations. A plan whose declarations are over the bounds is
+/// returned unanswered, and `evaluator.validate` refuses it.
+pub fn pipeline_plan(k: compiler.Closure, source: String, repo_id: u64, job: repo.EvalJob) ->
+    Result[plan.Plan, evaluator.Stop] waits {
+    let first = run_pipeline(k, source, event_of(repo_id, job, None))?
+    if list.len(first.declared) == 0 {
+        return Ok(take first)
+    }
+    if let Error(_) = evaluator.patterns_fit(first) {
+        return Ok(take first)
+    }
+    let mut answers: List[plan.Answer] = list.new()
+    for g in first.declared {
+        list.push(mut answers, plan.Answer(glob: clone(g), holds: holds(job, g)))
+    }
+    run_pipeline(k, source, event_of(repo_id, job, Some(take answers)))
+}
+
+pub fn plan_out(c: Compiler, repo_id: u64, job: repo.EvalJob) -> repo.PlanOut waits {
+    let head_src: String = match job.fetched.head_src {
+        Some(src) => match string.view_utf8(src) {
+            Some(text) => string.from(text),
+            None => return NoPipeline(".fank/pipeline.hirsel is not UTF-8 text"),
+        },
+        None => return NoPipeline(".fank/pipeline.hirsel is absent"),
+    }
+    let k = match pipeline_closure(c) {
+        Ok(take held) => take held,
+        Error(why) => return Stopped(take why),
+    }
+    let head = match pipeline_plan(k, head_src, repo_id, job) {
+        Ok(take p) => take p,
+        Error(why) => return Stopped(take why),
+    }
+    // A base pipeline that does not evaluate is no base: everything the head asks for is new.
+    let base = match job.fetched.base_src {
+        Some(src) => match string.view_utf8(src) {
+            Some(text) => match pipeline_plan(k, string.from(text), repo_id, job) {
+                Ok(take p) => Some(take p),
+                Error(_) => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+    Plans(clone(job.fetched.sha), string.from(job.fetched.author_email), clone(job.fetched.oids),
+        take head, take base)
+}
+
+// ---- Binding and start ------------------------------------------------------------------------
+fn grant_copy(g: repo.Grant, take attempt: Option[runner.TriggerContext]) -> repo.Grant {
+    repo.Grant(directory_key: clone(g.directory_key), audience: string.from(g.audience),
+        repo: g.repo, clock: g.clock, compiler: g.compiler, plan: g.plan, attempt: take attempt)
+}
+
+fn on_bind(g: repo.Grant, _h: repo.Tables, _unit: ()) -> Result[repo.Grant, Capacity] {
+    Ok(grant_copy(g, None))
+}
+
+fn on_attempt(g: repo.Grant, _h: repo.Tables, ctx: runner.TriggerContext) -> Result[repo.Grant,
+    Capacity] {
+    Ok(grant_copy(g, Some(runner.share_trigger_context(ctx))))
+}
+
+fn bytes_of(text: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(text))
+    take out
+}
+
+/// Admits a connection as its Caller (§1.3). No credential is the anonymous reader. A token must
+/// be signed by `FleetDirectory`, be unexpired, and, for `Directory` and `Pack`, name this Place.
+pub fn bind(g: repo.Grant, credential: Bytes) -> Result[runner.BindAnswer[runner.BoundCaller],
+    runner.BindRefusal] {
+    if list.len(credential) == 0 {
+        return Ok(Named(runner.BoundCaller(caller: store.Caller(issuer: repo.GUEST,
+            subject: bytes_of(ANONYMOUS)), expires_at_ms: None)))
+    }
+    let Ok(take text) = string.from_utf8(clone(credential)) else {
+        return Error(Rejected)
+    }
+    let Ok(take key) = std.jwt.ed25519_key(clone(g.directory_key)) else {
+        return Error(Unavailable)
+    }
+    let Some(take t) = token.verify(text, key, host.wall_ms(g.clock)) else {
+        return Error(Rejected)
+    }
+    let here = t.audience == g.audience
+    let issuer = match t.action {
+        Directory => if here {
+            repo.DIRECTORY
+        } else {
+            return Error(Rejected)
+        },
+        Pack => if here && list.len(t.subject) == 16 {
+            repo.GUEST
+        } else {
+            return Error(Rejected)
+        },
+        User => repo.PERSON,
+        Cli => repo.PERSON,
+        Host => return Error(Rejected),
+    }
+    runner.check_subject_length(list.len(t.subject))?
+    Ok(Named(runner.BoundCaller(caller: store.Caller(issuer: issuer, subject: clone(t.subject)),
+        expires_at_ms: Some(t.expires_ms))))
+}
+
+/// Room and steps for one Ed25519 token verification at bind, as `jwtbind` sizes its own.
+const BIND_BYTES: u64 = 262144u64
+
+const BIND_STEPS: u64 = 1048576u64
+
+/// What the Place is started with: who signs its tokens, its own key, and where it listens.
+pub type Start: send {
+    directory_key: Bytes,
+    audience: String,
+    repo: u64,
+    compiler: Compiler,
+    backing: runner.Backing,
+    selection: runner.Selection,
+    listen: runner.Listen
+}
+
+pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> runner.PlaceConfig[repo.Grant, repo.Tables, repo.Grant] {
+    let Start(directory_key: take directory_key, audience: take audience, repo: repo_id,
+        compiler: compiler, backing: take backing, selection: take selection, listen: take listen) =
+        take s
+    let seed = repo.Grant(directory_key: take directory_key, audience: take audience, repo: repo_id,
+        clock: clock, compiler: compiler, plan: plan_out, attempt: None)
+    let grants = runner.Grants(attempt: Some(runner.Mint(seed: grant_copy(seed, None),
+        mint: on_attempt, mint_bytes: 65536u64, mint_steps: 200000u64)), call: None, claim: None,
+        bind: Some(runner.Mint(seed: take seed, mint: on_bind, mint_bytes: 65536u64,
+        mint_steps: 200000u64)))
+    let mut session = runner.wire_defaults(repo.WIDE_BYTES, std.http_origin.native_origin())
+    session.n_pool = 4194304u64
+    runner.PlaceConfig(startup: None, backing: take backing, sizes: store.default_settings(),
+        selection: take selection, place: code.describe(repo.place), n_place: 16777216u64,
+        schema: code.describe(repo.schema), session: session, max_sessions: 64u64,
+        proxies: list.new(), publisher_bytes: Some(1048576u64), listen: take listen, net: net,
+        tasks: tasks, clock: clock, random: random, telemetry: telemetry, stop: runner.Stop(
+        lag_ms: 0u64, grace_ms: 1000u64), wire: Some(runner.wire(code.describe(bind), BIND_BYTES,
+        BIND_STEPS)), grants: Some(take grants), triggers: Some(runner.TriggerConfig(
+        entries: repo.entries(), author: store.Caller(issuer: repo.SELF, subject: list.new()))),
+        idle: None, http: None, members: None)
+}

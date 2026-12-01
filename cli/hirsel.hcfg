@@ -10,6 +10,6 @@ pkg_v1.Package(
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
         ("logs", Path(package: "hirsel.ai/fank/logs", major: 1, path: "../logs", authority: [])),
         ("repo", Path(package: "hirsel.ai/fank/repo", major: 1, path: "../places/repo", authority: [
-            Clock, Compiler, Dir, Random, Secret, Tasks])),
+            Clock, Dir, Random, Tasks])),
     ],
 )

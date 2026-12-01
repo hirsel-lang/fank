@@ -1011,7 +1011,8 @@ fank/
   kernel/repo/         pure Repo kernel: tables, transitions, effects, packing, cache keys, timings and step_daily
   kernel/directory/    pure Directory kernel: slots, quota windows, host capacity, catalog, members, fleet rollups
   token/               fank tokens: mint with FleetDirectory's Ed25519 key, verify with its public half (§1.3)
-  places/repo/         the Repo Place: wire bind, entries over the Repo kernel, 3953 queues, triggers (§1.3, §3.5, §4.2)
+  places/repo/         the Repo Place's interface: entries over the Repo kernel, 3953 queues, triggers; what a client binds (§1.3, §3.5, §4.2)
+  places/repo/serving/ the Repo Place's serving side: its start, wire bind and pipeline evaluation, the only part that holds `Compiler` (§1.3, §2.2)
   places/repo/serve/   the Repo Place program: a class child started from its `places.Seed` (§1.1)
   places/directory/    the FleetDirectory Place: wire bind, entries over the Directory kernel, the `work` queue (§1.3, §3.7)
   places/directory/work/  the Directory's worker: claims `work` and each Repo Place's `directory` queue (§1.3)

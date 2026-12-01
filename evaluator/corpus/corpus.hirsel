@@ -103,13 +103,13 @@ fn event_holds_forge_text(on: repo.EvalJob) -> bool {
     list.push(mut fields, Changed)
     for f in fields {
         let glob = plan.Glob(field: clone(f), pattern: string.from("*"))
-        let holds = repo.holds(on, glob)
+        let holds = serving.holds(on, glob)
         list.push(mut answers, plan.Answer(glob: take glob, holds: holds))
     }
     let mut sent: Bytes = list.new()
     let c: std.codec.Codec[plan.Event] = std.codec.of()
-    result.unwrap(std.codec.encode(c, mut sent, repo.event_of(7, on, None)))
-    result.unwrap(std.codec.encode(c, mut sent, repo.event_of(7, on, Some(take answers))))
+    result.unwrap(std.codec.encode(c, mut sent, serving.event_of(7, on, None)))
+    result.unwrap(std.codec.encode(c, mut sent, serving.event_of(7, on, Some(take answers))))
     let mut texts: List[Bytes] = list.new()
     list.push(mut texts, b"refs/heads/topic")
     list.push(mut texts, b"Fix the docs")
@@ -130,7 +130,7 @@ pub fn main(c: Compiler, out: Stdout, d: Dir) -> Result[(), Exit] waits {
         let _ = stdout.write(out, "FAIL the corpus directory cannot be listed\n")
         return Error(Exit(status: 1))
     }
-    let k = match repo.pipeline_closure(c) {
+    let k = match serving.pipeline_closure(c) {
         Ok(take held) => take held,
         Error(why) => {
             let _ = stdout.write(out, "FAIL no closure: \(ended(Error(take why)))\n")
@@ -151,7 +151,7 @@ pub fn main(c: Compiler, out: Stdout, d: Dir) -> Result[(), Exit] waits {
             continue
         }
         let want = first_line(text)
-        let got = "// \(ended(repo.pipeline_plan(k, text, 7, on)))"
+        let got = "// \(ended(serving.pipeline_plan(k, text, 7, on)))"
         if got == want {
             if string.starts_with(want, "// accepted: ") {
                 accepted += 1

@@ -57,7 +57,8 @@ Lane 10000 proved the scaffold with the toolchain at `HIRSEL-PIN` built by Buck2
 | `kernel/repo/` | `hirsel.ai/fank/repo_kernel` | 10001 | §3.1–3.6, §6.3 |
 | `kernel/directory/` | `hirsel.ai/fank/directory_kernel` | 10002 | §3.2, §3.6, §6.3 |
 | `token/` | `hirsel.ai/fank/token` | 10010 | §1.3, §4.1 |
-| `places/repo/` | `hirsel.ai/fank/repo` | 10010 | §1.3, §3.5, §4.2 |
+| `places/repo/` | `hirsel.ai/fank/repo` (the entries and views a client binds; reaches no `Compiler`) | 10010 | §1.3, §3.5, §4.2 |
+| `places/repo/serving/` | `hirsel.ai/fank/repo_serving` (start, wire bind, pipeline evaluation) | 10033 | §1.3, §2.2 |
 | `places/repo/serve/` | `hirsel.ai/fank/repo_serve` (entry `serve/main`, a `places.Seed` class child) | 10010 | §1.1 |
 | `places/directory/` | `hirsel.ai/fank/directory` | 10010 | §1.3, §3.7 |
 | `places/directory/work/` | `hirsel.ai/fank/directory_work` | 10010 | §1.3, §3.7 |
