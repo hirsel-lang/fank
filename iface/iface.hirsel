@@ -153,7 +153,7 @@ pub type DemandReq: codec + send {
     ttl_ms: u64
 }
 
-pub type ReleaseReason: codec + send = Finished | Lost | Cancelled | Superseded | HoldExpired
+pub type ReleaseReason: codec + send = Finished | Lost | Cancelled
 
 pub type RunOutcome: codec + send = Running | Success | Failure | Cancelled | TimedOut | Refused
 
