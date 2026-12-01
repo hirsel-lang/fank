@@ -20,6 +20,7 @@ pkg_v1.Workspace(
         "laws",
         "token",
         "places/repo",
+        "places/repo/serving",
         "places/repo/serve",
         "places/directory",
         "places/directory/work",
