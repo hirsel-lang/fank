@@ -1,8 +1,9 @@
-// The Repo-side laws of docs/SPEC.md §3.8, as cases of the one harness in `repo_sim.hirsel`. Every
-// schedule checks every law; a case owns a seed range and requires that its own law's situation
-// arose in it, so a law cannot pass on schedules that never reach it.
-
+// The Repo-side laws of docs/SPEC.md §3.8, as cases of the one harness in `repo_sim.hirsel`, in which
+// the Repo kernel's outside is the Directory kernel. Every schedule checks every law; a case owns a
+// seed range and requires that its own law's situation arose in it, so a law cannot pass on
+// schedules that never reach it.
 const SEEDS: u64 = 12
+
 const TURNS: u64 = 160
 
 fn reached(n: u64, law: String) -> Result[(), String] {
@@ -36,7 +37,8 @@ fn one_live_attempt(c: Clock, r: Random) -> Result[(), String] waits {
     reached(t.starts, "one_live_attempt")
 }
 
-/// Bug: a deploy runs twice after a lost lease.
+/// Bug: a deploy runs twice after a lost lease; the Directory says a slot is destroyed while
+/// fank-fcd still runs its VM.
 @test
 fn effectful_fence(c: Clock, r: Random) -> Result[(), String] waits {
     let t = sweep(c, r, 400, SEEDS, TURNS)?
@@ -53,16 +55,18 @@ fn supersede_stops(c: Clock, r: Random) -> Result[(), String] waits {
 /// Bug: a run that hangs silently; a rerun whose new attempts nothing schedules; a refused run
 /// that stays open; a rerun accepted while an attempt is still being stopped, which then ends
 /// cancelled with the rerun spent; a lost step retried without end, or failed with automatic
-/// retries left after a person reran it.
+/// retries left after a person reran it; a pack told to wait for a host that is never placed
+/// when the host has room again.
 @test
 fn waits_have_causes(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = sweep(c, r, 600, SEEDS, TURNS)?
+    let t = sweep(c, r, 1300, SEEDS, TURNS)?
     reached(t.waits, "waits_have_causes")?
     reached(t.reran, "waits_have_causes, rerun failed")?
     reached(t.refused, "waits_have_causes, a refused run")?
     reached(t.still_stopping, "waits_have_causes, rerun failed of a run still stopping")?
     reached(t.lost_out, "waits_have_causes, automatic retries spent")?
-    reached(t.fresh_lost, "waits_have_causes, a rerun attempt lost")
+    reached(t.fresh_lost, "waits_have_causes, a rerun attempt lost")?
+    reached(t.crowded, "waits_have_causes, a pack waiting for a host")
 }
 
 /// Bug: a shelled build is signed or deployed.
@@ -80,4 +84,12 @@ fn rollups_match_rows(c: Clock, r: Random) -> Result[(), String] waits {
     reached(t.rolled, "rollups_match_rows")?
     reached(t.rerolled, "rollups_match_rows, after the day closed")?
     reached(t.flaky_across, "rollups_match_rows, flaky across runs")
+}
+
+/// Bug: a pack the Repo Place stops needing without releasing it, or a release the Directory
+/// loses across a crash, leaves the VM running until fank-fcd's kill deadline.
+@test
+fn no_vm_outlives_its_pack(c: Clock, r: Random) -> Result[(), String] waits {
+    let t = sweep(c, r, 900, SEEDS, TURNS)?
+    reached(t.ordered, "no_vm_outlives_its_pack")
 }

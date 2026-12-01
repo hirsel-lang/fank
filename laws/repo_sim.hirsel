@@ -10,14 +10,16 @@
 // across a crash; the wake time is read from rows. A crash therefore shows the kernel nothing but
 // an effect handed over twice, and every schedule has them: no law is about the crash itself.
 //
-// Seams for the other lanes:
-//   - `deliver` is the outside of the Repo kernel: a minimal model in which a `Demand` makes a
-//     VM and a `Release` asks for its end: the VM is destroyed when the `Destroyed` callback is
-//     delivered, and until then its guest goes on calling. The Directory kernel and the Boat
-//     model replace it.
+// The outside of the Repo kernel is the Directory kernel itself, in a store of its own on the same
+// clock (§1.3). Each effect the Repo Place queues is handled by `directory_kernel.effect`, and what
+// the Directory then asks for travels as `Wire`s: an order to fank-fcd, fcd's answer, and the
+// Directory's outbox messages to the Repo Place (slot events, the adder's member row, forwarded
+// webhook deliveries). Only fank-fcd (§4.4) and the git read are models. A VM therefore ends when
+// the Directory's destroy order reaches fcd, when fcd's kill deadline passes, or when the schedule
+// kills it; the Repo Place hears of it only through the Directory, or through its own leases.
+//
 //   - `check` (after every turn) and `final_check` (at quiescence) are where more laws attach.
 //   - `guest_byte` is the known byte string the model guest logs.
-
 pub type SimTables: shareable + send {
     k: repo_kernel.Tables,
     outbox: store.Table[u64, iface.Effect],
@@ -26,21 +28,21 @@ pub type SimTables: shareable + send {
 
 pub fn schema(mut d: store.Declare) -> Result[SimTables, store.Error] {
     let k = repo_kernel.declare_tables(mut d)?
-    let decl = store.declare_table(mut d, "sim_outbox", std.codec.key_u64(), (std.codec.of() :
-        std.codec.Codec[iface.Effect]))?
+    let decl = store.declare_table(mut d, "sim_outbox", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[iface.Effect]))?
     let outbox = store.finish(mut d, take decl)?
     let outbox_next = store.declare_cell(mut d, "sim_outbox_next", std.codec.of_u64())?
     Ok(SimTables(k: take k, outbox: take outbox, outbox_next: take outbox_next))
 }
 
 /// One input to the Repo Place.
-pub type Call: send = Setup | Deliver(iface.ForgeEvent) | Answer(u64, repo_kernel.FetchOutcome) |
-    SlotSays(iface.PackRef, iface.SlotEvent) | Wake | Claim(iface.PackRef) | Begin(iface.PackRef,
-    iface.StepRef) | Renew(iface.PackRef, iface.StepRef, u32) | Log(iface.PackRef, iface.StepRef, u32,
-    u8, u64, Bytes) | End(iface.PackRef, iface.StepRef, u32, iface.Exit, List[u64], List[
-    iface.Artifact]) | Leave(iface.PackRef) | Ask(iface.PackRef) | CancelRun(u64) | Approve(u64) |
-    Attach(u64, u32, u32) | Resolve(u64, u32, bool) | RerunFailed(u64) | RerunAll(u64,
-    iface.EventKey) | Ack(u64) | Look
+pub type Call: send = Setup | Deliver(iface.ForgeEvent) | Answer(u64, repo_kernel.FetchOutcome)
+    | SlotSays(iface.PackRef, iface.SlotEvent) | Wake | Claim(iface.PackRef) | Begin(iface.PackRef,
+    iface.StepRef) | Renew(iface.PackRef, iface.StepRef, u32) | Log(iface.PackRef, iface.StepRef,
+    u32, u8, u64, Bytes) | End(iface.PackRef, iface.StepRef, u32, iface.Exit, List[u64], List[
+    iface.Artifact]) | Leave(iface.PackRef) | Ask(iface.PackRef) | CancelRun(u64) | Approve(u64)
+    | Attach(u64, u32, u32) | Resolve(u64, u32, bool) | RerunFailed(u64) | RerunAll(u64,
+    iface.EventKey) | Ack(u64) | Look | Join(iface.Subject, String, Option[iface.Permission], u64)
 
 /// One `timings` row with its key.
 pub type Timed: send {
@@ -122,8 +124,7 @@ fn why_not(why: iface.Refused) -> Option[iface.Refused] {
     Some(take w)
 }
 
-fn emit(mut tx: store.Tx, t: SimTables, fx: List[iface.Effect]) -> Result[(),
-    repo_kernel.Refusal] {
+fn emit(mut tx: store.Tx, t: SimTables, fx: List[iface.Effect]) -> Result[(), repo_kernel.Refusal] {
     if list.len(fx) == 0 {
         return Ok(())
     }
@@ -198,7 +199,9 @@ fn transact(mut tx: store.Tx, env: Env) -> Result[Reply, repo_kernel.Refusal] {
             list.push(mut refs, string.from("refs/heads/main"))
             repo_kernel.configure(mut tx, env.t.k, repo_kernel.Config(trusted_refs: take refs,
                 default_ref: string.from("refs/heads/main"), closure: digest(7)))?
-            repo_kernel.member(mut tx, env.t.k, maintainer(), "m@example.com", Some(Maintain), 1)?
+        },
+        Join(who, email, grant, version) => {
+            repo_kernel.member(mut tx, env.t.k, clone(who), email, clone(grant), version)?
         },
         Deliver(ev) => {
             let fx = repo_kernel.ingest(mut tx, env.t.k, now, ev)?
@@ -314,13 +317,14 @@ fn transact(mut tx: store.Tx, env: Env) -> Result[Reply, repo_kernel.Refusal] {
 }
 
 // ---- The outside, as models ---------------------------------------------------------------------
-
-/// A VM of the minimal model: made by `Demand`, destroyed by loss or when the `Destroyed` that
-/// answers a `Release` is delivered.
+/// A VM of the fank-fcd model (§4.4): made by a create order unless an order destroyed its id
+/// before (`tomb`), killed at `deadline`, destroyed on order.
 pub type Vm {
     pack: iface.PackRef,
     alive: bool,
-    left: bool
+    left: bool,
+    tomb: bool,
+    deadline: u64
 }
 
 /// What a guest remembers of one `start` it was answered: enough to call again, late or twice.
@@ -340,13 +344,17 @@ pub type Began {
     vm: u64
 }
 
-/// A callback on its way to the Repo Place: the fetch of a commit, or a slot event (0 up,
-/// 1 destroyed, 2 waiting for capacity).
-pub type Wire = FetchBack(u64, String, bool) | SlotBack(iface.PackRef, u8)
+/// Something in flight: the fetch of a commit on its way to the Repo Place, an order on its way
+/// to fank-fcd, an answer on its way to the Directory, or a Directory outbox message (with its
+/// id) on its way to the Repo Place.
+pub type Wire = FetchBack(u64, String, bool) | Order(directory_kernel.Act) | Heard(
+    directory_kernel.Outcome) | Told(u64, directory_kernel.OutItem)
 
 /// A trigger the forge or a person sent: 0 push to main, 1 and 2 pull request update, 3 pull
-/// request closed, 4 `fank run`, 5 schedule tick, 6 rerun all of `run`. `took` says a rerun's
-/// key was accepted once, which is when it starts its one run.
+/// request closed, 4 `fank run`, 5 schedule tick, 6 rerun all of `run`. Kinds 0 to 3 are webhook
+/// deliveries: they go to the Directory, which forwards each to the Repo Place. `took` says a
+/// rerun's key was accepted once, or a delivery was ingested once, which is when it starts its
+/// one run.
 pub type Sent {
     id: u64,
     kind: u8,
@@ -372,7 +380,11 @@ pub type Tally {
     still_stopping: u64,
     lost_out: u64,
     fresh_lost: u64,
-    flaky_across: u64
+    flaky_across: u64,
+    /// VMs that were running when the Directory's destroy order reached fank-fcd.
+    ordered: u64,
+    /// Times the Repo Place was told a pack waits for a host.
+    crowded: u64
 }
 
 /// The model's own record of an attempt's end: the commit in which its `timings` row appeared.
@@ -401,13 +413,21 @@ pub type World {
     commits: u64,
     ended: List[Ended],
     fresh: List[(u64, u32, u32)],
-    tally: Tally
+    tally: Tally,
+    /// The Directory: its store, its tables, the `Wake` of its last transition, and whether a
+    /// slot or an outbox message of its still has work to do.
+    fleet: store.Db,
+    ft: directory_kernel.Tables,
+    fleet_wake: Option[u64],
+    fleet_busy: bool,
+    /// VMs that ran until fank-fcd's kill deadline.
+    overran: u64
 }
 
 pub fn empty_tally() -> Tally {
     Tally(stale: 0, starts: 0, fenced: 0, superseded: 0, waits: 0, tainted: 0, replayed: 0,
         reran: 0, reran_twice: 0, rolled: 0, rerolled: 0, refused: 0, still_stopping: 0,
-        lost_out: 0, fresh_lost: 0, flaky_across: 0)
+        lost_out: 0, fresh_lost: 0, flaky_across: 0, ordered: 0, crowded: 0)
 }
 
 fn fault(law: String, what: String, run: u64, at: u32) -> String {
@@ -475,8 +495,7 @@ fn note_ended(mut w: World) {
 /// Runs one call as one commit and keeps its reply. A kernel refusal aborts the commit.
 fn act(mut db: store.Db, mut w: World, take call: Call) -> Result[(), String] waits {
     let env = Env(t: store.copy_env(w.t), now: w.now, call: take call)
-    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[Reply,
-        repo_kernel.Refusal] {
+    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[Reply, repo_kernel.Refusal] {
         transact(mut tx, e)
     }) ?=> |_| string.from("harness: store.run failed")
     match take outcome {
@@ -633,84 +652,207 @@ fn vm_of(w: World, p: iface.PackRef) -> Option[u64] {
     None
 }
 
-fn destroy(mut w: World, i: u64) {
-    let gone = Vm(pack: pk(w.vms[i].pack), alive: false, left: w.vms[i].left)
-    let _ = list.set(mut w.vms, i, take gone)
+fn set_vm(mut w: World, i: u64, alive: bool, left: bool, tomb: bool) {
+    let next = Vm(pack: pk(w.vms[i].pack), alive: alive, left: left, tomb: tomb,
+        deadline: w.vms[i].deadline)
+    let _ = list.set(mut w.vms, i, take next)
 }
 
-/// Hands one effect to the outside. `Demand` and `Release` are idempotent by `PackRef`. A
-/// released VM lives until its `Destroyed` is delivered.
-pub fn deliver(mut w: World, e: iface.Effect) {
-    match e {
-        Fetch(req) => {
-            let hex: String = match req.sha {
-                Some(s) => string.from(plan.sha_hex(s)),
-                None => hex_n(900 + req.run * 3 + req.run % 3),
-            }
-            let based = match req.base_sha {
-                Some(_) => true,
-                None => false,
-            }
-            list.push(mut w.wires, FetchBack(req.run, take hex, based))
+/// The VM dies: the schedule killed it, or its deadline passed. Nobody is told.
+fn destroy(mut w: World, i: u64) {
+    let left = w.vms[i].left
+    let tomb = w.vms[i].tomb
+    set_vm(mut w, i, false, left, tomb)
+}
+
+/// fank-fcd kills every VM at its deadline.
+fn reap(mut w: World) {
+    for i in 0u64 .. list.len(w.vms) {
+        if w.vms[i].alive && w.now >= w.vms[i].deadline {
+            w.overran += 1
+            destroy(mut w, i)
+        }
+    }
+}
+
+// ---- The Directory beside it --------------------------------------------------------------------
+/// The repository's id at the Directory: the first one added.
+const REPO: u64 = 1
+
+/// The one enrolled host runs three of the plans' VMs at a time, so packs wait for it.
+const HOST_VCPUS: u32 = 6
+
+fn host_id() -> Bytes {
+    let mut id: Bytes = list.new()
+    list.push(mut id, 1)
+    take id
+}
+
+/// One input to the Directory: its founding (an admin, a host, this repository), an effect
+/// claimed from the Repo Place's queue, an answer from outside, hostd reaching it, a webhook.
+type FleetCall: send = Found | Handle(iface.Effect) | Hear(directory_kernel.Outcome) | Beat
+    | Hooked(directory_kernel.Hook)
+
+type FleetEnv: send {
+    t: directory_kernel.Tables,
+    now: u64,
+    call: FleetCall
+}
+
+type FleetReply: send {
+    acts: List[directory_kernel.Act],
+    busy: bool
+}
+
+fn fleet_tx(mut tx: store.Tx, e: FleetEnv) -> Result[FleetReply, directory_kernel.Refusal] {
+    let acts = match e.call {
+        Found => {
+            directory_kernel.admin_seed(mut tx, e.t, e.now, directory_kernel.AdminName(
+                subject: maintainer(), email: "m@example.com"))?
+            let mut drivers: List[String] = list.new()
+            list.push(mut drivers, "firecracker")
+            let _ = directory_kernel.host_put(mut tx, e.t, e.now, directory_kernel.HostEnrol(
+                by: maintainer(), id: host_id(), host: directory_kernel.Host(name: "host",
+                labels: list.new(), vcpus: HOST_VCPUS, mem_mib: 16384, drivers: take drivers,
+                broker_url: "https://host.example", state: Active)))?
+            let made = directory_kernel.repo_add(mut tx, e.t, e.now, directory_kernel.RepoAdd(
+                by: maintainer(), slug: "fank", git_url: "https://git.example/fank.git",
+                public: false, default_branch: "main", trusted_refs: list.new(),
+                webhook_secret: list.new()))?
+            directory_kernel.repo_activate(mut tx, e.t, e.now, directory_kernel.RepoReach(
+                repo: made, place_key: "r-1.1", reach: "repo"))?
         },
-        Demand(req) => {
-            match vm_of(w, req.pack) {
+        Handle(effect) => directory_kernel.effect(mut tx, e.t, e.now, directory_kernel.EffectItem(
+            repo: REPO, effect: clone(effect)))?,
+        Hear(seen) => directory_kernel.outcome(mut tx, e.t, e.now, seen)?,
+        Beat => directory_kernel.host_alive(mut tx, e.t, e.now, host_id())?,
+        Hooked(hook) => directory_kernel.delivery(mut tx, e.t, e.now, hook)?,
+    }
+    let mut busy = false
+    {
+        let mut slots = store.range(tx, e.t.slots, Unbounded, Unbounded) ?=> |x| Store(take x)
+        while let Some((_, slot)) = store.next_in(tx, mut slots) ?=> |x| Store(take x) {
+            match slot.state {
+                Creating(_) => {
+                    busy = true
+                },
+                Up(_, _) => {
+                    busy = true
+                },
+                Destroying(_, _, _) => {
+                    busy = true
+                },
+                _ => {},
+            }
+        }
+    }
+    {
+        let mut unsent = store.range(tx, e.t.outbox, Unbounded, Unbounded) ?=> |x| Store(take x)
+        if let Some(_) = store.next_in(tx, mut unsent) ?=> |x| Store(take x) {
+            busy = true
+        }
+    }
+    Ok(FleetReply(acts: take acts, busy: busy))
+}
+
+/// Takes what a Directory transition asked for. The git read is a model: it answers with the
+/// commit the request names.
+fn route(mut w: World, acts: List[directory_kernel.Act]) {
+    w.fleet_wake = None
+    for a in acts {
+        match a {
+            Wake(at) => {
+                w.fleet_wake = Some(at)
+            },
+            Fetch(_, req) => {
+                let hex: String = match req.sha {
+                    Some(s) => string.from(plan.sha_hex(s)),
+                    None => hex_n(900 + req.run * 3 + req.run % 3),
+                }
+                let based = match req.base_sha {
+                    Some(_) => true,
+                    None => false,
+                }
+                list.push(mut w.wires, FetchBack(req.run, take hex, based))
+            },
+            Send(id, out) => list.push(mut w.wires, Told(id, clone(out.item))),
+            HostCreate(_, _, _, _) => list.push(mut w.wires, Order(clone(a))),
+            HostDestroy(_, _, _) => list.push(mut w.wires, Order(clone(a))),
+            _ => {},
+        }
+    }
+}
+
+/// Runs one Directory transition as one commit and routes what it asked for.
+fn fleet(mut w: World, take call: FleetCall) -> Result[(), String] waits {
+    let env = FleetEnv(t: clone(w.ft), now: w.now, call: take call)
+    let outcome = store.run(mut w.fleet, None, env, fn(mut tx, e) -> Result[FleetReply,
+        directory_kernel.Refusal] {
+        fleet_tx(mut tx, e)
+    }) ?=> |_| string.from("harness: store.run failed")
+    let Committed(take done) = take outcome else {
+        return Error(string.from("harness: the Directory refused a transition"))
+    }
+    let mut d = take done
+    let reply = replace(mut d.value, FleetReply(acts: list.new(), busy: false))
+    w.fleet_busy = reply.busy
+    route(mut w, reply.acts)
+    Ok(())
+}
+
+/// An order reaches fank-fcd, and its answer starts back to the Directory. A create makes the
+/// VM unless the id is known; a destroy ends it and leaves a tombstone, whether or not it was
+/// ever made.
+fn fcd(mut w: World, order: directory_kernel.Act) {
+    match order {
+        HostCreate(_, key, _, vm) => {
+            let p = iface.PackRef(run: key.run, pack: key.pack, gen: key.gen)
+            let gone = match vm_of(w, p) {
+                Some(i) => w.vms[i].tomb,
+                None => {
+                    list.push(mut w.vms, Vm(pack: pk(p), alive: w.now < vm.deadline_ms, left: false,
+                        tomb: false, deadline: vm.deadline_ms))
+                    false
+                },
+            }
+            if gone {
+                list.push(mut w.wires, Heard(HostRefused(key, "gone")))
+            } else {
+                list.push(mut w.wires, Heard(HostUp(key)))
+            }
+        },
+        HostDestroy(_, key, _) => {
+            let p = iface.PackRef(run: key.run, pack: key.pack, gen: key.gen)
+            match vm_of(w, p) {
                 Some(i) => {
                     if w.vms[i].alive {
-                        list.push(mut w.wires, SlotBack(pk(req.pack), 0))
-                    } else {
-                        list.push(mut w.wires, SlotBack(pk(req.pack), 1))
+                        w.tally.ordered += 1
                     }
+                    let left = w.vms[i].left
+                    set_vm(mut w, i, false, left, true)
                 },
-                None => {
-                    list.push(mut w.vms, Vm(pack: pk(req.pack), alive: true, left: false))
-                    // One demand in ten finds no capacity and waits until it is released.
-                    if std.rand.below(mut w.rng, 10) == 0 {
-                        list.push(mut w.wires, SlotBack(pk(req.pack), 2))
-                    } else {
-                        list.push(mut w.wires, SlotBack(pk(req.pack), 0))
-                    }
-                },
+                None => list.push(mut w.vms, Vm(pack: pk(p), alive: false, left: false, tomb: true,
+                    deadline: 0)),
             }
-        },
-        Release(p, _) => {
-            list.push(mut w.wires, SlotBack(pk(p), 1))
+            list.push(mut w.wires, Heard(HostDestroyed(key)))
         },
         _ => {},
     }
 }
 
-fn call_of(x: Wire) -> Call {
-    match x {
-        FetchBack(run, hex, based) => {
-            if shape_of(hex) == 4 {
-                return Answer(run, Missing(string.from("no pipeline")))
-            }
-            let base: Option[plan.Plan] = if based {
-                Some(plan_of(0))
-            } else {
-                None
-            }
-            Answer(run, Planned(repo_kernel.Evaluated(sha: option.unwrap(plan.sha(hex)),
-                author_email: string.from("a@example.com"), oids: list.new(), head: plan_of(
-                shape_of(hex)), base: take base)))
-        },
-        SlotBack(p, kind) => {
-            let ev: iface.SlotEvent = match kind {
-                0 => Up(string.from("vm")),
-                1 => Destroyed,
-                _ => Waiting(Capacity(string.from("full"))),
-            }
-            SlotSays(pk(p), take ev)
-        },
+/// What the git read of `hex` answers the Repo Place.
+fn fetched(run: u64, hex: String, based: bool) -> Call {
+    if shape_of(hex) == 4 {
+        return Answer(run, Missing(string.from("no pipeline")))
     }
-}
-
-fn shape_note(x: Wire) -> Option[(u64, u64)] {
-    match x {
-        FetchBack(run, hex, _) => Some((run, shape_of(hex))),
-        _ => None,
+    let base: Option[plan.Plan] = if based {
+        Some(plan_of(0))
+    } else {
+        None
     }
+    Answer(run, Planned(repo_kernel.Evaluated(sha: option.unwrap(plan.sha(hex)),
+        author_email: string.from("a@example.com"), oids: list.new(), head: plan_of(shape_of(hex)),
+        base: take base)))
 }
 
 fn note_shape(mut w: World, run: u64, shape: u64) {
@@ -732,7 +874,6 @@ fn shape_for(w: World, run: u64) -> u64 {
 }
 
 // ---- Laws checked as the schedule runs ----------------------------------------------------------
-
 fn terminal(s: repo_kernel.StepState) -> bool {
     match s {
         Done(_) => true,
@@ -769,7 +910,7 @@ pub fn check(w: World) -> Result[(), String] {
             at = a.1
             live = 0
         }
-        if running(a.3.state) {
+        if running(a.3 .state) {
             live += 1
             if live > 1 {
                 return Error(fault("one_live_attempt", "two attempts are started", run, at))
@@ -796,8 +937,8 @@ pub fn check(w: World) -> Result[(), String] {
     for i in 0u64 .. list.len(rows.timings) {
         let t = view rows.timings[i]
         if t.row.flaky && marks[i] == 0 {
-            return Error(day_fault("an attempt is marked flaky with no later pass",
-                t.finished_ms / DAY, t.name))
+            return Error(day_fault("an attempt is marked flaky with no later pass", t.finished_ms /
+                DAY, t.name))
         }
         if !t.row.flaky && marks[i] == 1 {
             return Error(day_fault("a failed attempt is not marked flaky after a pass in its run",
@@ -845,7 +986,7 @@ fn check_lost(w: World) -> Result[(), String] {
         let mut row: u64 = 0
         for a in rows.attempts {
             if a.0 == s.0 && a.1 == s.1 && a.2 >= from {
-                let lost = match a.3.state {
+                let lost = match a.3 .state {
                     Lost(_) => true,
                     _ => false,
                 }
@@ -858,12 +999,12 @@ fn check_lost(w: World) -> Result[(), String] {
                     return Error(fault("waits_have_causes", "a lost step was retried a third time",
                         s.0, s.1))
                 }
-                let failed = match s.2.state {
+                let failed = match s.2 .state {
                     Failed(_) => true,
                     _ => false,
                 }
-                if a.2 == s.2.attempt && lost && failed && retried_alone(w, s.0, s.1, a.3) && row
-                    < 3 {
+                if a.2 == s.2 .attempt && lost && failed && retried_alone(w, s.0, s.1, a.3) && row <
+                    3 {
                     return Error(fault("waits_have_causes",
                         "a lost step failed with automatic retries left", s.0, s.1))
                 }
@@ -878,9 +1019,9 @@ fn family(runs: List[(u64, repo_kernel.RunRow)], run: u64) -> u64 {
     for r in runs {
         if r.0 == run {
             for o in runs {
-                let same = match (r.1.sha, o.1.sha, r.1.plan, o.1.plan) {
-                    (Some(a), Some(b), Some(p), Some(q)) => plan.sha_hex(a) == plan.sha_hex(b)
-                        && p.sha256 == q.sha256,
+                let same = match (r.1 .sha, o.1 .sha, r.1 .plan, o.1 .plan) {
+                    (Some(a), Some(b), Some(p), Some(q)) => plan.sha_hex(a) == plan.sha_hex(b) &&
+                        p.sha256 == q.sha256,
                     _ => false,
                 }
                 if same {
@@ -927,8 +1068,8 @@ fn flaky_marks(w: World) -> List[u8] {
                     Pass => true,
                     _ => false,
                 }
-                if passed && !p.row.cached && p.step == t.step && fam[j] == fam[i] && ended[j]
-                    > ended[i] {
+                if passed && !p.row.cached && p.step == t.step && fam[j] == fam[i] && ended[j] >
+                    ended[i] {
                     if p.run == t.run {
                         mark = 1
                     } else if mark == 0 {
@@ -969,8 +1110,8 @@ fn naive_rank(values: List[u64], p: u64) -> u64 {
 /// finished on a day, then sort and index. Flakiness is the oracle's (`marks`), not the row's.
 fn naive_daily(timings: List[Timed], marks: List[u8], day: u64, name: String) ->
     repo_kernel.DailyRow {
-    let mut out = repo_kernel.DailyRow(runs: 0, pass: 0, fail: 0, cancelled: 0, cached: 0,
-        flaky: 0, p50_ms: 0, p95_ms: 0, queue_p95_ms: 0)
+    let mut out = repo_kernel.DailyRow(runs: 0, pass: 0, fail: 0, cancelled: 0, cached: 0, flaky: 0,
+        p50_ms: 0, p95_ms: 0, queue_p95_ms: 0)
     let mut execs: List[u64] = list.new()
     let mut queues: List[u64] = list.new()
     for i in 0u64 .. list.len(timings) {
@@ -1015,9 +1156,9 @@ fn naive_daily(timings: List[Timed], marks: List[u8], day: u64, name: String) ->
 }
 
 fn same_daily(a: repo_kernel.DailyRow, b: repo_kernel.DailyRow) -> bool {
-    a.runs == b.runs && a.pass == b.pass && a.fail == b.fail && a.cancelled == b.cancelled
-        && a.cached == b.cached && a.flaky == b.flaky && a.p50_ms == b.p50_ms && a.p95_ms
-        == b.p95_ms && a.queue_p95_ms == b.queue_p95_ms
+    a.runs == b.runs && a.pass == b.pass && a.fail == b.fail && a.cancelled == b.cancelled &&
+        a.cached == b.cached && a.flaky == b.flaky && a.p50_ms == b.p50_ms && a.p95_ms ==
+        b.p95_ms && a.queue_p95_ms == b.queue_p95_ms
 }
 
 /// The laws about a `start` the guest was just answered, against the models' own records.
@@ -1048,16 +1189,16 @@ fn check_start(mut w: World, at: iface.StepRef) -> Result[(), String] {
     let mut pr: Option[u32] = None
     for r in w.last.rows.runs {
         if r.0 == at.run {
-            pr = r.1.pr
+            pr = r.1 .pr
         }
     }
     if let Some(n) = pr {
         for r in w.last.rows.runs {
-            let same = match r.1.pr {
+            let same = match r.1 .pr {
                 Some(m) => m == n,
                 None => false,
             }
-            if same && r.0 > at.run && r.1.admitted_ms != 0 {
+            if same && r.0 > at.run && r.1 .admitted_ms != 0 {
                 return Error(fault("supersede_stops", "started after a newer run was admitted",
                     at.run, at.step))
             }
@@ -1069,7 +1210,7 @@ fn check_start(mut w: World, at: iface.StepRef) -> Result[(), String] {
 fn run_state(w: World, run: u64) -> Option[repo_kernel.RunState] {
     for r in w.last.rows.runs {
         if r.0 == run {
-            let s: repo_kernel.RunState = clone(r.1.state)
+            let s: repo_kernel.RunState = clone(r.1 .state)
             return Some(take s)
         }
     }
@@ -1080,7 +1221,7 @@ fn run_state(w: World, run: u64) -> Option[repo_kernel.RunState] {
 pub fn final_check(mut w: World) -> Result[(), String] {
     // supersede_stops: every VM of a superseded run is destroyed in the model.
     for r in w.last.rows.runs {
-        let over = match r.1.state {
+        let over = match r.1 .state {
             Superseded(_) => true,
             _ => false,
         }
@@ -1094,20 +1235,37 @@ pub fn final_check(mut w: World) -> Result[(), String] {
             }
         }
     }
+    // no_vm_outlives_its_pack: nothing is left to run, so every VM fank-fcd made is gone, and
+    // each went on the Directory's order or the schedule's kill, never at its kill deadline.
+    for v in w.vms {
+        if v.alive {
+            return Error(fault("no_vm_outlives_its_pack", "a VM still runs at quiescence",
+                v.pack.run, v.pack.pack))
+        }
+    }
+    if w.overran > 0 {
+        let mut m = string.from("no_vm_outlives_its_pack: VMs that ran until their kill deadline: ")
+        string.push_u64(mut m, w.overran)
+        return Error(take m)
+    }
+    if w.fleet_busy {
+        return Error(string.from(
+            "no_vm_outlives_its_pack: the Directory holds a slot or a message it never ends"))
+    }
     // waits_have_causes: every step that has not ended waits for something still true.
     for r in w.last.rows.runs {
-        let live = repo_kernel.run_live(r.1.state)
-        let fetching = match r.1.state {
+        let live = repo_kernel.run_live(r.1 .state)
+        let fetching = match r.1 .state {
             Evaluating => true,
             _ => false,
         }
         if fetching {
             return Error(fault("waits_have_causes", "a run is still evaluating", r.0, 0))
         }
-        if !live && !r.1.settled {
+        if !live && !r.1 .settled {
             return Error(fault("waits_have_causes", "an ended run never settled", r.0, 0))
         }
-        let turned_away = match r.1.state {
+        let turned_away = match r.1 .state {
             Refused(_) => true,
             _ => false,
         }
@@ -1116,23 +1274,23 @@ pub fn final_check(mut w: World) -> Result[(), String] {
         }
         let mut waiting: u64 = 0
         for s in w.last.rows.steps {
-            if s.0 == r.0 && !terminal(s.2.state) {
+            if s.0 == r.0 && !terminal(s.2 .state) {
                 waiting += 1
                 if !live {
                     return Error(fault("waits_have_causes", "an ended run has an open step", s.0,
                         s.1))
                 }
-                let parked = match s.2.state {
+                let parked = match s.2 .state {
                     Undecided(_) => true,
                     _ => false,
                 }
                 if !parked {
-                    wait_cause(w, s.0, s.1, s.2.attempt)?
+                    wait_cause(w, s.0, s.1, s.2 .attempt)?
                 }
                 w.tally.waits += 1
             }
         }
-        let going = match r.1.state {
+        let going = match r.1 .state {
             Admitted => true,
             Running => true,
             _ => false,
@@ -1164,17 +1322,17 @@ pub fn final_check(mut w: World) -> Result[(), String] {
     // How often the retry allowance was spent, and how often a person's new attempt was lost.
     for s in w.last.rows.steps {
         let from = fresh_of(w, s.0, s.1)
-        let failed = match s.2.state {
+        let failed = match s.2 .state {
             Failed(_) => true,
             _ => false,
         }
         for a in w.last.rows.attempts {
-            let lost = match a.3.state {
+            let lost = match a.3 .state {
                 Lost(_) => true,
                 _ => false,
             }
             if a.0 == s.0 && a.1 == s.1 && lost && retried_alone(w, s.0, s.1, a.3) {
-                if a.2 == s.2.attempt && failed {
+                if a.2 == s.2 .attempt && failed {
                     w.tally.lost_out += 1
                 }
                 if a.2 == from && from > 0 {
@@ -1189,7 +1347,7 @@ pub fn final_check(mut w: World) -> Result[(), String] {
 fn wait_cause(w: World, run: u64, at: u32, attempt: u32) -> Result[(), String] {
     for a in w.last.rows.attempts {
         if a.0 == run && a.1 == at && a.2 == attempt {
-            let Queued(why) = a.3.state else {
+            let Queued(why) = a.3 .state else {
                 return Error(fault("waits_have_causes", "an open step is not queued", run, at))
             }
             match why {
@@ -1205,7 +1363,7 @@ fn wait_cause(w: World, run: u64, at: u32, attempt: u32) -> Result[(), String] {
                 },
                 Dependency(d) => {
                     for s in w.last.rows.steps {
-                        if s.0 == run && s.1 == d && terminal(s.2.state) {
+                        if s.0 == run && s.1 == d && terminal(s.2 .state) {
                             return Error(fault("waits_have_causes", "waits on an ended step", run,
                                 at))
                         }
@@ -1231,21 +1389,90 @@ fn wait_cause(w: World, run: u64, at: u32, attempt: u32) -> Result[(), String] {
 }
 
 // ---- Turns --------------------------------------------------------------------------------------
-
 fn send_event(mut db: store.Db, mut w: World, i: u64, first: bool) -> Result[(), String] waits {
     if w.sent[i].kind == 6 {
         return send_rerun(mut db, mut w, i)
     }
     let ev = event_of(w.sent[i], w.now)
-    let starts = w.sent[i].kind != 3
-    must(mut db, mut w, Deliver(take ev), "an event was refused")?
-    if first && starts {
-        w.expected_runs += 1
+    if w.sent[i].kind < 4 {
+        // A webhook delivery goes to the Directory, which forwards it.
+        let mut raw: Bytes = list.new()
+        list.put_word_be(mut raw, w.sent[i].id)
+        let kind: String = if w.sent[i].kind == 0 {
+            "push"
+        } else {
+            "pull_request"
+        }
+        return fleet(mut w, Hooked(directory_kernel.Hook(repo: REPO, id: take raw, kind: kind,
+            event: Some(take ev))))
     }
-    if !first {
+    must(mut db, mut w, Deliver(take ev), "an event was refused")?
+    if first {
+        w.expected_runs += 1
+    } else {
         w.tally.replayed += 1
     }
     Ok(())
+}
+
+/// A webhook delivery the Directory forwarded reaches the Repo Place. The first arrival of a
+/// delivery that is not a closed pull request starts its one run.
+fn forwarded(mut db: store.Db, mut w: World, ev: iface.ForgeEvent) -> Result[(), String] waits {
+    let mut id: u64 = 0
+    match ev.key {
+        Delivery(raw) => {
+            for b in raw {
+                id = id << 8 | int.widen(b)
+            }
+        },
+        _ => {
+            return Error(string.from("harness: the Directory forwarded an event no forge sent"))
+        },
+    }
+    let i = id - 1
+    let again = w.sent[i].took
+    let starts = w.sent[i].kind != 3
+    let event: iface.ForgeEvent = clone(ev)
+    must(mut db, mut w, Deliver(take event), "an event was refused")?
+    if again {
+        w.tally.replayed += 1
+        return Ok(())
+    }
+    if starts {
+        w.expected_runs += 1
+    }
+    let seen = Sent(id: id, kind: w.sent[i].kind, pr: w.sent[i].pr, run: 0, took: true)
+    let _ = list.set(mut w.sent, i, take seen)
+    Ok(())
+}
+
+/// A Directory outbox message reaches the Repo Place, as the Directory's worker carries it.
+fn told(mut db: store.Db, mut w: World, item: directory_kernel.OutItem) -> Result[(),
+    String] waits {
+    match item {
+        SlotEvent(p, _, ev) => {
+            if let Waiting(Capacity(_)) = ev {
+                w.tally.crowded += 1
+            }
+            // effectful_fence: the Repo Place restarts an effectful step on the Directory's
+            // word that the pack is destroyed, so that word needs fank-fcd's own record.
+            if let Destroyed = ev {
+                if let Some(v) = vm_of(w, p) {
+                    if w.vms[v].alive {
+                        return Error(fault("effectful_fence",
+                            "the Directory said destroyed while fank-fcd runs the VM", p.run,
+                            p.pack))
+                    }
+                }
+            }
+            let said: iface.SlotEvent = clone(ev)
+            must(mut db, mut w, SlotSays(pk(p), take said), "a slot event was refused")
+        },
+        Member(who, email, grant, version) => must(mut db, mut w, Join(clone(who), clone(email),
+            clone(grant), version), "a member row was refused"),
+        Ingest(ev) => forwarded(mut db, mut w, ev),
+        Tick(_, _) => Error(string.from("harness: a schedule tick no plan asked for")),
+    }
 }
 
 /// Rerun all, under its key. The kernel may refuse it (the run has not ended, or is the past of
@@ -1276,10 +1503,10 @@ fn send_rerun(mut db: store.Db, mut w: World, i: u64) -> Result[(), String] wait
 fn ended_run(mut w: World, failed: bool) -> Option[u64] {
     let mut over: List[u64] = list.new()
     for r in w.last.rows.runs {
-        if !repo_kernel.run_live(r.1.state) {
+        if !repo_kernel.run_live(r.1 .state) {
             let mut fits = !failed
             for s in w.last.rows.steps {
-                let passed = match s.2.state {
+                let passed = match s.2 .state {
                     Done(Code(c)) => c == 0,
                     Cached(_, _) => true,
                     _ => false,
@@ -1302,9 +1529,9 @@ fn ended_run(mut w: World, failed: bool) -> Option[u64] {
 /// An ended run one of whose attempts is still on a VM.
 fn stopping_run(w: World) -> Option[u64] {
     for r in w.last.rows.runs {
-        if !repo_kernel.run_live(r.1.state) {
+        if !repo_kernel.run_live(r.1 .state) {
             for a in w.last.rows.attempts {
-                if a.0 == r.0 && running(a.3.state) {
+                if a.0 == r.0 && running(a.3 .state) {
                     return Some(r.0)
                 }
             }
@@ -1332,7 +1559,7 @@ fn rerun(mut db: store.Db, mut w: World) -> Result[(), String] waits {
     let any = ended_run(mut w, op < 2)
     // Rerun failed is aimed, when it can be, at a run that has ended and is still stopping.
     let aimed = match stopping_run(w) {
-        Some(r) => if op == 0 {
+        Some(r) => if op < 2 {
             Some(r)
         } else {
             any
@@ -1350,7 +1577,7 @@ fn rerun(mut db: store.Db, mut w: World) -> Result[(), String] waits {
     // The model's own reading of "still stopping": an attempt of the run is on a VM.
     let mut stopping = false
     for a in w.last.rows.attempts {
-        if a.0 == run && running(a.3.state) {
+        if a.0 == run && running(a.3 .state) {
             stopping = true
         }
     }
@@ -1366,7 +1593,7 @@ fn rerun(mut db: store.Db, mut w: World) -> Result[(), String] waits {
     // waits_have_causes: an accepted rerun failed leaves every step passed or about to run. A
     // step still being stopped would end cancelled again with the rerun already spent.
     for s in w.last.rows.steps {
-        let fine = match s.2.state {
+        let fine = match s.2 .state {
             Done(Code(c)) => c == 0,
             Cached(_, _) => true,
             Blocked(_) => true,
@@ -1387,7 +1614,7 @@ fn current(w: World, run: u64) -> List[(u32, u32)] {
     let mut out: List[(u32, u32)] = list.new()
     for s in w.last.rows.steps {
         if s.0 == run {
-            list.push(mut out, (s.1, s.2.attempt))
+            list.push(mut out, (s.1, s.2 .attempt))
         }
     }
     take out
@@ -1446,33 +1673,43 @@ fn pump(mut db: store.Db, mut w: World) -> Result[(), String] waits {
         return must(mut db, mut w, Ack(seq), "an acknowledgement was refused")
     }
     let e: iface.Effect = clone(w.last.rows.outbox[0].1)
-    deliver(mut w, e)
+    fleet(mut w, Handle(take e))?
     w.applied = Some(seq)
     Ok(())
 }
 
+/// One thing in flight arrives. With `keep` it stays in flight and arrives again.
 fn callback(mut db: store.Db, mut w: World, i: u64, keep: bool) -> Result[(), String] waits {
     let n = list.len(w.wires)
-    if let Some(seen) = shape_note(w.wires[i]) {
-        note_shape(mut w, seen.0, seen.1)
-    }
-    let call = call_of(w.wires[i])
-    let ended: Option[u64] = match w.wires[i] {
-        SlotBack(p, kind) => if kind == 1 {
-            vm_of(w, p)
-        } else {
-            None
-        },
-        _ => None,
-    }
-    if let Some(v) = ended {
-        destroy(mut w, v)
-    }
+    let x: Wire = clone(w.wires[i])
     if !keep {
         list.swap(mut w.wires, i, n - 1)
         let _ = list.pop(mut w.wires)
     }
-    must(mut db, mut w, take call, "a callback was refused")
+    match x {
+        FetchBack(run, hex, based) => {
+            note_shape(mut w, run, shape_of(hex))
+            must(mut db, mut w, fetched(run, hex, based), "a callback was refused")
+        },
+        Order(order) => {
+            fcd(mut w, order)
+            Ok(())
+        },
+        Heard(seen) => fleet(mut w, Hear(clone(seen))),
+        Told(id, item) => {
+            told(mut db, mut w, item)?
+            list.push(mut w.wires, Heard(Delivered(id)))
+            Ok(())
+        },
+    }
+}
+
+/// The clock moved: fank-fcd's deadlines pass, hostd reaches the Directory, which ticks, and
+/// the Repo Place ticks.
+fn clock_moved(mut db: store.Db, mut w: World) -> Result[(), String] waits {
+    reap(mut w)
+    fleet(mut w, Beat)?
+    must(mut db, mut w, Wake, "tick aborted")
 }
 
 fn begin_job(mut db: store.Db, mut w: World, v: u64, at: iface.StepRef) -> Result[(),
@@ -1515,13 +1752,13 @@ fn claim(mut db: store.Db, mut w: World, v: u64, every: bool) -> Result[bool, St
 /// The law's own reading of "a non-current `(attempt, lease)`".
 fn is_stale(w: World, at: iface.StepRef, fence: u32) -> bool {
     for s in w.last.rows.steps {
-        if s.0 == at.run && s.1 == at.step && s.2.attempt != at.attempt {
+        if s.0 == at.run && s.1 == at.step && s.2 .attempt != at.attempt {
             return true
         }
     }
     for a in w.last.rows.attempts {
         if a.0 == at.run && a.1 == at.step && a.2 == at.attempt {
-            return a.3.lease != fence
+            return a.3 .lease != fence
         }
     }
     true
@@ -1547,8 +1784,7 @@ fn set_sent(mut w: World, j: u64, stream: u64, n: u64) {
 /// One guest call for a remembered `start`: 0 renew, 1 append, 2 finish. A guest whose VM is
 /// gone, or that already finished, can only be heard late, so its call is made only when the
 /// law says it is stale; then the store must not change.
-fn job_call(mut db: store.Db, mut w: World, j: u64, op: u64, ok: bool) -> Result[(),
-    String] waits {
+fn job_call(mut db: store.Db, mut w: World, j: u64, op: u64, ok: bool) -> Result[(), String] waits {
     let at = sr(w.jobs[j].at)
     let fence = w.jobs[j].fence
     let p = pk(w.vms[w.jobs[j].vm].pack)
@@ -1674,7 +1910,7 @@ fn person(mut db: store.Db, mut w: World) -> Result[(), String] waits {
     if op < 3 {
         let mut found: Option[(u64, u32)] = None
         for s in w.last.rows.steps {
-            let parked = match s.2.state {
+            let parked = match s.2 .state {
                 Undecided(_) => true,
                 _ => false,
             }
@@ -1694,13 +1930,13 @@ fn person(mut db: store.Db, mut w: World) -> Result[(), String] waits {
     if op < 6 {
         let mut found: Option[(u64, u32, u32)] = None
         for s in w.last.rows.steps {
-            let busy = match s.2.state {
+            let busy = match s.2 .state {
                 Active(_) => true,
                 Held(_) => true,
                 _ => false,
             }
             if busy {
-                found = Some((s.0, s.1, s.2.attempt))
+                found = Some((s.0, s.1, s.2 .attempt))
             }
         }
         if let Some(x) = found {
@@ -1733,11 +1969,15 @@ fn turn(mut db: store.Db, mut w: World) -> Result[(), String] waits {
             pump(mut db, mut w)?
         }
     } else if op < 12 {
-        let n = list.len(w.wires)
-        if n > 0 {
-            let i = std.rand.below(mut w.rng, n)
-            let keep = std.rand.below(mut w.rng, 8) == 0
-            callback(mut db, mut w, i, keep)?
+        // A slot event is three hops from fank-fcd to the Repo Place, so a turn moves a few.
+        for _ in 0u64 .. 1 + std.rand.below(mut w.rng, 4) {
+            let n = list.len(w.wires)
+            if n > 0 {
+                let i = std.rand.below(mut w.rng, n)
+                let keep = std.rand.below(mut w.rng, 8) == 0
+                callback(mut db, mut w, i, keep)?
+                check(w)?
+            }
         }
     } else if op < 19 {
         guest_turn(mut db, mut w)?
@@ -1750,7 +1990,7 @@ fn turn(mut db: store.Db, mut w: World) -> Result[(), String] waits {
         } else {
             w.now += 200000
         }
-        must(mut db, mut w, Wake, "tick aborted")?
+        clock_moved(mut db, mut w)?
     } else if op < 24 {
         person(mut db, mut w)?
     } else if op < 25 {
@@ -1759,16 +1999,33 @@ fn turn(mut db: store.Db, mut w: World) -> Result[(), String] waits {
             Some(v) => Some(v),
             None => any,
         }
+        // The VM dies and nobody is told. The Repo Place notices when the lease lapses, which
+        // half the time is the next thing that happens.
         if let Some(v) = pick {
-            let p = pk(w.vms[v].pack)
             destroy(mut w, v)
-            list.push(mut w.wires, SlotBack(take p, 1))
+            if std.rand.below(mut w.rng, 2) == 0 {
+                w.now += 100000
+                clock_moved(mut db, mut w)?
+            }
         }
     } else if op < 27 {
         let _ = drive(mut db, mut w)?
     } else if op < 28 {
-        // A crash: what was handed over but not acknowledged is forgotten and handed over again.
+        // A crash: what was handed over but not acknowledged is forgotten and handed over again,
+        // and half of what the Directory's process had in flight (its answers, its messages to
+        // the Repo Place) is lost with it. Orders wait on the host's queue.
         w.applied = None
+        let flying = replace(mut w.wires, list.new())
+        for x in flying {
+            let volatile = match x {
+                Heard(_) => true,
+                Told(_, _) => true,
+                _ => false,
+            }
+            if !(volatile && std.rand.below(mut w.rng, 2) == 0) {
+                list.push(mut w.wires, clone(x))
+            }
+        }
     } else {
         rerun(mut db, mut w)?
     }
@@ -1787,11 +2044,7 @@ fn drive(mut db: store.Db, mut w: World) -> Result[bool, String] waits {
     while list.len(w.wires) > 0 {
         let last = list.len(w.wires) - 1
         let booted: Option[u64] = match w.wires[last] {
-            SlotBack(p, kind) => if kind == 0 {
-                vm_of(w, p)
-            } else {
-                None
-            },
+            Told(_, SlotEvent(p, _, Up(_))) => vm_of(w, p),
             _ => None,
         }
         callback(mut db, mut w, last, false)?
@@ -1841,15 +2094,29 @@ fn settle_down(mut db: store.Db, mut w: World) -> Result[(), String] waits {
                 if !w.last.open {
                     let leaving = pk(w.vms[v].pack)
                     must(mut db, mut w, Leave(take leaving), "leave aborted")?
-                    let gone = Vm(pack: pk(w.vms[v].pack), alive: true, left: true)
-                    let _ = list.set(mut w.vms, v, take gone)
+                    let tomb = w.vms[v].tomb
+                    set_vm(mut w, v, true, true, tomb)
                     check(w)?
                     moved = true
                 }
             }
         }
         if !moved {
-            match w.last.rows.wake {
+            // The next time either Place has something to do by itself.
+            let mut next: Option[u64] = w.last.rows.wake
+            if w.fleet_busy {
+                if let Some(at) = w.fleet_wake {
+                    next = match next {
+                        Some(sooner) => Some(if at < sooner {
+                            at
+                        } else {
+                            sooner
+                        }),
+                        None => Some(at),
+                    }
+                }
+            }
+            match next {
                 None => {
                     going = false
                 },
@@ -1857,7 +2124,7 @@ fn settle_down(mut db: store.Db, mut w: World) -> Result[(), String] waits {
                     if at > w.now {
                         w.now = at
                     }
-                    must(mut db, mut w, Wake, "tick aborted")?
+                    clock_moved(mut db, mut w)?
                     check(w)?
                 },
             }
@@ -1883,20 +2150,31 @@ fn add(mut total: Tally, t: Tally) {
     total.lost_out += t.lost_out
     total.fresh_lost += t.fresh_lost
     total.flaky_across += t.flaky_across
+    total.ordered += t.ordered
+    total.crowded += t.crowded
 }
 
 /// One schedule: `turns` seeded events, then quiescence, every law checked along the way.
 pub fn schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[Tally, String] waits {
-    let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864, store.default_settings()))
-        ?=> |_| string.from("harness: no memory store")
+    let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864,
+        store.default_settings())) ?=> |_| string.from("harness: no memory store")
     let t = store.bind_declaration(mut db, Migrate, schema) ?=> |_| string.from(
         "harness: schema refused")
+    let mut beside = store.memory(c, r, store.writer_opening(Memory, 67108864,
+        store.default_settings())) ?=> |_| string.from("harness: no memory store")
+    let ft = store.bind_declaration(mut beside, Migrate,
+        directory_kernel.schema) ?=> |_| string.from("harness: schema refused")
     let mut w = World(t: take t, rng: std.rand.new(seed, 54), now: 20000 * DAY - 400000,
         last: empty_reply(), silent: true, aborted: false, vms: list.new(), jobs: list.new(),
         began: list.new(), wires: list.new(), sent: list.new(), shapes: list.new(),
         expected_runs: 0, applied: None, commits: 0, ended: list.new(), fresh: list.new(),
-        tally: empty_tally())
+        tally: empty_tally(), fleet: take beside, ft: take ft, fleet_wake: None, fleet_busy: false,
+        overran: 0)
     must(mut db, mut w, Setup, "setup aborted")?
+    // The repository is added at the Directory, whose first message brings the adder's member
+    // row: nothing the maintainer does later is accepted without it.
+    fleet(mut w, Found)?
+    let _ = drive(mut db, mut w)?
     for _ in 0u64 .. turns {
         turn(mut db, mut w)?
     }
