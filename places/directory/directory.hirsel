@@ -482,7 +482,6 @@ pub type RepoAt: codec + send {
     git_url: String,
     reach: Option[String],
     state: tenants.lifecycle.State,
-    claiming: bool,
     public: bool,
     default_branch: String,
     trusted_refs: List[String]
@@ -497,8 +496,8 @@ fn repo_at(tx: store.Tx, h: Tables, repo: u64, row: directory_kernel.Repo) -> Re
         git_url: string.from(row.git_url), reach: match saved.entry.reach {
         Some(r) => Some(string.from(r.base)),
         None => None
-    }, state: clone(saved.entry.state), claiming: row.claiming, public: row.public,
-        default_branch: string.from(row.default_branch), trusted_refs: clone(row.trusted_refs))))
+    }, state: clone(saved.entry.state), public: row.public, default_branch: string.from(
+        row.default_branch), trusted_refs: clone(row.trusted_refs))))
 }
 
 fn repo_rows(h: Tables) -> store.Table[u64, directory_kernel.Repo] {

@@ -34,6 +34,18 @@ pub const POLL_MS: u64 = 2000
 /// A create is resent with its key for 23 h, then only looked up by label (§4.3).
 pub const RESEND_HORIZON_MS: u64 = 82800000
 
+/// How long a slot's create is resent: the resend horizon, or until its token expires if that
+/// is sooner. A VM made after its token expired could do nothing, and its slot would hold its
+/// place among Boat's 100 for the rest of the horizon (§4.3 Ambiguous).
+fn horizon(slot: Slot, sent_ms: u64) -> u64 {
+    let life = int.saturating_sub(slot.token_exp_ms, sent_ms)
+    if life < RESEND_HORIZON_MS {
+        life
+    } else {
+        RESEND_HORIZON_MS
+    }
+}
+
 /// The longest gap between two sends of one create. The gap starts at `RESEND_MS` and
 /// equals the time the create has been outstanding, up to this.
 pub const RESEND_MAX_MS: u64 = 600000
@@ -123,9 +135,7 @@ pub type Repo: codec + send {
     public: bool,
     default_branch: String,
     trusted_refs: List[String],
-    webhook_secret: Bytes,
-    /// The Directory is claiming this repository's `directory` queue (§1.3 `Idle`).
-    claiming: bool
+    webhook_secret: Bytes
 }
 
 pub type Lease: codec + send {
@@ -1468,11 +1478,12 @@ fn work(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, mut acts: List[A
             },
             None => {
                 let waited = now_ms - sent_ms
+                let last = horizon(slot, sent_ms)
                 let fail_fast = match slot.probe {
                     Some(yes) => yes,
                     None => false,
                 }
-                if waited < RESEND_HORIZON_MS {
+                if waited < last {
                     list.push(mut acts, BoatCreate(key, take name, slot.ttl_ms, fail_fast))
                     if fail_fast {
                         again = PROBE_RESEND_MS
@@ -1484,14 +1495,14 @@ fn work(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, mut acts: List[A
                         }
                     }
                     // The last send's deadline passes before the first lookup.
-                    if waited + again > RESEND_HORIZON_MS {
-                        again = RESEND_HORIZON_MS + 2 * CALL_TIMEOUT_MS - waited
+                    if waited + again > last {
+                        again = last + 2 * CALL_TIMEOUT_MS - waited
                     }
-                } else if waited >= RESEND_HORIZON_MS + 2 * CALL_TIMEOUT_MS {
+                } else if waited >= last + 2 * CALL_TIMEOUT_MS {
                     list.push(mut acts, BoatFind(key, take name))
                     again = RESEND_MAX_MS
                 } else {
-                    again = RESEND_HORIZON_MS + 2 * CALL_TIMEOUT_MS - waited
+                    again = last + 2 * CALL_TIMEOUT_MS - waited
                 }
             },
         },
@@ -2062,8 +2073,7 @@ pub fn repo_add(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoAdd) -> Res
     tenants.directory.alias(mut tx, t.places, input.slug, entry) ?=> tenant
     store.put(mut tx, t.repos, id, Repo(slug: clone(input.slug), git_url: clone(input.git_url),
         public: input.public, default_branch: clone(input.default_branch), trusted_refs: clone(
-        input.trusted_refs), webhook_secret: clone(input.webhook_secret),
-        claiming: false)) ?=> Store
+        input.trusted_refs), webhook_secret: clone(input.webhook_secret))) ?=> Store
     let change = tenants.directory.add(mut tx, t.places, entry, list.new()) ?=> tenant
     let mut acts: List[Act] = list.new()
     child(tx, t, id, change, mut acts)?
@@ -2138,13 +2148,6 @@ pub fn repo_census(tx: store.Tx, t: Tables, _now_ms: u64, children: List[Bytes])
     Ok(take acts)
 }
 
-/// An `ingest` or an observatory action reached the repository: claim its queue again.
-pub fn repo_wake(mut tx: store.Tx, t: Tables, _now_ms: u64, repo: u64) -> Result[(), Refusal] {
-    let mut row = repo_row(tx, t, repo)?
-    row.claiming = true
-    Ok(store.put(mut tx, t.repos, repo, row) ?=> Store)
-}
-
 fn release(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, slot: Slot, mut acts: List[
     Act]) -> Result[(), Refusal] {
     match slot.state {
@@ -2184,9 +2187,7 @@ pub fn repo_remove(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoRef) -> 
     Refusal] {
     require_admin(tx, t, input.by)?
     let repo = input.repo
-    let mut row = repo_row(tx, t, repo)?
-    row.claiming = false
-    store.put(mut tx, t.repos, repo, row) ?=> Store
+    let _ = repo_row(tx, t, repo)?
     let mut acts: List[Act] = list.new()
     let change = tenants.directory.apply(mut tx, t.places, iface.repo_id(repo), Remove) ?=> tenant
     child(tx, t, repo, change, mut acts)?
@@ -2498,11 +2499,6 @@ pub fn effect(mut tx: store.Tx, t: Tables, now_ms: u64, input: EffectItem) -> Re
             replace_crons(mut tx, t, now_ms, repo, crons)?
             list.push(mut acts, Reply(Done))
         },
-        Idle => {
-            row.claiming = false
-            store.put(mut tx, t.repos, repo, row) ?=> Store
-            list.push(mut acts, Reply(Done))
-        },
     }
     finish(mut tx, t, now_ms, mut acts)?
     Ok(take acts)
@@ -2582,11 +2578,18 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
                         } else if list.len(vms) > 1 {
                             settle_charge(mut tx, t, now_ms, key, true)?
                             enter(mut tx, t, now_ms, key, slot, Ambiguous, mut acts)?
-                        } else if now_ms - sent_ms >= RESEND_HORIZON_MS + 2 * CALL_TIMEOUT_MS {
+                        } else if now_ms - sent_ms >= horizon(slot, sent_ms) + 2 * CALL_TIMEOUT_MS {
                             // Nothing was created. The charge stays for its rolling day.
                             settle_charge(mut tx, t, now_ms, key, true)?
                             if slot.released {
                                 enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts)?
+                            } else if now_ms >= slot.token_exp_ms {
+                                // The pack was never released and its token has expired: it
+                                // ends as an `Up` slot does at its token's expiry.
+                                let mut told: Slot = clone(slot)
+                                tell(mut tx, t, now_ms, key, mut told, Stuck("ttl expired"))?
+                                save(mut tx, t, key, Some(clone(slot)), told)?
+                                enter(mut tx, t, now_ms, key, told, Destroyed(now_ms), mut acts)?
                             } else {
                                 let mut again: Slot = clone(slot)
                                 again.unannounced = true

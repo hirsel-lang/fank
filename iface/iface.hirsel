@@ -173,7 +173,6 @@ pub type Cron: codec + send {
 
 pub type Effect: codec + send = Fetch(FetchReq) | Demand(DemandReq) | Release(PackRef,
     ReleaseReason) | Narrow(PackRef, List[String]) | Head(u64, RunSummary) | Schedules(List[Cron])
-    | Idle
 
 pub type OidPath: codec + send {
     path: String,

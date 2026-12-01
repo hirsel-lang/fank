@@ -664,15 +664,6 @@ fn drain(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> R
     Ok(())
 }
 
-fn any_open(tx: store.Tx, t: Tables) -> Result[bool, Refusal] {
-    let mut rows = store.lookup(tx, t.open_runs, Included(1u8), Included(1u8)) ?=> |e| Store(take e)
-    let first = st(store.next_indexed(mut rows))?
-    match first {
-        Some(_) => Ok(true),
-        None => Ok(false),
-    }
-}
-
 /// Writes a run's terminal state, publishes its head and lets the next run of its group go.
 pkg fn end_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow,
     take state: RunState, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
@@ -682,7 +673,7 @@ pkg fn end_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow,
     let group: Option[plan.Group] = clone(row.group)
     st(store.put(mut tx, t.runs, run, take row))?
     head(tx, t, now, run, mut fx)?
-    quiet(mut tx, t, run, mut fx)?
+    quiet(mut tx, t, run)?
     if let Some(g) = group {
         if let Some(holder) = group_holder(tx, t, g.key)? {
             settle(mut tx, t, now, holder, mut fx)?
@@ -691,9 +682,8 @@ pkg fn end_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow,
     Ok(())
 }
 
-/// Marks an ended run settled once none of its attempts is still being stopped or held, and
-/// says `Idle` when that leaves the repository with nothing open.
-fn quiet(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
+/// Marks an ended run settled once none of its attempts is still being stopped or held.
+fn quiet(mut tx: store.Tx, t: Tables, run: u64) -> Result[(), Refusal] {
     let r = need_run(tx, t, run)?
     if run_live(r.state) || r.settled {
         return Ok(())
@@ -710,11 +700,7 @@ fn quiet(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> R
     }
     let mut row: RunRow = clone(r)
     row.settled = true
-    st(store.put(mut tx, t.runs, run, take row))?
-    if !any_open(tx, t)? {
-        list.push(mut fx, Idle)
-    }
-    Ok(())
+    st(store.put(mut tx, t.runs, run, take row))
 }
 
 fn conclude(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.Effect]) -> Result[
@@ -726,7 +712,7 @@ fn conclude(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.
         _ => false,
     }
     if !going {
-        return quiet(mut tx, t, run, mut fx)
+        return quiet(mut tx, t, run)
     }
     let mut end: RunEnd = Success
     let mut i: u32 = 0
