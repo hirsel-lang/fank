@@ -138,9 +138,21 @@ pub type Repo: codec + send {
     webhook_secret: Bytes
 }
 
+/// What a broker serves a slot by (§4.5): the pack's policy until `exp_ms`, and the wrapped
+/// secret of each slot the policy names that has one. The broker unwraps a secret per request
+/// and never holds it in plain form.
 pub type Lease: codec + send {
     policy: iface.BrokerPolicy,
-    exp_ms: u64
+    exp_ms: u64,
+    secrets: List[Sealed]
+}
+
+/// One slot's secret as `secrets` stores it: sealed under the key-encryption key, with the
+/// version it was set at.
+pub type Sealed: codec + send {
+    slot: String,
+    wrapped: Bytes,
+    version: u64
 }
 
 /// A repository member (§6.5). `version` orders every change for the `Repo` mirror; it comes
@@ -789,8 +801,8 @@ fn enter(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, before: Slot,
         },
         Creating(_) => {
             after.token_exp_ms = now_ms + after.ttl_ms
-            store.put(mut tx, t.leases, key, Lease(policy: clone(after.policy),
-                exp_ms: after.token_exp_ms)) ?=> Store
+            let lease = lease_of(tx, t, key.repo, after.policy, after.token_exp_ms)?
+            store.put(mut tx, t.leases, key, lease) ?=> Store
         },
         Up(vm, _) => {
             tell(mut tx, t, now_ms, key, mut after, Up(clone(vm)))?
@@ -2347,6 +2359,32 @@ fn replace_crons(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64, crons: Lis
     Ok(())
 }
 
+/// The lease of a slot of `repo` under `policy`: the wrapped secret of every slot a route or a
+/// `raw` entry names, read from `secrets` when the lease is written. A slot with no secret set
+/// is left out, and the broker refuses its requests `credential`.
+fn lease_of(tx: store.Tx, t: Tables, repo: u64, policy: iface.BrokerPolicy, exp_ms: u64) -> Result[
+    Lease, Refusal] {
+    let mut names: List[String] = list.new()
+    for r in policy.routes {
+        if !list.contains(names, r.slot) {
+            list.push(mut names, clone(r.slot))
+        }
+    }
+    for n in policy.raw {
+        if !list.contains(names, n) {
+            list.push(mut names, clone(n))
+        }
+    }
+    let mut secrets: List[Sealed] = list.new()
+    for n in names {
+        if let Some(row) = store.fetch(tx, t.secrets, (repo, clone(n))) ?=> Store {
+            list.push(mut secrets, Sealed(slot: clone(n), wrapped: clone(row.wrapped),
+                version: row.version))
+        }
+    }
+    Ok(Lease(policy: clone(policy), exp_ms: exp_ms, secrets: take secrets))
+}
+
 fn narrow(policy: iface.BrokerPolicy, gone: List[String]) -> iface.BrokerPolicy {
     let mut out: iface.BrokerPolicy = clone(policy)
     list.retain(mut out.routes, fn(r: iface.SlotRoute) -> bool {
@@ -2483,9 +2521,9 @@ pub fn effect(mut tx: store.Tx, t: Tables, now_ms: u64, input: EffectItem) -> Re
             if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
                 let mut after: Slot = clone(slot)
                 after.policy = narrow(slot.policy, gone)
-                if let Some(lease) = store.fetch(tx, t.leases, key) ?=> Store {
-                    store.put(mut tx, t.leases, key, Lease(policy: clone(after.policy),
-                        exp_ms: lease.exp_ms)) ?=> Store
+                if let Some(held) = store.fetch(tx, t.leases, key) ?=> Store {
+                    let lease = lease_of(tx, t, repo, after.policy, held.exp_ms)?
+                    store.put(mut tx, t.leases, key, lease) ?=> Store
                 }
                 save(mut tx, t, key, Some(clone(slot)), after)?
             }

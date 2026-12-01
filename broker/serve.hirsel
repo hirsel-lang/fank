@@ -1,0 +1,855 @@
+// fank-broker's serving entry (docs/SPEC.md §4.5): TLS on the guest-facing port, one request
+// per connection (the guest's proxy asks every non-`CONNECT` request to close), the `leases`
+// subscription that says which slots are live, and the action each decision of `decide` names.
+//
+// Hirsel gap: `std.http`'s server has no `CONNECT` (501), so the broker reads and writes HTTP/1.1
+// heads on raw TLS halves itself.
+//
+// State. One registry task owns the lease table: the last `leases` answer, and the CAS bytes
+// each live lease has been charged (§4.5 row 4). The feed task holds the broker's wire session
+// to `FleetDirectory` and sends the registry every new answer; a lost session empties the table,
+// so the broker refuses everything rather than serve a lease it can no longer see revoked.
+// Each connection asks the registry for its lease, so a row the Directory deleted is refused
+// from the commit round that deleted it. Secrets stay wrapped in the table and are unwrapped
+// per request.
+/// The longest request head the broker reads: the proxy's 16 KiB plus the token it adds.
+pub const HEAD_LIMIT: u64 = 20_480
+
+const COPY_BYTES: u64 = 65_536
+
+const DIAL_MS: u64 = 10_000
+
+const READ_MS: u64 = 30_000
+
+const OPEN_MS: u64 = 10_000
+
+/// How long the feed waits on one `changed` call.
+const FEED_MS: u64 = 500
+
+// ---- The lease table ------------------------------------------------------------------------
+/// A live lease and the CAS bytes charged to it so far.
+pub type Held: send {
+    lease: directory_kernel.Lease,
+    used: u64
+}
+
+/// What the registry is asked: a new `leases` answer, a lookup, or a CAS charge of `n` bytes
+/// (answered whether it fits the lease's quota, and charged when it does).
+pub type Ask: send = Leases(List[directory.LeaseAt]) | Find(directory_kernel.SlotKey, Sender[Option[
+    Held]]) | Charge(directory_kernel.SlotKey, u64, Sender[bool])
+
+type Row {
+    key: directory_kernel.SlotKey,
+    lease: directory_kernel.Lease,
+    used: u64
+}
+
+/// Owns the lease table until every sender is gone. A lease the newest answer drops is
+/// forgotten with its charge.
+pub fn registry_task(take rx: Receiver[Ask]) waits {
+    let mut rows: List[Row] = list.new()
+    loop {
+        let Ok(take asked) = channel.receive(rx) else {
+            return
+        }
+        match take asked {
+            Leases(take now) => {
+                let mut next: List[Row] = list.new()
+                for at in now {
+                    let mut used = 0u64
+                    for r in rows {
+                        if r.key == at.slot {
+                            used = r.used
+                        }
+                    }
+                    list.push(mut next, Row(key: clone(at.slot), lease: clone(at.lease),
+                        used: used))
+                }
+                rows = take next
+            },
+            Find(key, take reply) => {
+                let mut found: Option[Held] = None
+                for r in rows {
+                    if r.key == key {
+                        found = Some(Held(lease: clone(r.lease), used: r.used))
+                    }
+                }
+                let _ = channel.send(reply, take found)
+            },
+            Charge(key, n, take reply) => {
+                let mut fits = false
+                for i in 0u64 .. list.len(rows) {
+                    if rows[i].key == key {
+                        let quota = rows[i].lease.policy.cas_quota_bytes
+                        if n <= quota && rows[i].used <= quota - n {
+                            rows[i].used += n
+                            fits = true
+                        }
+                    }
+                }
+                let _ = channel.send(reply, fits)
+            },
+        }
+    }
+}
+
+fn find(asks: Sender[Ask], key: directory_kernel.SlotKey) -> Option[Held] waits {
+    let (tx, rx): (Sender[Option[Held]], Receiver[Option[Held]]) = channel.new(1)
+    if let Error(_) = channel.send(asks, Find(key, take tx)) {
+        return None
+    }
+    match channel.receive(rx) {
+        Ok(take h) => take h,
+        Error(_) => None,
+    }
+}
+
+fn charge(asks: Sender[Ask], key: directory_kernel.SlotKey, n: u64) -> bool waits {
+    let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+    if let Error(_) = channel.send(asks, Charge(key, n, take tx)) {
+        return false
+    }
+    match channel.receive(rx) {
+        Ok(fits) => fits,
+        Error(_) => false,
+    }
+}
+
+// ---- The feed -------------------------------------------------------------------------------
+/// The broker's session to `FleetDirectory`: its address and authority, and the `Host` token it
+/// binds with (audience `fleet`, subject the host id; the Directory's own broker uses the
+/// worker's `Directory` token and sees the Boat slots).
+pub type Feed: send {
+    address: Addr,
+    authority: String,
+    credential: String,
+    asks: Sender[Ask],
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks
+}
+
+/// Subscribes to `leases` and sends the registry every answer until the session is lost or the
+/// registry is gone. On the way out it empties the table.
+pub fn feed_task(take f: Feed) waits {
+    let mut held: Bytes = list.new()
+    list.append(mut held, string.as_bytes(f.credential))
+    let source: runner.credential.Credential = Provider(fn() -> Option[Bytes] {
+        Some(clone(held))
+    })
+    let mut name: Bytes = list.new()
+    list.append(mut name, string.as_bytes(f.authority))
+    if let Ok(take made) = runner.client.client_at(f.tasks, runner.client.worker_cost(
+        SocketWithProvider), f.net, f.clock, f.random, directory.entry_keys(), std.wsock.defaults(
+        std.http_origin.native_origin()), f.address, take name, take source, None, OPEN_MS) {
+        let mut c = take made
+        if let Ok(take sub) = runner.client.subscribe(mut c, directory.leases_view(), (), OPEN_MS) {
+            let mut seen = 0u64
+            loop {
+                match runner.client.changed(mut c, sub, seen, FEED_MS) {
+                    Ok(take image) => {
+                        seen = image.version
+                        if let Error(_) = channel.send(f.asks, Leases(clone(image.value))) {
+                            break
+                        }
+                    },
+                    Error(Deadline(_)) => {},
+                    Error(_) => break,
+                }
+            }
+        }
+        runner.client.close(take c)
+    }
+    let _ = channel.send(f.asks, Leases(list.new()))
+}
+
+// ---- One connection -------------------------------------------------------------------------
+/// Opens a tunnel's far side (§4.5 row 1), after the broker has admitted `host:port`.
+pub type Dial = fn(Net, Clock, String, u16) -> Option[Socket] waits
+
+/// The production `Dial`: resolves the name, and connects only when every address it resolves
+/// to is public (`connect_admits`). The broker's `Connect` grant carries the `public` reach too.
+pub fn dial_public(net: Net, clock: Clock, name: String, port: u16) -> Option[Socket] waits {
+    let until = At(clock, host.mono_ns(clock) + DIAL_MS * 1_000_000)
+    let mut found: List[Ip] = list.new()
+    let Ok(n) = host.resolve(net, name, mut found, until) else {
+        return None
+    }
+    list.truncate(mut found, n)
+    if !connect_admits(found) {
+        return None
+    }
+    let Ok(take s) = host.connect(net, Addr(ip: found[0], port: port), until) else {
+        return None
+    }
+    Some(take s)
+}
+
+/// What a connection is served with. `verify_key` is the Directory's Ed25519 public key; `kek`
+/// opens the wrapped slot secrets (`wrap` use); `signer` holds the bucket's SigV4 root (`kdf`)
+/// and its day keys, refreshed per connection so a URL signed after midnight uses the new day.
+pub type Conn: send {
+    verify_key: Bytes,
+    bucket: Bucket,
+    kek: Secret,
+    signer: std.sigv4.Signer,
+    asks: Sender[Ask],
+    dial: Dial,
+    trust: Trust,
+    net: Net,
+    clock: Clock,
+    tasks: Tasks
+}
+
+pub fn share_conn(c: Conn) -> Conn {
+    Conn(verify_key: clone(c.verify_key), bucket: clone(c.bucket), kek: secret.share(c.kek),
+        signer: std.sigv4.share_signer(c.signer), asks: channel.sender(c.asks), dial: c.dial,
+        trust: clone(c.trust), net: c.net, clock: c.clock, tasks: c.tasks)
+}
+
+/// One request as the broker reads it.
+pub type Asked {
+    verb: String,
+    target: String,
+    fields: List[(String, Bytes)],
+    /// Bytes read past the head: the start of a body, or of a tunnel's stream.
+    rest: Bytes
+}
+
+/// Reads one request head. `Error` is the status to answer with.
+pub fn read_head(mut r: ReadHalf, clock: Clock) -> Result[Asked, u16] waits {
+    let mut held: Bytes = list.with_capacity(HEAD_LIMIT)
+    let until = At(clock, host.mono_ns(clock) + READ_MS * 1_000_000)
+    let mut h = std.http1.head()
+    loop {
+        match std.http1.request(held, mut h) {
+            Complete => break,
+            Partial => {},
+            Bad => return Error(400u16),
+            TooLarge => return Error(431u16),
+        }
+        if list.len(held) >= HEAD_LIMIT {
+            return Error(431u16)
+        }
+        match host.recv_bounded(mut r, mut held, HEAD_LIMIT - list.len(held), until) {
+            Ok(0) => return Error(400u16),
+            Ok(_) => {},
+            Error(_) => return Error(400u16),
+        }
+    }
+    let Ok(take verb) = string.from_utf8(clone(list.slice(held, h.method.start,
+        h.method.end))) else {
+        return Error(400u16)
+    }
+    let Ok(take target) = string.from_utf8(clone(list.slice(held, h.target.start,
+        h.target.end))) else {
+        return Error(400u16)
+    }
+    let mut fields: List[(String, Bytes)] = list.new()
+    for i in 0u64 .. h.count {
+        let f = h.fields[i]
+        let Ok(take name) = string.from_utf8(clone(list.slice(held, f.name.start,
+            f.name.end))) else {
+            return Error(400u16)
+        }
+        list.push(mut fields, (take name, clone(list.slice(held, f.value.start, f.value.end))))
+    }
+    Ok(Asked(verb: take verb, target: take target, fields: take fields, rest: clone(list.slice(held,
+        h.end, list.len(held)))))
+}
+
+fn field_of(fields: List[(String, Bytes)], name: String) -> Option[View[Bytes]] in fields {
+    for (n, v) in fields {
+        if string.eq_ignore_case(n, name) {
+            return Some(v)
+        }
+    }
+    None
+}
+
+/// A decimal length field. `None` when absent; `Some(None)` when malformed.
+fn length_of(fields: List[(String, Bytes)], name: String) -> Option[Option[u64]] {
+    let v = field_of(fields, name)?
+    let Some(text) = string.view_utf8(v) else {
+        return Some(None)
+    }
+    match std.int.parse_uint(text, 10) {
+        Ok(n) => Some(Some(n)),
+        Error(_) => Some(None),
+    }
+}
+
+fn reason(code: u16) -> String {
+    match code {
+        200u16 => "OK",
+        302u16 => "Found",
+        307u16 => "Temporary Redirect",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        411u16 => "Length Required",
+        413u16 => "Content Too Large",
+        431u16 => "Request Header Fields Too Large",
+        501u16 => "Not Implemented",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+fn sent_all(mut w: WriteHalf, b: Bytes) -> bool waits {
+    let mut at = 0u64
+    while at < list.len(b) {
+        match host.send_pair(mut w, list.slice(b, at, list.len(b)), list.new(), Never) {
+            Ok(0) => return false,
+            Ok(n) => {
+                at += n
+            },
+            Error(_) => return false,
+        }
+    }
+    true
+}
+
+fn answer(mut w: WriteHalf, code: u16, extra: String, body: String) waits {
+    let size = string.byte_len(body)
+    let text =
+        "HTTP/1.1 \(code) \(reason(code))\r\n\(extra)Content-Length: \(size)\r\nConnection: close\r\n\r\n\(body)"
+    let _ = sent_all(mut w, string.into_bytes(take text))
+}
+
+/// Answers a refusal: `{"refused":"<name>"}` with its status (§4.5).
+pub fn refuse(mut w: WriteHalf, r: Refusal) waits {
+    let extra = match r {
+        LeaseUnknown => "Content-Type: application/json\r\nRetry-After: 1\r\n",
+        _ => "Content-Type: application/json\r\n",
+    }
+    answer(mut w, status(r), extra, "{\"refused\":\"\(refusal_name(r))\"}")
+}
+
+fn redirect(mut w: WriteHalf, code: u16, url: String) waits {
+    answer(mut w, code, "Location: \(url)\r\n", "")
+}
+
+/// Serves one guest connection on its halves (TLS already accepted): one request, then the
+/// connection closes, or a tunnel that lasts until a side closes.
+pub fn serve_conn(take r: ReadHalf, take w: WriteHalf, c: Conn) waits {
+    let mut rd = take r
+    let mut wr = take w
+    let asked = match read_head(mut rd, c.clock) {
+        Ok(take a) => take a,
+        Error(code) => {
+            answer(mut wr, code, "", "")
+            return
+        },
+    }
+    let now = host.wall_ms(c.clock)
+    let mut signer = std.sigv4.share_signer(c.signer)
+    if let Error(_) = std.sigv4.refresh(mut signer, c.clock) {
+        refuse(mut wr, Unsigned)
+        return
+    }
+    let keys = std.sigv4.share_keys(signer)
+    let Ok(take key) = std.jwt.ed25519_key(clone(c.verify_key)) else {
+        refuse(mut wr, Unsigned)
+        return
+    }
+    let Some(text) = pack_token(asked.fields) else {
+        refuse(mut wr, Token)
+        return
+    }
+    let Some(t) = token.verify(take text, key, now) else {
+        refuse(mut wr, Token)
+        return
+    }
+    if let Some(rest) = string.strip_prefix(asked.target, "/blob/") {
+        if asked.verb != "GET" {
+            refuse(mut wr, NoRoute)
+            return
+        }
+        match blob(t, rest) {
+            Ok((repo, hex)) => match presigned(keys, c.bucket, Get, cas_key("\(repo)", OwnRef(""),
+                hex), now, t.expires_ms) {
+                Ok(take url) => redirect(mut wr, 302u16, take url),
+                Error(why) => refuse(mut wr, why),
+            },
+            Error(why) => refuse(mut wr, why),
+        }
+        return
+    }
+    let Some(slot) = slot_of(t) else {
+        refuse(mut wr, Token)
+        return
+    }
+    let Some(held) = find(c.asks, slot) else {
+        refuse(mut wr, LeaseUnknown)
+        return
+    }
+    if held.lease.exp_ms <= now {
+        refuse(mut wr, Expired)
+        return
+    }
+    let declared = if asked.verb == "PUT" && string.starts_with(asked.target, "/cas/") {
+        length_of(asked.fields, "upload-length")
+    } else {
+        length_of(asked.fields, "content-length")
+    }
+    let length = match declared {
+        Some(None) => {
+            refuse(mut wr, BadTarget)
+            return
+        },
+        Some(Some(n)) => Some(n),
+        None => None,
+    }
+    let repo = "\(slot.repo)"
+    match decide(held.lease.policy, c.bucket.dest, asked.verb, asked.target, length, held.used) {
+        Refuse(why) => refuse(mut wr, why),
+        Tunnel(name, port) => {
+            let Some(take far) = (c.dial)(c.net, c.clock, string.from(name), port) else {
+                refuse(mut wr, Unreachable)
+                return
+            }
+            open_tunnel(take rd, take wr, take far, asked.rest, c.tasks)
+        },
+        CasRead(hex) => match presigned(keys, c.bucket, Get, cas_key(repo, read_scope(
+            held.lease.policy), hex), now, held.lease.exp_ms) {
+            Ok(take url) => redirect(mut wr, 307u16, take url),
+            Error(why) => refuse(mut wr, why),
+        },
+        CasWrite(hex, n) => {
+            let at = cas_key(repo, held.lease.policy.cas_write, hex)
+            // Hirsel gap: `std.http_client` cannot send `Expect: 100-continue`, so the agent
+            // sends no body here and declares the length in `Upload-Length` (§4.5 row 4).
+            // The URL is signed before the charge, so a URL that cannot be handed out charges
+            // nothing.
+            match presigned(keys, c.bucket, Put, at, now, held.lease.exp_ms) {
+                Ok(take url) => if charge(c.asks, slot, n) {
+                    redirect(mut wr, 307u16, take url)
+                } else {
+                    refuse(mut wr, Quota)
+                },
+                Error(why) => refuse(mut wr, why),
+            }
+        },
+        Inject(f) => match unwrap_slot(c.kek, held.lease, f) {
+            Ok(take credential) => forward_injected(take rd, take wr, c, f, asked, take credential),
+            Error(why) => refuse(mut wr, why),
+        },
+        // Hirsel gap: `tls.send_secret` is `Denied` on a server half (TLS-9), so the broker
+        // cannot write a `Secret` to the guest; the value would have to leave secret storage.
+        Raw(_) => refuse(mut wr, NotBuilt),
+        // M3 (§4.5 row 6).
+        Oidc(_) => refuse(mut wr, NotBuilt),
+    }
+}
+
+/// The slot secret of an injected route, unwrapped for this request only, narrowed to TLS to the
+/// route's host and redaction at the slot class (`credential_uses`). A slot with no secret, or a
+/// blob this broker's key did not wrap, is `Credential`.
+pub fn unwrap_slot(kek: Secret, lease: directory_kernel.Lease, f: Forward) -> Result[Secret,
+    Refusal] {
+    for s in lease.secrets {
+        if s.slot == f.slot {
+            return match secret.unwrap(kek, s.wrapped, credential_uses(f.host)) {
+                Ok(take got) => Ok(take got),
+                Error(_) => Error(Credential),
+            }
+        }
+    }
+    Error(Credential)
+}
+
+// ---- CONNECT ----------------------------------------------------------------------------------
+fn open_tunnel(take gr: ReadHalf, take gw: WriteHalf, take far: Socket, rest: Bytes,
+    tasks: Tasks) waits {
+    let mut to_guest = take gw
+    if !sent_all(mut to_guest, b"HTTP/1.1 200 Connection Established\r\n\r\n") {
+        return
+    }
+    let (take fr, take fw) = net.split(take far)
+    let mut to_far = take fw
+    if list.len(rest) > 0 && !sent_all(mut to_far, rest) {
+        return
+    }
+    let back = task.spawn(tasks, bytes 131_072, (take fr, take to_guest), pump_task)
+    // Each direction owns its write half, so the far side sees the guest's end of stream.
+    pump_task((take gr, take to_far))
+    let _ = task.join(take back)
+}
+
+fn pump(mut r: ReadHalf, mut w: WriteHalf) waits {
+    let mut buf: Bytes = list.with_capacity(COPY_BYTES)
+    loop {
+        list.truncate(mut buf, 0)
+        match host.recv_bounded(mut r, mut buf, COPY_BYTES, Never) {
+            Ok(0) => return,
+            Ok(_) => if !sent_all(mut w, buf) {
+                return
+            },
+            Error(_) => return,
+        }
+    }
+}
+
+fn pump_task(take job: (ReadHalf, WriteHalf)) waits {
+    let (take r, take w) = take job
+    let mut from = take r
+    let mut to = take w
+    pump(mut from, mut to)
+}
+
+// ---- Injected routes (§4.5 row 2) -------------------------------------------------------------
+fn upstream_error(mut w: WriteHalf) waits {
+    refuse(mut w, Upstream)
+}
+
+/// Forwards one injected request to `https://<f.host><f.target>` with the credential attached,
+/// and streams the response back with every spelling of the credential written `***`. Redirects
+/// are returned, not followed. A redactor error ends the response by closing the connection.
+fn forward_injected(take gr: ReadHalf, take gw: WriteHalf, c: Conn, f: Forward, asked: Asked,
+    take credential: Secret) waits {
+    let mut wr = take gw
+    let mut rd = take gr
+    let mut a = match arm(f, credential) {
+        Ok(take ready) => take ready,
+        Error(why) => {
+            refuse(mut wr, why)
+            return
+        },
+    }
+    if let SigV4(_, _) = f.inject {
+        // Not built: header signing over the sealed key (§4.5 "SigV4(region, service)").
+        refuse(mut wr, NotBuilt)
+        return
+    }
+    let length = match length_of(asked.fields, "content-length") {
+        Some(Some(n)) => n,
+        _ => 0u64,
+    }
+    let deadline = host.mono_ns(c.clock) + READ_MS * 1_000_000
+    let until = At(c.clock, deadline)
+    let mut found: List[Ip] = list.new()
+    let Ok(n) = host.resolve(c.net, f.host, mut found, until) else {
+        upstream_error(mut wr)
+        return
+    }
+    list.truncate(mut found, n)
+    if !connect_admits(found) {
+        upstream_error(mut wr)
+        return
+    }
+    let req = upstream(f, asked.fields, a, Fixed(length))
+    let Ok(take conn) = std.http_client.https(c.net, Addr(ip: found[0], port: 443u16), f.host,
+        f.host, clone(c.trust), c.clock, req, deadline) else {
+        upstream_error(mut wr)
+        return
+    }
+    let mut up = take conn
+    // The body: what was read with the head, then the rest of `length`.
+    let mut left = length
+    let first: Bytes = if list.len(asked.rest) > left {
+        clone(list.slice(asked.rest, 0, left))
+    } else {
+        clone(asked.rest)
+    }
+    left -= list.len(first)
+    if list.len(first) > 0 {
+        if let Error(_) = std.http_client.write(mut up, first) {
+            upstream_error(mut wr)
+            return
+        }
+    }
+    let mut buf: Bytes = list.with_capacity(COPY_BYTES)
+    while left > 0 {
+        list.truncate(mut buf, 0)
+        let want = if left < COPY_BYTES {
+            left
+        } else {
+            COPY_BYTES
+        }
+        match host.recv_bounded(mut rd, mut buf, want, until) {
+            Ok(0) => {
+                upstream_error(mut wr)
+                return
+            },
+            Ok(chunk) => {
+                left -= chunk
+                if let Error(_) = std.http_client.write(mut up, buf) {
+                    upstream_error(mut wr)
+                    return
+                }
+            },
+            Error(_) => {
+                upstream_error(mut wr)
+                return
+            },
+        }
+    }
+    if let Error(_) = std.http_client.finish_request(mut up, SLOT_BODY_MAX) {
+        upstream_error(mut wr)
+        return
+    }
+    // The response head: status and end-to-end fields, each value scrubbed as its own stream.
+    let code = std.http_client.status(std.http_client.head(up))
+    let mut relayed: List[(Bytes, Bytes)] = list.new()
+    std.http_client.relay_fields(up, mut relayed)
+    let mut head: Bytes = list.with_capacity(4096)
+    list.append(mut head, string.as_bytes("HTTP/1.1 \(code) \(reason(code))\r\n"))
+    for (name, value) in relayed {
+        let Ok(take clean) = scrub_text(mut a, value) else {
+            return
+        }
+        list.append(mut head, name)
+        list.append(mut head, b": ")
+        list.append(mut head, clean)
+        list.append(mut head, b"\r\n")
+    }
+    list.append(mut head, b"Connection: close\r\n\r\n")
+    if !sent_all(mut wr, head) {
+        return
+    }
+    // The body, until the upstream ends it; the connection's close ends it for the guest.
+    let mut out: Bytes = list.with_capacity(COPY_BYTES + HOLD_BACK)
+    loop {
+        list.truncate(mut buf, 0)
+        let got = match std.http_client.read(mut up, mut buf) {
+            Ok(count) => count,
+            Error(_) => return,
+        }
+        list.truncate(mut out, 0)
+        if got == 0 {
+            if let Error(_) = scrub_end(mut a, mut out) {
+                return
+            }
+            let _ = sent_all(mut wr, out)
+            return
+        }
+        if let Error(_) = scrub(mut a, buf, mut out) {
+            return
+        }
+        if !sent_all(mut wr, out) {
+            return
+        }
+    }
+}
+
+// ---- TLS and the accept loop -------------------------------------------------------------------
+/// The broker's certificate: DER chain, leaf first, and its key granted `tls_serve`.
+pub type Identity: send {
+    chain: List[Bytes],
+    key: Secret
+}
+
+/// The most guest connections one broker serves at once; one more is closed unanswered.
+pub const CONNS_MAX: u64 = 1024
+
+/// The connection tasks still running. A dropped task handle cancels its task (CONC-8), so the
+/// acceptor keeps each handle until its task has ended.
+pub fn reap(mut live: List[Task[()]]) {
+    let held = replace(mut live, list.new())
+    for take h in held {
+        match task.try_join(take h) {
+            Ok(_) => {},
+            Error(take running) => list.push(mut live, take running),
+        }
+    }
+}
+
+/// Accepts guest connections on `listener` until it fails, each on its own task: TLS, then
+/// `serve_conn`.
+pub fn accept_task(take job: (Listener, Identity, Conn)) waits {
+    let (take held, id, c) = take job
+    let mut listener = take held
+    let mut live: List[Task[()]] = list.new()
+    loop {
+        let Ok((take socket, _)) = host.accept(mut listener, Never) else {
+            return
+        }
+        reap(mut live)
+        if list.len(live) >= CONNS_MAX {
+            continue
+        }
+        let next = (take socket, Identity(chain: clone(id.chain), key: secret.share(id.key)),
+            share_conn(c))
+        list.push(mut live, task.spawn(c.tasks, bytes 4_194_304, take next, tls_task))
+    }
+}
+
+fn tls_task(take job: (Socket, Identity, Conn)) waits {
+    let (take socket, id, c) = take job
+    let until = At(c.clock, host.mono_ns(c.clock) + READ_MS * 1_000_000)
+    let Ok(take hello) = tls.hello(take socket, until) else {
+        return
+    }
+    let Ok((take r, take w, _)) = tls.accept(take hello, id.chain, id.key, list.new(), until) else {
+        return
+    }
+    serve_conn(take r, take w, c)
+}
+
+// ---- Who is asking -----------------------------------------------------------------------------
+/// The slot a pack token names: action `Pack`, audience `r-<repo>.<epoch>`, subject the pack.
+pub fn slot_of(t: token.Token) -> Option[directory_kernel.SlotKey] {
+    let Pack = t.action else {
+        return None
+    }
+    let rest = string.strip_prefix(t.audience, "r-")?
+    let (digits, _) = string.split_once(rest, ".")?
+    let Ok(repo) = std.int.parse_uint(digits, 10) else {
+        return None
+    }
+    let p = iface.subject_pack(t.subject)?
+    Some(directory_kernel.SlotKey(repo: repo, run: p.run, pack: p.pack, gen: p.gen))
+}
+
+/// The audience of a `/blob` token for repository `repo` (§4.5): a `User` token the Directory
+/// mints for a signed-in viewer of the repository, ending with the viewer's session.
+pub fn blob_audience(repo: u64) -> String {
+    "blob/\(repo)"
+}
+
+/// The repository and digest of `GET /blob/<repo>/<hex>` under token `t`.
+pub fn blob(t: token.Token, rest: String) -> Result[(u64, String), Refusal] {
+    let Some((digits, hex)) = string.split_once(rest, "/") else {
+        return Error(BadTarget)
+    }
+    let Ok(repo) = std.int.parse_uint(digits, 10) else {
+        return Error(BadTarget)
+    }
+    if !digest_hex(hex) {
+        return Error(BadTarget)
+    }
+    let User = t.action else {
+        return Error(Token)
+    }
+    if t.audience != blob_audience(repo) {
+        return Error(Token)
+    }
+    Ok((repo, string.from(hex)))
+}
+
+/// Where a CAS read looks: the repository's own prefix when the lease may read any of its own
+/// scopes, the shared prefix when it may read only `Shared`.
+pub fn read_scope(p: iface.BrokerPolicy) -> iface.Scope {
+    for s in p.cas_read {
+        match s {
+            Shared => {},
+            _ => return clone(s),
+        }
+    }
+    Shared
+}
+
+// ---- The program -------------------------------------------------------------------------------
+/// Where `main` reads its settings: a JSON object in the config directory, next to `chain.pem`
+/// (the broker's certificate chain, leaf first) and `host.token` (§4.5 "Start").
+const SETTINGS: String = "broker.json"
+
+const CHAIN: String = "chain.pem"
+
+const HOST_TOKEN: String = "host.token"
+
+const SETTINGS_MAX: u64 = 65_536
+
+const DER_MAX: u64 = 16_384
+
+/// What `broker.json` holds. `directory` is the Directory's wire address (`ip:port`) and
+/// `authority` its TLS name; `verify_key` the hex of its Ed25519 public key; `listen` the guest
+/// port's address; `bucket_*` the CAS bucket (`Bucket`) and its SigV4 `region`.
+pub type Settings {
+    directory: Addr,
+    authority: String,
+    verify_key: Bytes,
+    listen: Addr,
+    bucket: Bucket,
+    aws_region: String
+}
+
+fn read_text(d: Dir, name: String) -> Result[String, String] waits {
+    let mut raw: Bytes = list.with_capacity(SETTINGS_MAX)
+    if let Error(_) = std.file.read(d, mut raw, name) {
+        return Error("fank-broker: cannot read \(name)")
+    }
+    Ok(string.from_utf8(take raw) ?=> |_| "fank-broker: \(name) is not UTF-8")
+}
+
+fn settings_of(json: String) -> Result[Settings, String] {
+    region r {
+        let doc = std.json.parse(r, json) ?=> |_| "fank-broker: broker.json is not JSON"
+        let Obj(members) = doc else {
+            return Error("fank-broker: broker.json is not an object")
+        }
+        let get = scoped fn(name: String) -> Result[String, String] {
+            let Some(found) = std.json.find(members, name) else {
+                return Error("fank-broker: broker.json has no \(name)")
+            }
+            let Str(t) = found else {
+                return Error("fank-broker: \(name) is not text")
+            }
+            Ok(string.from(text.as_string(t)))
+        }
+        let addr = scoped fn(name: String) -> Result[Addr, String] {
+            Ok(std.net.parse_addr(get(name)?) ?=> |_| "fank-broker: \(name) is not ip:port")
+        }
+        let mut key: Bytes = list.new()
+        if !std.hex.decode(mut key, string.as_bytes(get("verify_key")?)) {
+            return Error("fank-broker: verify_key is not hex")
+        }
+        let port_text = get("bucket_port")?
+        let port = std.int.parse_uint(port_text, 10) ?=> |_| "fank-broker: bad bucket_port"
+        if port == 0 || port > 65_535 {
+            return Error("fank-broker: bad bucket_port")
+        }
+        let b = Bucket(origin: get("bucket_origin")?, dest: plan.Dest(host: get("bucket_host")?,
+            port: int.narrow(port)), path: get("bucket_path")?, access_key: get(
+            "bucket_access_key")?, token: get("bucket_token")?)
+        Ok(Settings(directory: addr("directory")?, authority: get("authority")?,
+            verify_key: take key, listen: addr("listen")?, bucket: take b, aws_region: get(
+            "region")?))
+    }
+}
+
+fn chain_of(text: String) -> Result[List[Bytes], String] {
+    let mut r = std.pem.reader(string.into_bytes(string.from(text)))
+    let mut chain: List[Bytes] = list.new()
+    loop {
+        match std.pem.next(mut r, DER_MAX) {
+            Ok(Some(b)) => list.push(mut chain, clone(b.der)),
+            Ok(None) => break,
+            Error(_) => return Error("fank-broker: chain.pem is not PEM"),
+        }
+    }
+    if list.len(chain) == 0 {
+        return Error("fank-broker: chain.pem holds no certificate")
+    }
+    Ok(take chain)
+}
+
+/// fank-broker on one host. `kek` (use `wrap`) opens the wrapped slot secrets, `tls_key` (use
+/// `tls_serve`) is the certificate's key, `bucket_root` (use `kdf`) the bucket's SigV4 secret.
+// Hirsel gap: a wire client's credential is `Bytes` from a `Provider`, not a `Secret`, so the
+// broker's `Host` token is read from a file as plain bytes and never sealed (upstream).
+pub fn main(config: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks, kek: Secret,
+    tls_key: Secret, bucket_root: Secret) -> Result[(), String] waits {
+    let s = settings_of(read_text(config, SETTINGS)?)?
+    let chain = chain_of(read_text(config, CHAIN)?)?
+    let credential = string.from(string.trim_ascii(read_text(config, HOST_TOKEN)?))
+    let signer = std.sigv4.open(clock, secret.share(bucket_root), clone(s.aws_region),
+        "s3") ?=> |_| "fank-broker: the bucket key cannot sign"
+    let (asks, inbox): (Sender[Ask], Receiver[Ask]) = channel.new(64)
+    let registry = task.spawn(tasks, bytes 1_048_576, take inbox, registry_task)
+    let feed = task.spawn(tasks, bytes 4_194_304, Feed(address: s.directory, authority: clone(
+        s.authority), credential: take credential, asks: channel.sender(asks), net: net,
+        clock: clock, random: random, tasks: tasks), feed_task)
+    let (take listener, _) = host.listen(net, s.listen,
+        256u16) ?=> |_| "fank-broker: cannot listen on the guest port"
+    let c = Conn(verify_key: clone(s.verify_key), bucket: clone(s.bucket), kek: secret.share(kek),
+        signer: take signer, asks: take asks, dial: dial_public, trust: System, net: net,
+        clock: clock, tasks: tasks)
+    accept_task((take listener, Identity(chain: take chain, key: secret.share(tls_key)), take c))
+    let _ = task.join(take feed)
+    let _ = task.join(take registry)
+    Error("fank-broker: the guest port closed")
+}

@@ -3,11 +3,18 @@ pkg_v1.Package(
     version: "1.0.0",
     min_hirsel: "0.4.4",
     charge: ChargeV1,
-    sources: [("broker.hirsel", "broker")],
+    sources: [("broker.hirsel", "broker"), ("serve.hirsel", "broker")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../iface", authority: [])),
         ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../plan", authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("token", Path(package: "hirsel.ai/fank/token", major: 1, path: "../token", authority: [
+            Random, Secret])),
+        ("directory_kernel", Path(package: "hirsel.ai/fank/directory_kernel", major: 1,
+            path: "../kernel/directory", authority: [])),
+        ("directory", Path(package: "hirsel.ai/fank/directory", major: 1,
+            path: "../places/directory", authority: [Clock, Dir, Random, Secret, Tasks])),
     ],
     tests: Some(Tests(sources: [("laws.hirsel", "broker")], root_limit: Some(67108864), grants: [
         Clock], runs: [])),

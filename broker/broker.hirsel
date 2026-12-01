@@ -18,7 +18,7 @@ pub type Forward {
 
 /// Why a request is refused, as the `refused` field of the JSON body.
 pub type Refusal = NoRoute | BadTarget | TooLarge | LengthRequired | Quota | Credential | Expired
-    | Unsigned
+    | Unsigned | Token | LeaseUnknown | Unreachable | Upstream | NotBuilt
 
 pub type Decision = Tunnel(String, u16) | Inject(Forward) | CasRead(String) | CasWrite(String, u64)
     | Raw(String) | Oidc(String) | Refuse(Refusal)
@@ -39,6 +39,11 @@ pub fn status(r: Refusal) -> u16 {
         Credential => 502,
         Expired => 403,
         Unsigned => 503,
+        Token => 401,
+        LeaseUnknown => 403,
+        Unreachable => 502,
+        Upstream => 502,
+        NotBuilt => 501,
     }
 }
 
@@ -52,6 +57,11 @@ pub fn refusal_name(r: Refusal) -> String {
         Credential => "credential",
         Expired => "expired",
         Unsigned => "unsigned",
+        Token => "token",
+        LeaseUnknown => "lease_unknown",
+        Unreachable => "unreachable",
+        Upstream => "upstream",
+        NotBuilt => "not_built",
     }
 }
 
@@ -556,7 +566,7 @@ pub fn pack_token(inbound: List[(String, Bytes)]) -> Option[String] {
 }
 
 // ---- Content-addressed store ----------------------------------------------------------------
-fn digest_hex(hex: String) -> bool {
+pub fn digest_hex(hex: String) -> bool {
     if string.byte_len(hex) != 64 {
         return false
     }
@@ -581,7 +591,7 @@ pub fn cas_key(repo: String, scope: iface.Scope, hex: String) -> String {
 /// that serves this bucket only (an account- or bucket-scoped endpoint), because every guest may
 /// tunnel to it; `dest` is that host and port for the CONNECT rule. `path` is the bucket's path
 /// on the origin, `""` when virtual-hosted. `access_key` and `token` belong to the SigV4 keys.
-pub type Bucket {
+pub type Bucket: send {
     origin: String,
     dest: plan.Dest,
     path: String,

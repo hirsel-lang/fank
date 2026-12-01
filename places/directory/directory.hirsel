@@ -519,6 +519,41 @@ pub fn boat_connect(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: 
     settle(mut tx, h, take acts)
 }
 
+/// `fank host put`: a fleet admin enrols a host, or replaces its row (§4.4).
+pub type HostPut: codec + send {
+    id: Bytes,
+    host: directory_kernel.Host
+}
+
+pub fn host_put(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: HostPut) -> Result[(),
+    Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    let acts = directory_kernel.host_put(mut tx, h.k, now, directory_kernel.HostEnrol(by: take by,
+        id: clone(a.id), host: clone(a.host))) ?=> fault
+    settle(mut tx, h, take acts)
+}
+
+/// A repository secret, sealed and wrapped under the key-encryption key before it is sent (§4.5
+/// "Setting a secret"): this Place never holds the value.
+pub type SecretPut: codec + send {
+    repo: u64,
+    name: String,
+    wrapped: Bytes,
+    host: String,
+    inject: plan.Inject
+}
+
+pub fn secret_set(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: SecretPut) -> Result[
+    (), Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    directory_kernel.secret_set(mut tx, h.k, now, directory_kernel.SecretSet(by: take by,
+        repo: a.repo, name: string.from(a.name), wrapped: clone(a.wrapped), host: string.from(
+        a.host), inject: clone(a.inject))) ?=> fault
+    Ok(())
+}
+
 // ---- Reads ------------------------------------------------------------------------------------
 /// A repository as the worker and the CLI need it: its class entry (key epoch, lifecycle state,
 /// the base address its child is reached at) and what it is set to. Only the base crosses the
@@ -831,6 +866,8 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
     runner.transact_recovered(mut r, code.describe(repo_remove), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(member_set), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(boat_connect), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(host_put), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(secret_set), ENTRY_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(repos), repos_slots()?, VIEW_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(leases), leases_slots()?, VIEW_BYTES,
         runner.DEFAULT_STEPS)?
