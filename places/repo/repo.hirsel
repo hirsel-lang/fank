@@ -686,7 +686,7 @@ fn evaluate(g: Grant, _caller: runner.Caller, take job: EvalJob) -> Result[(), C
     }
     let done = Planned(run: job.run, out: plan_out(g, job))
     let mut arg: Bytes = list.new()
-    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[Planned]), done, mut arg) {
+    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[Planned]), mut arg, done) {
         return Error(Capacity(requested: 1u64, available: 0u64))
     }
     let key = runner.client.entry_key(planned_entry())
@@ -1049,8 +1049,12 @@ const BIND_STEPS: u64 = 1048576u64
 
 const ENTRY_BYTES: u64 = 65536u64
 
-/// Room for one `CHUNK_MAX` append or one `LOG_ROWS` page, with its framing.
+/// Room for one `CHUNK_MAX` append, with its framing.
 const WIDE_BYTES: u64 = 1048576u64
+
+/// Room for one `LOG_ROWS` page or one step, with its framing. A session's subscriptions hold
+/// their room in one ledger of at most 1 MiB, so a subscribed view is bounded below that.
+const VIEW_BYTES: u64 = 786432u64
 
 pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.RegisterError] {
     runner.use_trigger_tables(mut r, fn(h: Tables) -> runner.triggers.Tables {
@@ -1096,15 +1100,8 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
     runner.transact_recovered(mut r, code.describe(rerun_all), ENTRY_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(attach), ENTRY_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(revoke), ENTRY_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(step), step_slots()?, WIDE_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(log), log_slots()?, WIDE_BYTES, runner.DEFAULT_STEPS)
-}
-
-/// What `FleetDirectory` seeds a `Repo` Place with at `places.ensure`: the repository it serves
-/// and the Ed25519 public key that verifies every token it admits.
-pub type Seed: codec + send {
-    repo: u64,
-    directory_key: Bytes
+    runner.query_as(mut r, code.describe(step), step_slots()?, VIEW_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(log), log_slots()?, VIEW_BYTES, runner.DEFAULT_STEPS)
 }
 
 /// What the Place is started with: who signs its tokens, its own key, and where it listens.
@@ -1133,7 +1130,7 @@ pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: 
     session.n_pool = 4194304u64
     runner.PlaceConfig(startup: None, backing: take backing, sizes: store.default_settings(),
         selection: take selection, place: code.describe(place), n_place: 16777216u64,
-        on_migrate: None, schema: code.describe(schema), session: session, max_sessions: 64u64,
+        schema: code.describe(schema), session: session, max_sessions: 64u64,
         proxies: list.new(), publisher_bytes: Some(1048576u64), listen: take listen, net: net,
         tasks: tasks, clock: clock, random: random, stop: runner.Stop(lag_ms: 0u64,
         grace_ms: 1000u64), wire: Some(runner.wire(code.describe(bind), BIND_BYTES, BIND_STEPS)),

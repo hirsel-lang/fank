@@ -220,24 +220,67 @@ pkg fn order(link: agent.Link, events: Receiver[agent.In], clock: Clock, id: u64
 pkg type World {
     reach: String,
     fetched: iface.Fetched,
-    ensured: List[directory.Child],
-    removed: List[directory.Child],
+    /// The repository and key epoch of each child ensured, and the seed body it was asked with.
+    ensured: List[(u64, u32, Bytes)],
+    removed: List[(u64, u32)],
+    /// The class keys registered, as `places.list` would answer.
+    registered: List[Bytes],
     /// The remote and the ref of each read.
     read: List[(String, plan.Forge)],
     /// The slot of each VM asked of Boat.
     created: List[directory_kernel.SlotKey]
 }
 
+type ListedKey: codec + send {
+    text: String
+}
+
+type ListedReach: codec + send {
+    place: ListedKey,
+    base: String
+}
+
+/// A `places.Reach` at `base`, as the platform answers one. Only the platform makes a
+/// `PlaceKey`, so the stand-in is its encoding.
+fn reach_at(base: String) -> places.Reach {
+    let mut raw: Bytes = list.new()
+    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[ListedReach]), mut raw,
+        ListedReach(place: ListedKey(text: string.from("place-1")), base: string.from(base)))
+    result.unwrap(std.codec.decode((std.codec.of() : std.codec.Codec[places.Reach]), raw))
+}
+
 fn told(mut world: World, ask: work.Ask) -> work.Told {
     match ask {
-        Ensure(c) => {
-            list.push(mut world.ensured, clone(c))
-            Reached(string.from("place-1"), string.from(world.reach))
+        Child(job) => {
+            let Some((repo_id, epoch)) = iface.repo_child(job.key) else {
+                return Answered(Refused(Denied))
+            }
+            match job.call {
+                Ensure(body) => {
+                    list.push(mut world.ensured, (repo_id, epoch, clone(body)))
+                    let mut have = false
+                    for k in world.registered {
+                        have = have || k == job.key
+                    }
+                    if !have {
+                        list.push(mut world.registered, clone(job.key))
+                    }
+                    Answered(Reached(reach_at(world.reach)))
+                },
+                Remove => {
+                    list.push(mut world.removed, (repo_id, epoch))
+                    let mut kept: List[Bytes] = list.new()
+                    for k in world.registered {
+                        if k != job.key {
+                            list.push(mut kept, clone(k))
+                        }
+                    }
+                    world.registered = take kept
+                    Answered(Removed)
+                },
+            }
         },
-        Forget(c) => {
-            list.push(mut world.removed, clone(c))
-            Forgotten
-        },
+        Census => Listed(clone(world.registered)),
         Read(remote, req) => {
             list.push(mut world.read, (string.from(remote), clone(req.ref_name)))
             Fetched(FetchDone(clone(world.fetched)))

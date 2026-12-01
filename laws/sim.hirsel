@@ -127,9 +127,10 @@ type AddEnv: send {
 fn add_tx(mut tx: store.Tx, e: AddEnv) -> Result[u64, directory_kernel.Refusal] {
     directory_kernel.admin_seed(mut tx, e.t, 0, directory_kernel.AdminName(subject: root(),
         email: "root@example.com"))?
-    directory_kernel.repo_add(mut tx, e.t, 0, directory_kernel.RepoAdd(by: root(),
+    let added = directory_kernel.repo_add(mut tx, e.t, 0, directory_kernel.RepoAdd(by: root(),
         slug: clone(e.slug), git_url: "https://git.example/repo", public: false, default_branch: "main",
-        trusted_refs: list.new(), webhook_secret: list.new()))
+        trusted_refs: list.new(), webhook_secret: list.new()))?
+    Ok(added.0)
 }
 
 fn add_repo(mut db: store.Db, t: directory_kernel.Tables, slug: String) -> u64 waits {
@@ -466,6 +467,7 @@ fn route(mut w: World, mut g: Rng, acts: List[directory_kernel.Act]) {
             Reply(_) => {},
             Fetch(_, _) => {},
             Alert(_, _) => {},
+            Child(_) => {},
             Send(id, out) => {
                 if let SlotEvent(pack, _, ev) = out.item {
                     if let Destroyed = ev {

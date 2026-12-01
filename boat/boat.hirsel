@@ -101,8 +101,7 @@ pkg fn request(p: Provider, method: String, url: String, take headers: List[std.
     let mut response: Bytes = list.new()
     let req = std.http_client.Fetch(method: string.from(method), url: string.from(url),
         headers: take headers, body: take body)
-    let head = std.http_client.fetch_all(std.http_client.handle(p.pool), take req, mut response,
-        std.clock.deadline_after_ms(host.mono_ns(p.clock), deadline_ms)) ?=> Transport
+    let head = std.http_client.fetch_all(std.http_client.handle(p.pool), mut response, take req, std.clock.deadline_after_ms(host.mono_ns(p.clock), deadline_ms)) ?=> Transport
     let status = std.http_client.status(head)
     if status >= 300 && status < 400 {
         return Error(Refused(status, None))

@@ -1,8 +1,9 @@
 // `FleetDirectory` as a Place (docs/SPEC.md §1.1, §3.7): the Directory kernel behind wire
 // entries. A transition's outside work (`directory_kernel.Act`) is written to the `work` queue
 // in the same commit, one item per act; the Directory process's own worker claims it, performs
-// it and reports what came back. A Place class child is created and removed the same way. The
-// Place itself holds no `Net`, `Places` or `Secret`: only the worker does.
+// it and reports what came back. A `Repo` Place class child is ensured and removed the same way:
+// the act is a `tenants@1` job (TEN-4) and its answer is folded by the lifecycle. The Place
+// itself holds no `Net`, `Places` or `Secret`: only the worker does.
 /// The Place's own triggers.
 pub const SELF: u8 = 0u8
 
@@ -62,15 +63,6 @@ fn person(caller: runner.Caller) -> Result[iface.Subject, Fault] {
 }
 
 // ---- Rows -------------------------------------------------------------------------------------
-/// A repository's Place class child: application key `r-<repo>.<epoch>`.
-pub type Child: codec + send {
-    repo: u64,
-    epoch: u32
-}
-
-/// One piece of outside work: a kernel act, or the creation or removal of a Place class child.
-pub type Job: codec + send = Do(directory_kernel.Act) | Ensure(Child) | Forget(Child)
-
 /// The armed wake-up: the `tick` trigger and the instant it runs at.
 pub type Wake: codec + send {
     at_ms: u64,
@@ -82,7 +74,10 @@ pub type Tables: shareable + send {
     q: runner.triggers.Tables,
     /// The queue item of each job that is waiting or claimed, by `job_key`.
     pending: store.Table[Bytes, runner.triggers.Id],
-    wake: store.Cell[Wake]
+    wake: store.Cell[Wake],
+    /// Counts the platform's answers folded into the `Repo` class. The class's rows are
+    /// `tenants@1`'s and no query can cover them, so a query over them covers this instead.
+    answers: store.Cell[u64]
 }
 
 pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
@@ -92,7 +87,9 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
         (std.codec.of() : std.codec.Codec[runner.triggers.Id]))?
     let pending = store.finish(mut d, take pending_decl)?
     let wake = store.declare_cell(mut d, "wake", (std.codec.of() : std.codec.Codec[Wake]))?
-    Ok(Tables(k: take k, q: take q, pending: take pending, wake: take wake))
+    let answers = store.declare_cell(mut d, "class_answers", (std.codec.of() : std.codec.Codec[
+        u64]))?
+    Ok(Tables(k: take k, q: take q, pending: take pending, wake: take wake, answers: take answers))
 }
 
 // ---- The work queue ---------------------------------------------------------------------------
@@ -121,46 +118,44 @@ fn put_slot(mut out: Bytes, tag: u8, k: directory_kernel.SlotKey) {
     list.put_word_be(mut out, gen)
 }
 
-fn put_child(mut out: Bytes, tag: u8, c: Child) {
-    list.push(mut out, tag)
-    list.put_word_be(mut out, c.repo)
-    let epoch: u64 = int.widen(c.epoch)
-    list.put_word_be(mut out, epoch)
-}
-
-/// What makes two jobs the same piece of work: the kernel repeats an act until it hears its
+/// What makes two acts the same piece of work: the kernel repeats an act until it hears its
 /// outcome, and one item per key is enough. `None` for an act that is not queued.
-pub fn job_key(j: Job) -> Option[Bytes] {
+pub fn job_key(j: directory_kernel.Act) -> Option[Bytes] {
     let mut out: Bytes = list.new()
     match j {
-        Do(BoatCreate(k, _, _, _)) => put_slot(mut out, 1u8, k),
-        Do(BoatFind(k, _)) => put_slot(mut out, 2u8, k),
-        Do(BoatDelete(k, _)) => put_slot(mut out, 3u8, k),
-        Do(BoatPoll(k, _, _)) => put_slot(mut out, 4u8, k),
-        Do(BoatLimits) => list.push(mut out, 5u8),
-        Do(HostCreate(_, k, _, _)) => put_slot(mut out, 6u8, k),
-        Do(HostDestroy(_, k, _)) => put_slot(mut out, 7u8, k),
-        Do(Send(id, _)) => {
+        BoatCreate(k, _, _, _) => put_slot(mut out, 1u8, k),
+        BoatFind(k, _) => put_slot(mut out, 2u8, k),
+        BoatDelete(k, _) => put_slot(mut out, 3u8, k),
+        BoatPoll(k, _, _) => put_slot(mut out, 4u8, k),
+        BoatLimits => list.push(mut out, 5u8),
+        HostCreate(_, k, _, _) => put_slot(mut out, 6u8, k),
+        HostDestroy(_, k, _) => put_slot(mut out, 7u8, k),
+        Send(id, _) => {
             list.push(mut out, 8u8)
             list.put_word_be(mut out, id)
         },
-        Do(Alert(k, _)) => put_slot(mut out, 9u8, k),
-        Do(_) => return None,
-        Ensure(c) => put_child(mut out, 10u8, c),
-        Forget(c) => put_child(mut out, 11u8, c),
+        Alert(k, _) => put_slot(mut out, 9u8, k),
+        Child(job) => {
+            list.push(mut out, match job.call {
+                Ensure(_) => 10u8,
+                Remove => 11u8,
+            })
+            list.append(mut out, job.key)
+        },
+        _ => return None,
     }
     Some(take out)
 }
 
-fn queue_of(j: Job) -> Bytes {
+fn queue_of(j: directory_kernel.Act) -> Bytes {
     match j {
-        Do(HostCreate(host, _, _, _)) => host_queue(host),
-        Do(HostDestroy(host, _, _)) => host_queue(host),
+        HostCreate(host, _, _, _) => host_queue(host),
+        HostDestroy(host, _, _) => host_queue(host),
         _ => work_queue(),
     }
 }
 
-fn job_release() -> runner.triggers.Entry[runner.triggers.Released[Job]] {
+fn job_release() -> runner.triggers.Entry[runner.triggers.Released[directory_kernel.Act]] {
     result.unwrap(runner.triggers.transact(code.describe(job_released)))
 }
 
@@ -178,11 +173,11 @@ pub fn entries() -> runner.triggers.Entries {
 
 /// A claim holds a job for a minute, twice the kernel's own call timeout. A job whose claim ran
 /// out is dropped: the kernel repeats the act, and `job_released` queues a child's again.
-fn jobs() -> runner.triggers.Family[Job] {
+fn jobs() -> runner.triggers.Family[directory_kernel.Act] {
     result.unwrap(runner.triggers.family(b"work", 60000u64, 1u64, job_release()))
 }
 
-fn queue_job(mut tx: store.Tx, h: Tables, take j: Job) -> Result[(), Fault] {
+fn queue_job(mut tx: store.Tx, h: Tables, take j: directory_kernel.Act) -> Result[(), Fault] {
     let Some(take key) = job_key(j) else {
         return Ok(())
     }
@@ -217,7 +212,7 @@ fn settle(mut tx: store.Tx, h: Tables, take acts: List[directory_kernel.Act]) ->
             Wake(at_ms) => arm(mut tx, h, at_ms)?,
             Reply(_) => {},
             Fetch(_, _) => {},
-            _ => queue_job(mut tx, h, Do(clone(a)))?,
+            _ => queue_job(mut tx, h, clone(a))?,
         }
     }
     Ok(())
@@ -235,7 +230,8 @@ fn tick(mut tx: store.Tx, h: Tables, _author: runner.Caller, take at_ms: u64) ->
     settle(mut tx, h, take acts)
 }
 
-fn forget(mut tx: store.Tx, h: Tables, j: Job, id: runner.triggers.Id) -> Result[(), Fault] {
+fn forget(mut tx: store.Tx, h: Tables, j: directory_kernel.Act, id: runner.triggers.Id) -> Result[
+    (), Fault] {
     let Some(take key) = job_key(j) else {
         return Ok(())
     }
@@ -247,31 +243,32 @@ fn forget(mut tx: store.Tx, h: Tables, j: Job, id: runner.triggers.Id) -> Result
     Ok(())
 }
 
-/// Whether the repository still waits for the child `c`.
-fn creating(tx: store.Tx, h: Tables, c: Child) -> Result[bool, Fault] {
-    let Some(row) = store.fetch(tx, h.k.repos, c.repo) ?=> stored else {
+/// Whether a child job that ended with no answer is still wanted (TEN-4): an ensure while its
+/// entry is `Creating` at that epoch, and a removal always.
+fn again(tx: store.Tx, h: Tables, j: directory_kernel.Act) -> Result[bool, Fault] {
+    let key = match j {
+        Child(job) => match job.call {
+            Ensure(_) => (clone(job.key) : Bytes),
+            Remove => return Ok(true),
+        },
+        _ => return Ok(false),
+    }
+    let Some((id, epoch)) = tenants.directory.entry_of(key) else {
         return Ok(false)
     }
-    if row.epoch != c.epoch {
+    let Some(saved) = tenants.directory.row(tx, h.k.places, id) ?=> |_| Stored else {
         return Ok(false)
     }
-    Ok(match row.state {
-        Creating => true,
-        _ => false,
-    })
+    Ok(saved.entry.epoch == epoch && saved.entry.state == (Creating : tenants.lifecycle.State))
 }
 
-/// A job whose claim ran out. The kernel repeats an act by itself. A child's creation is queued
-/// again while its repository still waits for it, and a removal always is.
+/// A job whose claim ran out. The kernel repeats an act by itself; a child job is queued again
+/// while it is still wanted.
 fn job_released(mut tx: store.Tx, h: Tables, _author: runner.Caller,
-    take item: runner.triggers.Released[Job]) -> Result[(), Fault] {
+    take item: runner.triggers.Released[directory_kernel.Act]) -> Result[(), Fault] {
     forget(mut tx, h, item.arg, item.id)?
-    match item.arg {
-        Ensure(c) => if creating(tx, h, c)? {
-            queue_job(mut tx, h, Ensure(clone(c)))?
-        },
-        Forget(c) => queue_job(mut tx, h, Forget(clone(c)))?,
-        Do(_) => {},
+    if again(tx, h, item.arg)? {
+        queue_job(mut tx, h, clone(item.arg))?
     }
     Ok(())
 }
@@ -291,18 +288,20 @@ pub fn jobs_ready(tx: store.Tx, h: Tables, _caller: runner.Caller, take _key: By
 }
 
 pub fn job_claim(mut tx: store.Tx, h: Tables, caller: runner.Caller, take _key: Bytes) -> Result[
-    Option[runner.triggers.Claimed[Job]], Fault] {
+    Option[runner.triggers.Claimed[directory_kernel.Act]], Fault] {
     worker(caller)?
     let handed = runner.triggers.claim(mut tx, h.q, jobs(), work_queue(), caller) ?=> queue
     Ok(take handed)
 }
 
 /// The completion of a claimed job: the job itself, and what the outside call returned. An act
-/// whose call timed out or failed reports no outcome, and the kernel repeats it.
+/// whose call timed out or failed reports no outcome: the kernel repeats it, and a child job is
+/// queued again while it is still wanted. A child job's outcome is the platform's answer, a
+/// refusal included, which ends it (TEN-4).
 pub type Done: codec + send {
     id: runner.triggers.Id,
     fence: u64,
-    job: Job,
+    job: directory_kernel.Act,
     outcome: Option[directory_kernel.Outcome]
 }
 
@@ -313,43 +312,30 @@ pub fn job_done(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Done
     let Done(id: id, fence: fence, job: take job, outcome: take outcome) = take a
     runner.triggers.complete(mut tx, h.q, id, fence, caller) ?=> queue
     forget(mut tx, h, job, id)?
-    // A child that could not be made is tried again.
-    match job {
-        Ensure(c) => if creating(tx, h, c)? {
-            queue_job(mut tx, h, Ensure(clone(c)))?
-        },
-        _ => {},
-    }
     let Some(take seen) = take outcome else {
+        if again(tx, h, job)? {
+            queue_job(mut tx, h, take job)?
+        }
         return Ok(())
+    }
+    if let Child(_) = seen {
+        let n = match store.cell_fetch(tx, h.answers) ?=> stored {
+            Some(n) => n + 1,
+            None => 1,
+        }
+        store.cell_set(mut tx, h.answers, n) ?=> stored
     }
     let acts = directory_kernel.outcome(mut tx, h.k, now, seen) ?=> fault
     settle(mut tx, h, take acts)
 }
 
-/// `places.ensure` answered for a claimed `Ensure`: where the child is reached.
-pub type Activated: codec + send {
-    id: runner.triggers.Id,
-    fence: u64,
-    child: Child,
-    place_key: String,
-    reach: String
-}
-
-/// Completes a claimed `Ensure`. The repository becomes `Active` unless it was removed or added
-/// again meanwhile.
-pub fn activated(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Activated) -> Result[
-    (), Fault] {
+/// The worker's listing of every key registered in the `Repo` class (TEN-5): each wanted child
+/// that is not listed is ensured again, and each listed key no entry wants is removed.
+pub fn census(mut tx: store.Tx, h: Tables, caller: runner.Caller, take children: List[Bytes]) ->
+    Result[(), Fault] {
     worker(caller)?
     let now = store.info(mut tx).at
-    runner.triggers.complete(mut tx, h.q, a.id, a.fence, caller) ?=> queue
-    forget(mut tx, h, Ensure(clone(a.child)), a.id)?
-    if !creating(tx, h, a.child)? {
-        return Ok(())
-    }
-    let acts = directory_kernel.repo_activate(mut tx, h.k, now, directory_kernel.RepoReach(
-        repo: a.child.repo, place_key: string.from(a.place_key), reach: string.from(
-        a.reach))) ?=> fault
+    let acts = directory_kernel.repo_census(tx, h.k, now, children) ?=> fault
     settle(mut tx, h, take acts)
 }
 
@@ -424,36 +410,29 @@ pub type RepoNew: codec + send {
     webhook_secret: Bytes
 }
 
-/// A fleet admin adds a repository: its row is written `Creating`, and the creation of its Place
+/// A fleet admin adds a repository: its entry is written `Creating`, and the ensure of its Place
 /// class child is queued in the same commit (§3.7).
 pub fn repo_add(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: RepoNew) -> Result[u64,
     Fault] {
     let by = person(caller)?
     let now = store.info(mut tx).at
-    let repo = directory_kernel.repo_add(mut tx, h.k, now, directory_kernel.RepoAdd(by: take by,
+    let (repo, acts) = directory_kernel.repo_add(mut tx, h.k, now, directory_kernel.RepoAdd(by: take by,
         slug: string.from(a.slug), git_url: string.from(a.git_url), public: a.public,
         default_branch: string.from(a.default_branch), trusted_refs: clone(a.trusted_refs),
         webhook_secret: clone(a.webhook_secret))) ?=> fault
-    let Some(row) = store.fetch(tx, h.k.repos, repo) ?=> stored else {
-        return Error(Stored)
-    }
-    queue_job(mut tx, h, Ensure(Child(repo: repo, epoch: row.epoch)))?
+    settle(mut tx, h, take acts)?
     Ok(repo)
 }
 
-/// `fank repo remove`: the row becomes `Removed`, every live slot is released, and the removal
+/// `fank repo remove`: the entry becomes `Removed`, every live slot is released, and the removal
 /// of the child is queued. From then on that key answers `Gone` for good.
 pub fn repo_remove(mut tx: store.Tx, h: Tables, caller: runner.Caller, take repo: u64) -> Result[(),
     Fault] {
     let by = person(caller)?
     let now = store.info(mut tx).at
-    let Some(row) = store.fetch(tx, h.k.repos, repo) ?=> stored else {
-        return Error(Unknown("repository"))
-    }
     let acts = directory_kernel.repo_remove(mut tx, h.k, now, directory_kernel.RepoRef(by: take by,
         repo: repo)) ?=> fault
-    settle(mut tx, h, take acts)?
-    queue_job(mut tx, h, Forget(Child(repo: repo, epoch: row.epoch)))
+    settle(mut tx, h, take acts)
 }
 
 pub type MemberChange: codec + send {
@@ -493,42 +472,61 @@ pub fn boat_connect(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: 
 }
 
 // ---- Reads ------------------------------------------------------------------------------------
-/// A repository as the worker and the CLI need it: where its Place is and what it is set to.
+/// A repository as the worker and the CLI need it: its class entry (key epoch, lifecycle state,
+/// the base address its child is reached at) and what it is set to. Only the base crosses the
+/// wire: `places.PlaceKey` is opaque.
 pub type RepoAt: codec + send {
     repo: u64,
     epoch: u32,
     slug: String,
     git_url: String,
     reach: Option[String],
-    state: directory_kernel.RepoState,
+    state: tenants.lifecycle.State,
     claiming: bool,
     public: bool,
     default_branch: String,
     trusted_refs: List[String]
 }
 
-fn repo_at(repo: u64, row: directory_kernel.Repo) -> RepoAt {
-    RepoAt(repo: repo, epoch: row.epoch, slug: string.from(row.slug), git_url: string.from(
-        row.git_url), reach: clone(row.reach), state: clone(row.state), claiming: row.claiming,
-        public: row.public, default_branch: string.from(row.default_branch), trusted_refs: clone(
-        row.trusted_refs))
+fn repo_at(tx: store.Tx, h: Tables, repo: u64, row: directory_kernel.Repo) -> Result[Option[
+    RepoAt], store.Error] {
+    let Ok(Some(saved)) = tenants.directory.row(tx, h.k.places, iface.repo_id(repo)) else {
+        return Ok(None)
+    }
+    Ok(Some(RepoAt(repo: repo, epoch: saved.entry.epoch, slug: string.from(row.slug),
+        git_url: string.from(row.git_url), reach: match saved.entry.reach { Some(r) => Some(string.from(r.base)), None => None }, state: clone(
+        saved.entry.state), claiming: row.claiming, public: row.public,
+        default_branch: string.from(row.default_branch), trusted_refs: clone(row.trusted_refs))))
 }
 
 fn repo_rows(h: Tables) -> store.Table[u64, directory_kernel.Repo] {
     clone(h.k.repos)
 }
 
-fn slug_rows(h: Tables) -> store.Table[String, u64] {
-    clone(h.k.repo_slugs)
+fn answer_cell(h: Tables) -> store.Cell[u64] {
+    clone(h.answers)
 }
 
 fn member_rows(h: Tables) -> store.Table[(u64, String), directory_kernel.MemberRow] {
     clone(h.k.members)
 }
 
+/// What every write to the `Repo` class touches: the repository rows (an entry is added or
+/// removed with its row) and the count of the platform's answers.
+fn class_slots(mut s: runner.Slots[Tables]) -> Result[(), runner.RegisterError] {
+    runner.slot(mut s, "repos", code.describe(repo_rows))?
+    runner.slot_cell(mut s, "answers", code.describe(answer_cell))
+}
+
+fn cover_class(mut covers: runner.CoverSet, h: Tables) -> Result[(), Capacity] {
+    runner.cover(mut covers, "repos", h.k.repos, Unbounded, Unbounded) ?=> no_room
+    runner.cover_cell(mut covers, "answers", h.answers) ?=> no_room
+    Ok(())
+}
+
 fn repos_slots() -> Result[runner.Slots[Tables], runner.RegisterError] {
     let mut s: runner.Slots[Tables] = runner.slots()
-    runner.slot(mut s, "repos", code.describe(repo_rows))?
+    class_slots(mut s)?
     Ok(take s)
 }
 
@@ -546,35 +544,43 @@ pub fn repos(tx: store.Tx, h: Tables, caller: runner.Caller, take _unit: ()) -> 
     }
     let mut rows = store.range(tx, h.k.repos, Unbounded, Unbounded) ?=> no_room
     while let Some((repo, row)) = store.next_in(tx, mut rows) ?=> no_room {
-        list.push(mut out, repo_at(repo, row))
+        if let Some(take at) = repo_at(tx, h, repo, row) ?=> no_room {
+            list.push(mut out, take at)
+        }
     }
-    runner.cover(mut covers, "repos", h.k.repos, Unbounded, Unbounded) ?=> no_room
+    cover_class(mut covers, h)?
     Ok(runner.Answer(value: take out, covers: take covers))
 }
 
 fn lookup_slots() -> Result[runner.Slots[Tables], runner.RegisterError] {
     let mut s: runner.Slots[Tables] = runner.slots()
-    runner.slot(mut s, "slugs", code.describe(slug_rows))?
-    runner.slot(mut s, "repos", code.describe(repo_rows))?
+    class_slots(mut s)?
     runner.slot(mut s, "members", code.describe(member_rows))?
     Ok(take s)
 }
 
-/// The repository a slug names, for `fank run <slug>`: `None` unless the caller is a member of
-/// it or it is public.
+/// The repository a slug names, for `fank run <slug>`: `None` unless it is not `Removed` and
+/// the caller is a member of it or it is public.
 pub fn lookup(tx: store.Tx, h: Tables, caller: runner.Caller, take slug: String) -> Result[
     runner.Answer[Option[RepoAt]], Capacity] {
     let mut covers = runner.covers()
-    runner.cover(mut covers, "slugs", h.k.repo_slugs, Included(string.from(slug)), Included(
-        string.from(slug))) ?=> no_room
-    let Some(repo) = store.fetch(tx, h.k.repo_slugs, string.from(slug)) ?=> no_room else {
+    cover_class(mut covers, h)?
+    let Ok(Some(id)) = tenants.directory.resolve(tx, h.k.places, slug) else {
         return Ok(runner.Answer(value: None, covers: take covers))
     }
-    runner.cover(mut covers, "repos", h.k.repos, Included(repo), Included(repo)) ?=> no_room
+    let Some((repo, _)) = iface.repo_child(tenants.directory.key(id, 0)) else {
+        return Ok(runner.Answer(value: None, covers: take covers))
+    }
     let Some(row) = store.fetch(tx, h.k.repos, repo) ?=> no_room else {
         return Ok(runner.Answer(value: None, covers: take covers))
     }
-    let mut seen = row.public
+    let Some(take at) = repo_at(tx, h, repo, row) ?=> no_room else {
+        return Ok(runner.Answer(value: None, covers: take covers))
+    }
+    if at.state == (Removed : tenants.lifecycle.State) {
+        return Ok(runner.Answer(value: None, covers: take covers))
+    }
+    let mut seen = at.public
     if let Ok(who) = person(caller) {
         runner.cover(mut covers, "members", h.k.members, Included((repo, string.from(who.id))),
             Included((repo, string.from(who.id)))) ?=> no_room
@@ -585,7 +591,7 @@ pub fn lookup(tx: store.Tx, h: Tables, caller: runner.Caller, take slug: String)
     if !seen {
         return Ok(runner.Answer(value: None, covers: take covers))
     }
-    Ok(runner.Answer(value: Some(repo_at(repo, row)), covers: take covers))
+    Ok(runner.Answer(value: Some(take at), covers: take covers))
 }
 
 // ---- What a client names ----------------------------------------------------------------------
@@ -668,8 +674,12 @@ const BIND_STEPS: u64 = 1048576u64
 
 const ENTRY_BYTES: u64 = 65536u64
 
-/// Room for one webhook event, one job or the repository list, with its framing.
+/// Room for one webhook event or one job, with its framing.
 const WIDE_BYTES: u64 = 1048576u64
+
+/// Room for the repository list. A session's subscriptions hold their room in one ledger of at
+/// most 1 MiB, so a subscribed view is bounded below that.
+const VIEW_BYTES: u64 = 786432u64
 
 pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.RegisterError] {
     runner.use_trigger_tables(mut r, fn(h: Tables) -> runner.triggers.Tables {
@@ -681,7 +691,7 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
         runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(job_claim), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(job_done), WIDE_BYTES, runner.DEFAULT_STEPS)?
-    runner.transact_recovered(mut r, code.describe(activated), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(census), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(effect), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(hook), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(admin_seed), ENTRY_BYTES, runner.DEFAULT_STEPS)?
@@ -690,7 +700,7 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
     runner.transact_recovered(mut r, code.describe(repo_remove), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(member_set), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(boat_connect), WIDE_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(repos), repos_slots()?, WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(repos), repos_slots()?, VIEW_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(lookup), lookup_slots()?, ENTRY_BYTES,
         runner.DEFAULT_STEPS)
 }
@@ -717,7 +727,7 @@ pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: 
     session.n_pool = 4194304u64
     runner.PlaceConfig(startup: None, backing: take backing, sizes: store.default_settings(),
         selection: take selection, place: code.describe(place), n_place: 16777216u64,
-        on_migrate: None, schema: code.describe(schema), session: session, max_sessions: 64u64,
+        schema: code.describe(schema), session: session, max_sessions: 64u64,
         proxies: list.new(), publisher_bytes: Some(1048576u64), listen: take listen, net: net,
         tasks: tasks, clock: clock, random: random, stop: runner.Stop(lag_ms: 0u64,
         grace_ms: 1000u64), wire: Some(runner.wire(code.describe(bind), BIND_BYTES, BIND_STEPS)),

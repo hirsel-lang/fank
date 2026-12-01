@@ -8,7 +8,7 @@ pub fn configure(mut tx: store.Tx, t: Tables, cfg: Config) -> Result[(), Refusal
 
 pub fn event_key(k: iface.EventKey) -> Result[Bytes, Refusal] {
     let mut out: Bytes = list.new()
-    std.codec.encode((std.codec.of() : std.codec.Codec[iface.EventKey]), k, mut out) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[iface.EventKey]), mut out, k) ?=> |_| Invalid(
         "event key")
     Ok(take out)
 }
@@ -288,15 +288,15 @@ fn digest_of(b: Bytes) -> plan.Digest {
 /// policy of a step in one run is fixed by its secrets, egress, OIDC audience and cache scope.
 fn pack_key(s: plan.Step) -> Result[plan.Digest, Refusal] {
     let mut b: Bytes = list.new()
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Driver]), s.driver, mut b) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Driver]), mut b, s.driver) ?=> |_| Invalid(
         "driver")
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), s.image, mut b) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), mut b, s.image) ?=> |_| Invalid(
         "image")
-    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.SecretUse]]), s.secrets, mut b)
+    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.SecretUse]]), mut b, s.secrets)
         ?=> |_| Invalid("secrets")
-    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.Dest]]), s.egress, mut b) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.Dest]]), mut b, s.egress) ?=> |_| Invalid(
         "egress")
-    std.codec.encode((std.codec.of() : std.codec.Codec[Option[String]]), s.oidc, mut b) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[Option[String]]), mut b, s.oidc) ?=> |_| Invalid(
         "oidc")
     let shared = match s.cache {
         Some(c) => match c.write {
@@ -305,7 +305,7 @@ fn pack_key(s: plan.Step) -> Result[plan.Digest, Refusal] {
         },
         None => false,
     }
-    std.codec.put_bool(shared, mut b)
+    std.codec.put_bool(mut b, shared)
     Ok(digest_of(b))
 }
 
@@ -314,15 +314,15 @@ fn pack_key(s: plan.Step) -> Result[plan.Digest, Refusal] {
 fn cache_key(cfg: Config, s: plan.Step, inputs: List[String], oids: List[iface.OidPath]) ->
     Result[Option[plan.Digest], Refusal] {
     let mut b: Bytes = list.new()
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), s.image, mut b) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), mut b, s.image) ?=> |_| Invalid(
         "image")
-    std.codec.encode((std.codec.of() : std.codec.Codec[List[List[String]]]), s.run, mut b) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[List[List[String]]]), mut b, s.run) ?=> |_| Invalid(
         "commands")
     for e in s.env {
         match e.value {
             Lit(v) => {
-                std.codec.put_string(e.name, mut b) ?=> |_| Invalid("env")
-                std.codec.put_string(v, mut b) ?=> |_| Invalid("env")
+                std.codec.put_string(mut b, e.name) ?=> |_| Invalid("env")
+                std.codec.put_string(mut b, v) ?=> |_| Invalid("env")
             },
             FromEvent(_) => {},
         }
@@ -332,15 +332,15 @@ fn cache_key(cfg: Config, s: plan.Step, inputs: List[String], oids: List[iface.O
         for o in oids {
             if o.path == path {
                 found = true
-                std.codec.put_string(path, mut b) ?=> |_| Invalid("path")
-                std.codec.put_string(plan.sha_hex(o.oid), mut b) ?=> |_| Invalid("oid")
+                std.codec.put_string(mut b, path) ?=> |_| Invalid("path")
+                std.codec.put_string(mut b, plan.sha_hex(o.oid)) ?=> |_| Invalid("oid")
             }
         }
         if !found {
             return Ok(None)
         }
     }
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), cfg.closure, mut b) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), mut b, cfg.closure) ?=> |_| Invalid(
         "closure")
     Ok(Some(digest_of(b)))
 }

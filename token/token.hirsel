@@ -21,7 +21,7 @@ const TOKEN_HEADER: String = "{\"typ\":\"fank-v1\",\"alg\":\"EdDSA\"}"
 /// The compact token for `t`, or `None` when the signer is not an Ed25519 key.
 pub fn mint(signer: std.jwt.Signer, t: Token) -> Option[String] {
     let mut payload: Bytes = list.new()
-    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[Token]), t, mut payload) {
+    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[Token]), mut payload, t) {
         return None
     }
     let mut out = string.new()

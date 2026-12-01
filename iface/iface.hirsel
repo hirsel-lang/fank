@@ -222,3 +222,35 @@ pub fn subject_pack(b: Bytes) -> Option[PackRef] {
     }
     Some(PackRef(run: run, pack: int.narrow(rest >> 32), gen: int.narrow(rest & 4294967295)))
 }
+
+// ---- Repo Places (§1.1, §3.7) -------------------------------------------------------------------
+/// The `tenants@1` directory of the `Repo` Place class in `FleetDirectory`'s Store.
+pub const REPO_CLASS: String = "repo"
+
+/// The entry id of repository `repo` in the `Repo` class: `keys.join` of one component, the
+/// repository id as eight bytes, most significant first. Its child's class key is
+/// `tenants.directory.key(repo_id(repo), epoch)`.
+pub fn repo_id(repo: u64) -> Bytes {
+    let mut part: Bytes = list.with_capacity(8)
+    list.put_word_be(mut part, repo)
+    let mut parts: List[Bytes] = list.new()
+    list.push(mut parts, take part)
+    tenants.keys.join(parts)
+}
+
+/// The repository and key epoch a `Repo` class key names, or `None` for a key `repo_id` and
+/// `tenants.directory.key` do not write.
+pub fn repo_child(class_key: Bytes) -> Option[(u64, u32)] {
+    let (id, epoch) = tenants.directory.entry_of(class_key)?
+    let parts = tenants.keys.split(id)?
+    if list.len(parts) != 1 || list.len(parts[0]) != 8 {
+        return None
+    }
+    let repo: u64 = list.word_be(parts[0], 0)
+    Some((repo, epoch))
+}
+
+/// The audience of every token for one `Repo` Place: `r-<repo>.<epoch>`.
+pub fn place_name(repo: u64, epoch: u32) -> String {
+    "r-\(repo).\(epoch)"
+}

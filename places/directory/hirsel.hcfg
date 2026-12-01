@@ -10,6 +10,7 @@ pkg_v1.Package(
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("tenants", Toolchain(package: "tenants", major: 1, authority: [])),
         ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../../iface", authority: [])),
         ("token", Path(package: "hirsel.ai/fank/token", major: 1, path: "../../token", authority: [Random, Secret])),
         ("directory_kernel", Path(package: "hirsel.ai/fank/directory_kernel", major: 1, path: "../../kernel/directory", authority: [])),

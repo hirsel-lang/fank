@@ -685,15 +685,14 @@ fn long_text(n: u64, seed: u64) -> Bytes {
     b
 }
 
-// The runtime redactor takes secrets of at most `PIECE` bytes, so `hide` feeds a longer secret
-// in pieces. Oracle, by hand from TLS-5's line rule: a step that prints the whole secret, cut
-// into frames at an arbitrary byte, logs `[` ‖ the secret with each line written `***` ‖ `]`,
-// for a one-line secret of every length class around the cap and the window step (a token)
-// and a many-line secret over the cap (a PEM key). Catches a window step that leaves a gap, a
-// last window that stops short of the line's end, lines packed past the cap, and a refused
-// piece skipped.
+// `hide` seals a secret whole, under a length class its own length sets. Oracle, by hand from
+// TLS-5's line rule: a step that prints the whole secret, cut into frames at an arbitrary byte,
+// logs `[` ‖ the secret with each line written `***` ‖ `]`, for one-line secrets longer than
+// the old 4096-byte cap (a token) and a many-line secret (a PEM key). Catches a class smaller
+// than the secret, which `seal` refuses and so starts no step, and a secret split into parts
+// whose needles leave a gap.
 @test
-fn a_secret_over_the_cap_is_hidden_whole() -> Result[(), String] {
+fn a_long_secret_is_hidden_whole() -> Result[(), String] {
     let mut pem: Bytes = list.new()
     list.append(mut pem, string.as_bytes("-----BEGIN PRIVATE KEY-----\n"))
     for k in 0u64 .. 160 {

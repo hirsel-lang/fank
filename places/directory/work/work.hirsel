@@ -4,14 +4,17 @@
 // kernel's other acts. From each `Repo` Place it claims the `directory` queue, hands the effect
 // to its own Place and completes it with the answer. Everything outside the two Places (the
 // platform's `places`, the git remote, Boat) is asked of one function, `Outside`.
-/// What the worker asks of the world outside the Places.
-pub type Ask = Ensure(directory.Child) | Forget(directory.Child) | Read(String, iface.FetchReq)
-    | Act(directory_kernel.Act)
+/// What the worker asks of the world outside the Places. `Child` is a `tenants@1` job (TEN-4)
+/// whose `Ensure` body is the Directory's verify key; `Outside` seeds the child from it under
+/// the hub secret (TEN-6). `Census` lists every key registered in the `Repo` class (TEN-5).
+pub type Ask = Child(tenants.effects.Job) | Census | Read(String, iface.FetchReq) | Act(
+    directory_kernel.Act)
 
-/// What came back. `Reached` is a child's `PlaceKey` text and the socket address its wire
-/// listener answers on. `Nothing` is a call that failed or timed out: the work is done again.
-pub type Told = Reached(String, String) | Forgotten | Fetched(iface.EffectResult) | Acted(
-    directory_kernel.Outcome) | Nothing
+/// What came back. `Answered` is the platform's answer to a child job; for `Reached`, the
+/// reach's base is the socket address the child's wire listener answers on. `Nothing` is a
+/// call that failed or timed out: the work is done again.
+pub type Told = Answered(tenants.effects.Answer) | Listed(List[Bytes]) | Fetched(
+    iface.EffectResult) | Acted(directory_kernel.Outcome) | Nothing
 
 pub type Outside = scoped fn(Ask) -> Told waits
 
@@ -25,13 +28,17 @@ type Reach {
 
 pub type Worker {
     home: runner.client.Client,
-    jobs: runner.client.Serving[runner.triggers.Claimed[directory.Job], directory.Fault],
+    jobs: runner.client.Serving[runner.triggers.Claimed[directory_kernel.Act], directory.Fault],
     repos: runner.client.Subscription[List[directory.RepoAt]],
     /// The version of the repository list in `known`.
     seen: u64,
     known: List[directory.RepoAt],
     reaches: List[Reach],
+    /// Whether the `Repo` class was listed and reconciled since the worker started.
+    censused: bool,
     signer: std.jwt.Signer,
+    /// The Directory's verify key: the body of every child's seed, which its tokens check.
+    directory_key: Bytes,
     /// The digest of the `fank_plan` closure this release evaluates with (§2.2).
     closure: plan.Digest,
     net: Net,
@@ -46,11 +53,6 @@ const CALL_MS: u32 = 30_000
 
 /// A token outlives the session it opens by little: the next session mints its own.
 const TOKEN_MS: u64 = 300_000
-
-/// The application key of a repository's Place, which is the audience of every token for it.
-pub fn place_name(repo: u64, epoch: u32) -> String {
-    "r-\(repo).\(epoch)"
-}
 
 fn session(w_signer: std.jwt.Signer, net: Net, clock: Clock, random: Random, tasks: Tasks,
     address: Addr, authority: String, audience: String, keys: List[Bytes]) -> Option[
@@ -74,7 +76,8 @@ fn session(w_signer: std.jwt.Signer, net: Net, clock: Clock, random: Random, tas
 
 /// Opens the worker's session to its own Place at `address`.
 pub fn open(tasks: Tasks, net: Net, clock: Clock, random: Random, take signer: std.jwt.Signer,
-    address: Addr, authority: String, take closure: plan.Digest) -> Result[Worker, String] waits {
+    take directory_key: Bytes, address: Addr, authority: String, take closure: plan.Digest) ->
+    Result[Worker, String] waits {
     let Some(take made) = session(signer, net, clock, random, tasks, address, authority,
         directory.AUDIENCE, directory.entry_keys()) else {
         return Error("fank: the worker cannot reach the Directory's Place")
@@ -97,7 +100,8 @@ pub fn open(tasks: Tasks, net: Net, clock: Clock, random: Random, take signer: s
         },
     }
     Ok(Worker(home: take home, jobs: take jobs, repos: take repos, seen: 0, known: list.new(),
-        reaches: list.new(), signer: take signer, closure: take closure, net: net, clock: clock,
+        reaches: list.new(), censused: false, signer: take signer,
+        directory_key: take directory_key, closure: take closure, net: net, clock: clock,
         random: random, tasks: tasks))
 }
 
@@ -120,8 +124,8 @@ fn dial(w: Worker, repo_id: u64, epoch: u32, reach: String) -> Option[Reach] wai
     let Ok(address) = std.net.parse_addr(reach) else {
         return None
     }
-    let mut c = session(w.signer, w.net, w.clock, w.random, w.tasks, address, reach, place_name(
-        repo_id, epoch), repo.entry_keys())?
+    let mut c = session(w.signer, w.net, w.clock, w.random, w.tasks, address, reach,
+        iface.place_name(repo_id, epoch), repo.entry_keys())?
     match runner.client.serve(mut c, repo.effects_view(), runner.client.transact_entry(
         code.describe(repo.effect_claim)), repo.effects_queue(), CALL_MS, OPEN_MS) {
         Ok(take s) => Some(Reach(repo: repo_id, epoch: epoch, c: take c, effects: take s)),
@@ -133,10 +137,7 @@ fn dial(w: Worker, repo_id: u64, epoch: u32, reach: String) -> Option[Reach] wai
 }
 
 fn active(r: directory.RepoAt) -> bool {
-    match r.state {
-        Active => true,
-        _ => false,
-    }
+    r.state == (Active : tenants.lifecycle.State)
 }
 
 /// Reads the repository list if it changed, closes the session of every repository that is no
@@ -249,9 +250,9 @@ fn send(mut w: Worker, out: directory_kernel.Out) -> bool waits {
     }
 }
 
-fn known_at(w: Worker, c: directory.Child) -> Option[directory.RepoAt] {
+fn known_at(w: Worker, repo_id: u64, epoch: u32) -> Option[directory.RepoAt] {
     for at in w.known {
-        if at.repo == c.repo && at.epoch == c.epoch {
+        if at.repo == repo_id && at.epoch == epoch {
             return Some(clone(at))
         }
     }
@@ -260,9 +261,9 @@ fn known_at(w: Worker, c: directory.Child) -> Option[directory.RepoAt] {
 
 /// Sends a new child its repository's settings: the default branch is a ref there. The reply is
 /// the session to it.
-fn configure(w: Worker, c: directory.Child, reach: String) -> Option[Reach] waits {
-    let at = known_at(w, c)?
-    let mut r = dial(w, c.repo, c.epoch, reach)?
+fn configure(w: Worker, repo_id: u64, epoch: u32, base: String) -> Option[Reach] waits {
+    let at = known_at(w, repo_id, epoch)?
+    let mut r = dial(w, repo_id, epoch, base)?
     let setup = repo.Setup(config: repo_kernel.Config(trusted_refs: clone(at.trusted_refs),
         default_ref: "refs/heads/\(at.default_branch)", closure: clone(w.closure)),
         public: at.public)
@@ -285,51 +286,82 @@ fn home_call[A: codec, R: codec](mut w: Worker, e: runner.client.Callee[A, Resul
     }
 }
 
+/// Ensures one child (TEN-4). A reached child holds its settings before the answer is reported,
+/// so nothing is delivered to it first; one that cannot be configured reports no answer.
+fn ensure(mut w: Worker, job: tenants.effects.Job, outside: Outside) -> Result[Option[
+    directory_kernel.Outcome], String] waits {
+    let Some((repo_id, epoch)) = iface.repo_child(job.key) else {
+        return Ok(None)
+    }
+    // The list may not hold the new repository yet: its row and this job were one commit.
+    reconcile(mut w)?
+    let asked = tenants.effects.Job(directory: string.from(job.directory), key: clone(job.key),
+        call: Ensure(clone(w.directory_key)))
+    let answer = match outside(Child(take asked)) {
+        Answered(take a) => take a,
+        _ => return Ok(None),
+    }
+    if let Reached(reach) = answer {
+        let Some(take r) = configure(w, repo_id, epoch, reach.base) else {
+            return Ok(None)
+        }
+        if let Some(take old) = reach_of(mut w, repo_id) {
+            hang_up(take old)
+        }
+        list.push(mut w.reaches, take r)
+    }
+    Ok(Some(Child(tenants.effects.Ack(job: clone(job), answer: take answer))))
+}
+
 /// Performs one claimed job and reports it.
-fn perform(mut w: Worker, take held: runner.triggers.Claimed[directory.Job], outside: Outside) ->
-    Result[(), String] waits {
+fn perform(mut w: Worker, take held: runner.triggers.Claimed[directory_kernel.Act],
+    outside: Outside) -> Result[(), String] waits {
     let runner.triggers.Claimed(id: id, fence: fence, arg: take job, ..) = take held
     let outcome: Option[directory_kernel.Outcome] = match job {
-        Ensure(c) => {
-            // The list may not hold the new repository yet: its row and this job were one commit.
-            reconcile(mut w)?
-            if let Reached(place_key, reach) = outside(Ensure(clone(c))) {
-                // The settings are in the child before anything is delivered to it.
-                if let Some(take r) = configure(w, c, reach) {
-                    if let Some(take old) = reach_of(mut w, c.repo) {
+        Child(child) => match child.call {
+            Ensure(_) => ensure(mut w, child, outside)?,
+            Remove => {
+                if let Some((repo_id, _)) = iface.repo_child(child.key) {
+                    if let Some(take old) = reach_of(mut w, repo_id) {
                         hang_up(take old)
                     }
-                    list.push(mut w.reaches, take r)
-                    return home_call(mut w, runner.client.transact_entry(code.describe(
-                        directory.activated)), directory.Activated(id: id, fence: fence,
-                        child: clone(c), place_key: string.from(place_key), reach: string.from(
-                        reach)))
                 }
-            }
-            None
+                match outside(Child(clone(child))) {
+                    Answered(take a) => Some(Child(tenants.effects.Ack(job: clone(child),
+                        answer: take a))),
+                    // Left claimed: its lease runs out and the removal is queued again.
+                    _ => return Ok(()),
+                }
+            },
         },
-        Forget(c) => {
-            if let Some(take old) = reach_of(mut w, c.repo) {
-                hang_up(take old)
-            }
-            match outside(Forget(clone(c))) {
-                Forgotten => None,
-                // Left claimed: its lease runs out and the removal is queued again.
-                _ => return Ok(()),
-            }
-        },
-        Do(Send(sent, out)) => if send(mut w, out) {
+        Send(sent, out) => if send(mut w, out) {
             Some(Delivered(sent))
         } else {
             None
         },
-        Do(act) => match outside(Act(clone(act))) {
+        act => match outside(Act(clone(act))) {
             Acted(take seen) => Some(take seen),
             _ => None,
         },
     }
     home_call(mut w, runner.client.transact_entry(code.describe(directory.job_done)),
         directory.Done(id: id, fence: fence, job: take job, outcome: take outcome))
+}
+
+/// Lists the `Repo` class once after the worker starts and hands the listing to its Place,
+/// which ensures what is missing and removes what no entry wants (TEN-5). A listing that
+/// failed is asked again next turn.
+fn census(mut w: Worker, outside: Outside) -> Result[(), String] waits {
+    if w.censused {
+        return Ok(())
+    }
+    let Listed(take children) = outside(Census) else {
+        return Ok(())
+    }
+    home_call(mut w, runner.client.transact_entry(code.describe(directory.census)),
+        take children)?
+    w.censused = true
+    Ok(())
 }
 
 /// Claims and completes one effect of a repository's `directory` queue, if one waits. An effect
@@ -365,6 +397,7 @@ fn effect(mut w: Worker, mut r: Reach, outside: Outside) -> Result[bool, Option[
 /// it), then one effect of each repository. False when it found nothing to do.
 pub fn turn(mut w: Worker, outside: Outside, within_ms: u64) -> Result[bool, String] waits {
     reconcile(mut w)?
+    census(mut w, outside)?
     let mut did = false
     match runner.client.claim(mut w.home, w.jobs, within_ms) {
         Ok(Some(take held)) => {

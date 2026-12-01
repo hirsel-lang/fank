@@ -192,7 +192,7 @@ fn seed_key() -> Bytes {
 fn encoded[A: codec](a: A) -> Bytes {
     let c: std.codec.Codec[A] = std.codec.of()
     let mut out: Bytes = list.new()
-    result.unwrap(std.codec.encode(c, a, mut out))
+    result.unwrap(std.codec.encode(c, mut out, a))
     take out
 }
 
@@ -520,7 +520,7 @@ pub fn config(c: Clock, r: Random, tasks: Tasks, take front: std.http_front.Fron
     }
     runner.HttpPlaceConfig(backing: runner.memory_backing(), options: store.writer_opening(Memory,
         268435456u64, store.default_settings()), selection: Reopen, place: registered,
-        schema: code.describe(schema), on_migrate: None, front: take front, raw: take raw,
+        schema: code.describe(schema), front: take front, raw: take raw,
         managed: routes(dev), http: http(), err, relay: runner.RelayConfig(http_max: 16u64,
         sends_max: 16u64, positions_max: 16u64, arg_max: 4096u64), grants: Some(take grants),
         triggers: None, clock: c, tasks, random: r, n_place: 4194304u64,

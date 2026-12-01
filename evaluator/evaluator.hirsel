@@ -382,7 +382,7 @@ pub fn encode(p: plan.Plan) -> Option[Bytes] {
     let c: std.codec.Codec[plan.Plan] = std.codec.of()
     let mut out: Bytes = list.new()
     // `encode_bounded` appends only into spare capacity, which a new list does not have.
-    match std.codec.encode(c, p, mut out) {
+    match std.codec.encode(c, mut out, p) {
         Ok(()) => if list.len(out) > MAX_PLAN_BYTES {
             None
         } else {
@@ -396,7 +396,7 @@ pub fn encode(p: plan.Plan) -> Option[Bytes] {
 pub fn diff_digest(d: Diff) -> plan.Digest {
     let c: std.codec.Codec[Diff] = std.codec.of()
     let mut out: Bytes = list.new()
-    result.unwrap(std.codec.encode(c, d, mut out))
+    result.unwrap(std.codec.encode(c, mut out, d))
     sha256(out)
 }
 

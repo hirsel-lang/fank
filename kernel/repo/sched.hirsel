@@ -279,7 +279,7 @@ fn group_gate(tx: store.Tx, t: Tables, run: u64, r: RunRow) -> Result[Option[(St
 
 pkg fn forge_string(f: plan.Forge) -> Result[String, Refusal] {
     let mut raw: Bytes = list.new()
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Forge]), f, mut raw) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Forge]), mut raw, f) ?=> |_| Invalid(
         "ref")
     let out = std.codec.decode((std.codec.of() : std.codec.Codec[String]), raw) ?=> |_| Invalid(
         "ref")
@@ -289,7 +289,7 @@ pkg fn forge_string(f: plan.Forge) -> Result[String, Refusal] {
 fn ref_scope(name: plan.Forge) -> Result[Bytes, Refusal] {
     let mut out: Bytes = list.new()
     list.push(mut out, 0u8)
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Forge]), name, mut out) ?=> |_| Invalid(
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Forge]), mut out, name) ?=> |_| Invalid(
         "ref")
     Ok(take out)
 }

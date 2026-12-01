@@ -115,15 +115,11 @@ pub type Host: codec + send {
     state: HostState
 }
 
-pub type RepoState: codec + send = Creating | Active | Suspended | Removed
-
+/// A repository's settings. Its Place class child (key, epoch, lifecycle state and reach) is
+/// its entry `iface.repo_id(repo)` in the `tenants@1` directory `places`.
 pub type Repo: codec + send {
     slug: String,
     git_url: String,
-    epoch: u32,
-    place_key: Option[String],
-    reach: Option[String],
-    state: RepoState,
     public: bool,
     default_branch: String,
     trusted_refs: List[String],
@@ -267,7 +263,8 @@ pub type Item = Work(SlotKey) | Cron(u64, u32) | Outbox(u64) | DayClose
 pub type Tables: shareable + send {
     hosts: store.Table[Bytes, Host],
     repos: store.Table[u64, Repo],
-    repo_slugs: store.Table[String, u64],
+    /// The `Repo` Place class (`iface.REPO_CLASS`): each repository's child and its slug.
+    places: tenants.directory.Directory,
     slots: store.Table[SlotKey, Slot],
     waiting: store.Table[(u8, u64, SlotKey), u8],
     boat_live: store.Table[SlotKey, u8],
@@ -309,9 +306,11 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let repos_decl = store.declare_table(mut d, "repos", std.codec.key_u64(),
         (std.codec.of() : std.codec.Codec[Repo]))?
     let repos = store.finish(mut d, take repos_decl)?
-    let repo_slugs_decl = store.declare_table(mut d, "repos.by_slug", std.codec.key_string(),
-        (std.codec.of() : std.codec.Codec[u64]))?
-    let repo_slugs = store.finish(mut d, take repo_slugs_decl)?
+    let places = match tenants.directory.declare(mut d, iface.REPO_CLASS) {
+        Ok(take made) => take made,
+        Error(Store(take why)) => return Error(take why),
+        Error(_) => fail("the Repo class name is a directory name"),
+    }
     let slots_decl = store.declare_table(mut d, "slots", (std.codec.key_of() : std.codec.Key[
         SlotKey]), (std.codec.of() : std.codec.Codec[Slot]))?
     let slots = store.finish(mut d, take slots_decl)?
@@ -414,7 +413,7 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
         (std.codec.of() : std.codec.Codec[Observed]))?
     let limits_asked = store.declare_cell(mut d, "boat.limits_asked",
         (std.codec.of() : std.codec.Codec[u64]))?
-    Ok(Tables(hosts: take hosts, repos: take repos, repo_slugs: take repo_slugs, slots: take slots,
+    Ok(Tables(hosts: take hosts, repos: take repos, places: take places, slots: take slots,
         waiting: take waiting, boat_live: take boat_live, host_live: take host_live,
         boat_open: take boat_open, boat_starts: take boat_starts, leases: take leases,
         run_heads: take run_heads, heads_by_updated: take heads_by_updated, crons: take crons,
@@ -453,6 +452,9 @@ HostCreate(Bytes, SlotKey, String, HostVm) | HostDestroy(Bytes, SlotKey, String)
 Send(u64, Out) |
 /// Operator alert.
 Alert(SlotKey, String) |
+/// Ensure or remove a `Repo` Place class child (`tenants@1` TEN-4); the shell reports the
+/// platform's answer as `Child`.
+Child(tenants.effects.Job) |
 /// Call `tick` no later than this time.
 Wake(u64)
 
@@ -479,10 +481,19 @@ BoatFound(SlotKey, List[String]) |
 BoatDeleting(SlotKey, String) |
 /// The sandbox no longer exists (404 on delete: Boat's TTL reaped it).
 BoatGone(SlotKey) | BoatDeletion(SlotKey, Deletion) | BoatLimitsRead(Limits) | HostUp(SlotKey)
-    | HostRefused(SlotKey, String) | HostDestroyed(SlotKey) | Delivered(u64)
+    | HostRefused(SlotKey, String) | HostDestroyed(SlotKey) | Delivered(u64) |
+/// The platform's answer to a `Child` act.
+Child(tenants.effects.Ack)
 
 pub type Refusal = Store(store.Error) | UnknownRepo(u64) | UnknownHost | SlugTaken(u64) | BadCron(
     u32) | Forbidden | LastAdmin
+
+fn tenant(take why: tenants.directory.Error) -> Refusal {
+    match take why {
+        Store(take e) => Store(take e),
+        _ => fail("a Repo class entry broke the lifecycle the kernel keeps"),
+    }
+}
 
 // ---- Small helpers ------------------------------------------------------------------------
 fn day_of(ms: u64) -> u64 {
@@ -2016,24 +2027,24 @@ pub type RepoAdd: codec + send {
     webhook_secret: Bytes
 }
 
-/// A fleet admin adds a repository: allocates the next repository id, writes its row in
-/// `Creating` (§3.7) and makes the admin its first `Admin` member. Re-adding a `Removed`
-/// slug keeps the id and bumps the epoch.
-pub fn repo_add(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoAdd) -> Result[u64, Refusal] {
+/// A fleet admin adds a repository: allocates the next repository id, writes its row, adds its
+/// entry to the `Repo` class in `Creating` (§3.7) and makes the admin its first `Admin` member.
+/// Re-adding a `Removed` slug keeps the id and takes the next key epoch. The acts ensure the
+/// child and send the member row, which the worker repeats until the child is reached.
+pub fn repo_add(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoAdd) -> Result[(u64, List[
+    Act]), Refusal] {
     let Some(admin) = store.fetch(tx, t.admins, input.by.id) ?=> Store else {
         return Error(Forbidden)
     }
-    let mut epoch: u32 = 1
-    let id = match store.fetch(tx, t.repo_slugs, input.slug) ?=> Store {
+    let id = match tenants.directory.resolve(tx, t.places, input.slug) ?=> tenant {
         Some(known) => {
-            let Some(old) = store.fetch(tx, t.repos, known) ?=> Store else {
-                fail("slug index names a missing repository")
+            let Some((repo, _)) = iface.repo_child(tenants.directory.key(known, 0)) else {
+                fail("the slug names an entry that is no repository")
             }
-            let Removed = old.state else {
-                return Error(SlugTaken(known))
+            if let Some(_) = repo_entry(tx, t, repo)? {
+                return Error(SlugTaken(repo))
             }
-            epoch = old.epoch + 1
-            known
+            repo
         },
         None => {
             let mut last = store.range_reverse(tx, t.repos, Unbounded, Unbounded) ?=> Store
@@ -2043,41 +2054,84 @@ pub fn repo_add(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoAdd) -> Res
             }
         },
     }
-    store.put(mut tx, t.repo_slugs, input.slug, id) ?=> Store
+    let entry = iface.repo_id(id)
+    tenants.directory.alias(mut tx, t.places, input.slug, entry) ?=> tenant
     store.put(mut tx, t.repos, id, Repo(slug: clone(input.slug), git_url: clone(input.git_url),
-        epoch: epoch, place_key: None, reach: None, state: Creating, public: input.public,
-        default_branch: clone(input.default_branch), trusted_refs: clone(input.trusted_refs),
-        webhook_secret: clone(input.webhook_secret), claiming: false)) ?=> Store
+        public: input.public, default_branch: clone(input.default_branch),
+        trusted_refs: clone(input.trusted_refs), webhook_secret: clone(input.webhook_secret),
+        claiming: false)) ?=> Store
+    let change = tenants.directory.add(mut tx, t.places, entry, list.new()) ?=> tenant
+    let mut acts: List[Act] = list.new()
+    child(tx, t, id, change, mut acts)?
     write_member(mut tx, t, now_ms, id, input.by.id, admin.email, Some(Admin), input.by.id)?
-    Ok(id)
+    finish(mut tx, t, now_ms, mut acts)?
+    Ok((id, take acts))
+}
+
+/// The class entry of a repository that is not `Removed`.
+pub fn repo_entry(tx: store.Tx, t: Tables, repo: u64) -> Result[Option[tenants.lifecycle.Entry],
+    Refusal] {
+    let Some(saved) = tenants.directory.row(tx, t.places, iface.repo_id(repo)) ?=> tenant else {
+        return Ok(None)
+    }
+    if saved.entry.state == (Removed : tenants.lifecycle.State) {
+        return Ok(None)
+    }
+    Ok(Some(clone(saved.entry)))
+}
+
+/// The act a lifecycle effect names for repository `repo` (TEN-4 `stage`): ensure its child
+/// at the epoch with the entry's seed, or remove it.
+fn child(tx: store.Tx, t: Tables, repo: u64, change: tenants.lifecycle.Effect, mut acts: List[
+    Act]) -> Result[(), Refusal] {
+    let entry = iface.repo_id(repo)
+    let (epoch, call) = match change {
+        Nothing => return Ok(()),
+        Ensure(e) => {
+            let Some(saved) = tenants.directory.row(tx, t.places, entry) ?=> tenant else {
+                fail("an effect names an entry with no row")
+            }
+            (e, (Ensure(clone(saved.seed)) : tenants.effects.Call))
+        },
+        Remove(e) => (e, (Remove : tenants.effects.Call)),
+    }
+    list.push(mut acts, Child(tenants.effects.Job(directory: tenants.directory.name(t.places),
+        key: tenants.directory.key(entry, epoch), call: take call)))
+    Ok(())
 }
 
 fn repo_row(tx: store.Tx, t: Tables, repo: u64) -> Result[Repo, Refusal] {
-    let Some(take row) = store.fetch(tx, t.repos, repo) ?=> Store else {
+    let Some(_) = repo_entry(tx, t, repo)? else {
         return Error(UnknownRepo(repo))
     }
-    if let Removed = row.state {
+    let Some(take row) = store.fetch(tx, t.repos, repo) ?=> Store else {
         return Error(UnknownRepo(repo))
     }
     Ok(take row)
 }
 
-pub type RepoReach: codec + send {
-    repo: u64,
-    place_key: String,
-    reach: String
-}
-
-/// `places.ensure` answered: the repository is `Active` at `reach`. What waits in the outbox
-/// for it (its first `member` row) is sent now.
-pub fn repo_activate(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoReach) -> Result[List[
+/// Reconciliation (TEN-5) of the `Repo` class against `children`, every key `places.list`
+/// registers there: an act ensures each wanted child that is not listed and removes each
+/// listed key no entry wants. A listing older than the rows only repeats an act, which is safe.
+pub fn repo_census(tx: store.Tx, t: Tables, _now_ms: u64, children: List[Bytes]) -> Result[List[
     Act], Refusal] {
-    let mut row = repo_row(tx, t, input.repo)?
-    row.state = Active
-    row.place_key = Some(clone(input.place_key))
-    row.reach = Some(clone(input.reach))
-    store.put(mut tx, t.repos, input.repo, row) ?=> Store
-    tick(mut tx, t, now_ms, ())
+    let rows = tenants.directory.entries(tx, t.places) ?=> tenant
+    let mut acts: List[Act] = list.new()
+    for drift in tenants.reconcile.plan(rows, children) {
+        match drift {
+            Missing(id, epoch) => {
+                let Some(saved) = tenants.directory.row(tx, t.places, id) ?=> tenant else {
+                    continue
+                }
+                list.push(mut acts, Child(tenants.effects.Job(directory: tenants.directory.name(
+                    t.places), key: tenants.directory.key(id, epoch), call: Ensure(clone(
+                    saved.seed)))))
+            },
+            Unwanted(key) => list.push(mut acts, Child(tenants.effects.Job(
+                directory: tenants.directory.name(t.places), key: clone(key), call: Remove))),
+        }
+    }
+    Ok(take acts)
 }
 
 /// An `ingest` or an observatory action reached the repository: claim its queue again.
@@ -2119,17 +2173,20 @@ pub type RepoRef: codec + send {
     repo: u64
 }
 
-/// `fank repo remove` by a fleet admin: the row becomes `Removed`, every live slot is
-/// released, and the repository's schedules, members and secrets are deleted.
+/// `fank repo remove` by a fleet admin: the class entry becomes `Removed` and an act removes
+/// its child, every live slot is released, and the repository's schedules, members and secrets
+/// are deleted.
 pub fn repo_remove(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoRef) -> Result[List[Act],
     Refusal] {
     require_admin(tx, t, input.by)?
     let repo = input.repo
     let mut row = repo_row(tx, t, repo)?
-    row.state = Removed
     row.claiming = false
     store.put(mut tx, t.repos, repo, row) ?=> Store
     let mut acts: List[Act] = list.new()
+    let change = tenants.directory.apply(mut tx, t.places, iface.repo_id(repo),
+        Remove) ?=> tenant
+    child(tx, t, repo, change, mut acts)?
     for key in repo_slots(tx, t, repo)? {
         let slot = option.unwrap(store.fetch(tx, t.slots, key) ?=> Store)
         release(mut tx, t, now_ms, key, slot, mut acts)?
@@ -2621,6 +2678,7 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
                 let _ = store.delete(mut tx, t.outbox, id) ?=> Store
             }
         },
+        Child(ack) => tenants.effects.settle(mut tx, t.places, ack) ?=> tenant,
     }
     finish(mut tx, t, now_ms, mut acts)?
     Ok(take acts)

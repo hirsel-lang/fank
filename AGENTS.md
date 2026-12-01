@@ -6,7 +6,7 @@ The design is [docs/SPEC.md](docs/SPEC.md). Its section numbers (§) are the ref
 
 fank builds against the Hirsel toolchain at the commit in `HIRSEL-PIN`.
 
-Toolchain on the lane host (Kiln RE), from a Hirsel checkout at that commit. `//:hirsel-toolchain` panics while building the fleet helpers (Hirsel Compiler 6293), so build the base bundle plus every toolchain package `//:hirsel-toolchain` ships (the `//:toolchain-package-*` targets listed in `//:toolchain-packages`):
+Toolchain on the lane host (Kiln RE), from a Hirsel checkout at that commit. `//:hirsel-toolchain` runs out of its 2G compile memory building the `platform_main` helper (Hirsel Compiler 6305), so build the base bundle plus every toolchain package `//:hirsel-toolchain` ships (the `//:toolchain-package-*` targets listed in `//:toolchain-packages`):
 
 ```sh
 python3 tools/buck2/project_config.py && python3 tools/buck2/prepare.py

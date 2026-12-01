@@ -263,62 +263,30 @@ fn reaped(mut d: Driver) waits {
 // `REDACT_HOLD` bytes read until `redact_finish`, so a secret split across frames is caught.
 const REDACT_HOLD: u64 = 24575
 
-/// The runtime takes a secret of at most this many bytes, and builds its needles line by line.
-const PIECE: u64 = 4096
-
-/// Lines shorter than this give no needle (TLS-5), so they are not sealed.
+/// Lines shorter than this give no needle (TLS-5), so a value without a longer one is not sealed.
 const LINE_MIN: u64 = 6
 
-/// Adds `value` to `r`, sealed for `redact` only. A value over `PIECE` bytes goes in as pieces
-/// with the same needles: its lines packed up to `PIECE` bytes, and a line over `PIECE` as
-/// `PIECE`-byte windows every `PIECE / 2` bytes, whose occurrences inside an occurrence of the
-/// line overlap into one `***`. False when the runtime refused a piece.
+/// Adds `value` to `r`, sealed for `redact` with its own length as the length class: the agent
+/// holds the value in clear, so the class tells it nothing new. False when the runtime refused
+/// it.
 fn hide(mut r: Option[secret.Redactor], value: Bytes) -> bool {
     let n = list.len(value)
-    let mut piece: Bytes = list.new()
-    let mut start: u64 = 0
-    while start < n {
-        let mut end = start
-        while end < n && value[end] != b'\n' && value[end] != b'\r' {
-            end += 1
+    let mut run: u64 = 0
+    let mut needle = false
+    for b in value {
+        run = if b == b'\n' || b == b'\r' {
+            0
+        } else {
+            run + 1
         }
-        let len = end - start
-        if len > PIECE {
-            let mut at = start
-            loop {
-                let mut w: Bytes = list.new()
-                list.append(mut w, list.slice(value, at, at + PIECE))
-                if !hide_piece(mut r, take w) {
-                    return false
-                }
-                if at + PIECE >= end {
-                    break
-                }
-                at = if end - at - PIECE > PIECE / 2 {
-                    at + PIECE / 2
-                } else {
-                    end - PIECE
-                }
-            }
-        } else if len >= LINE_MIN {
-            if list.len(piece) > 0 && list.len(piece) + 1 + len > PIECE {
-                if !hide_piece(mut r, take piece) {
-                    return false
-                }
-                piece = list.new()
-            }
-            if list.len(piece) > 0 {
-                list.push(mut piece, b'\n')
-            }
-            list.append(mut piece, list.slice(value, start, end))
-        }
-        start = end + 1
+        needle = needle || run >= LINE_MIN
     }
-    list.len(piece) == 0 || hide_piece(mut r, take piece)
-}
-
-fn hide_piece(mut r: Option[secret.Redactor], take piece: Bytes) -> bool {
-    let Ok(take sealed) = secret.seal(take piece, "redact") else {
+    if !needle {
+        return true
+    }
+    let mut held_value: Bytes = list.with_capacity(n)
+    list.append(mut held_value, value)
+    let Ok(take sealed) = secret.seal(take held_value, "redact(\(n))") else {
         return false
     }
     match replace(mut r, None) {
@@ -503,8 +471,7 @@ fn fetch_all(job: Fetch) -> Result[List[String], String] waits {
         let until_ns = std.clock.deadline_after_ms(host.mono_ns(job.clock), HTTP_MS)
         let req = std.http_client.Fetch(method: "GET", url: take url, headers: bearer(job.token),
             body: list.new())
-        let head = std.http_client.fetch_all(job.http, take req, mut body,
-            until_ns) ?=> |_| "fank-agent: secret fetch failed"
+        let head = std.http_client.fetch_all(job.http, mut body, take req, until_ns) ?=> |_| "fank-agent: secret fetch failed"
         if std.http_client.status(head) != 200 {
             return Error("fank-agent: secret fetch refused")
         }
@@ -577,7 +544,7 @@ fn env_text(v: iface.EnvValue) -> String {
             let sealed: std.codec.Codec[plan.Forge] = std.codec.of()
             let open: std.codec.Codec[String] = std.codec.of()
             let mut raw: Bytes = list.new()
-            result.unwrap(std.codec.encode(sealed, f, mut raw))
+            result.unwrap(std.codec.encode(sealed, mut raw, f))
             result.unwrap(std.codec.decode(open, raw))
         },
     }

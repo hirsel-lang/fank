@@ -715,12 +715,11 @@ fn fleet_tx(mut tx: store.Tx, e: FleetEnv) -> Result[FleetReply, directory_kerne
                 by: maintainer(), id: host_id(), host: directory_kernel.Host(name: "host",
                 labels: list.new(), vcpus: HOST_VCPUS, mem_mib: 16384, drivers: take drivers,
                 broker_url: "https://host.example", state: Active)))?
-            let made = directory_kernel.repo_add(mut tx, e.t, e.now, directory_kernel.RepoAdd(
+            let added = directory_kernel.repo_add(mut tx, e.t, e.now, directory_kernel.RepoAdd(
                 by: maintainer(), slug: "fank", git_url: "https://git.example/fank.git",
                 public: false, default_branch: "main", trusted_refs: list.new(),
                 webhook_secret: list.new()))?
-            directory_kernel.repo_activate(mut tx, e.t, e.now, directory_kernel.RepoReach(
-                repo: made, place_key: "r-1.1", reach: "repo"))?
+            clone(added.1)
         },
         Handle(effect) => directory_kernel.effect(mut tx, e.t, e.now, directory_kernel.EffectItem(
             repo: REPO, effect: clone(effect)))?,
