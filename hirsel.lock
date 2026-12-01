@@ -40,6 +40,12 @@ source = "member:cli"
 edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank/logs@1", "hirsel.ai/fank/repo@1", "runner@1", "std@1"]
 
 [[package]]
+id = "hirsel.ai/fank/cli_main@1"
+version = "1.0.0"
+source = "member:cli/main"
+edges = ["hirsel.ai/fank/cli@1", "hirsel.ai/fank/directory@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank/logs@1", "runner@1", "std@1"]
+
+[[package]]
 id = "hirsel.ai/fank/directory@1"
 version = "1.0.0"
 source = "member:places/directory"

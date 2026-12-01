@@ -1,5 +1,5 @@
 // fank CLI: login, run, logs, repo, members, secret (SPEC §6.5). This module holds the argument
-// grammar and the URLs the commands print and follow. `wire.hirsel` holds the wire calls to
+// grammar and the URLs the commands print and follow; `main.hirsel` is the program. `wire.hirsel` holds the wire calls to
 // the `Repo` Place: `submit`, the step lookup and the log rows.
 pub type Command = Run(RunArgs) | Logs(LogArgs)
 
@@ -11,13 +11,14 @@ pub type RunArgs {
 }
 
 pub type LogArgs {
+    repo: String,
     run: u64,
     step: String,
     from: u64
 }
 
 pub fn usage() -> String {
-    "usage: fank run <repo> [--ref R] [--sha S] [--wait]\n       fank logs <run> <step> [--from N]\n"
+    "usage: fank run <repo> [--ref R] [--sha S] [--wait]\n       fank logs <repo> <run> <step> [--from N]\n"
 }
 
 fn number(text: String) -> Option[u64] {
@@ -78,19 +79,19 @@ pub fn parse(argv: List[String]) -> Result[Command, String] {
         return Ok(Run(take args))
     }
     if argv[0] == "logs" {
-        if n < 3 {
+        if n < 4 {
             return Error(usage())
         }
-        let Some(run) = number(argv[1]) else {
+        let Some(run) = number(argv[2]) else {
             return Error("run must be a number")
         }
-        let mut args = LogArgs(run, step: string.from(argv[2]), from: 0)
-        if n == 5 && argv[3] == "--from" {
-            let Some(from) = number(argv[4]) else {
+        let mut args = LogArgs(repo: string.from(argv[1]), run, step: string.from(argv[3]), from: 0)
+        if n == 6 && argv[4] == "--from" {
+            let Some(from) = number(argv[5]) else {
                 return Error("--from must be a number")
             }
             args.from = from
-        } else if n != 3 {
+        } else if n != 4 {
             return Error(usage())
         }
         return Ok(Logs(take args))

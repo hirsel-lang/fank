@@ -643,6 +643,72 @@ pub fn lookup(tx: store.Tx, h: Tables, caller: runner.Caller, take slug: String)
     Ok(runner.Answer(value: Some(take at), covers: take covers))
 }
 
+// ---- What a broker serves (§4.5) --------------------------------------------------------------
+/// One lease a broker serves: the slot its pack token names, and the policy it holds until
+/// `lease.exp_ms`.
+pub type LeaseAt: codec + send {
+    slot: directory_kernel.SlotKey,
+    lease: directory_kernel.Lease
+}
+
+fn lease_rows(h: Tables) -> store.Table[directory_kernel.SlotKey, directory_kernel.Lease] {
+    clone(h.k.leases)
+}
+
+fn slot_rows(h: Tables) -> store.Table[directory_kernel.SlotKey, directory_kernel.Slot] {
+    clone(h.k.slots)
+}
+
+fn leases_slots() -> Result[runner.Slots[Tables], runner.RegisterError] {
+    let mut s: runner.Slots[Tables] = runner.slots()
+    runner.slot(mut s, "leases", code.describe(lease_rows))?
+    runner.slot(mut s, "slots", code.describe(slot_rows))?
+    Ok(take s)
+}
+
+fn same_host(placed: Option[Bytes], on: Option[Bytes]) -> bool {
+    if let Some(a) = view placed {
+        if let Some(b) = view on {
+            return a == b
+        }
+        return false
+    }
+    if let Some(_) = view on {
+        return false
+    }
+    true
+}
+
+/// The leases a broker serves: an enrolled host's broker sees the slots placed on that host,
+/// and the Directory's own broker, its worker's session, sees the Boat slots, which are placed
+/// on no host. Anyone else sees none. A row leaves the answer at the commit that deletes it,
+/// which is how a slot that left `Up` loses its broker.
+pub fn leases(tx: store.Tx, h: Tables, caller: runner.Caller, take _unit: ()) -> Result[
+    runner.Answer[List[LeaseAt]], Capacity] {
+    let mut covers = runner.covers()
+    let mut out: List[LeaseAt] = list.new()
+    let on: Option[Bytes] = if caller.issuer == HOST {
+        Some(clone(caller.subject))
+    } else if caller.issuer == WORKER {
+        None
+    } else {
+        return Ok(runner.Answer(value: take out, covers: take covers))
+    }
+    runner.cover(mut covers, "leases", h.k.leases, Unbounded, Unbounded) ?=> no_room
+    let mut rows = store.range(tx, h.k.leases, Unbounded, Unbounded) ?=> no_room
+    while let Some((key, lease)) = store.next_in(tx, mut rows) ?=> no_room {
+        runner.cover(mut covers, "slots", h.k.slots, Included(clone(key)), Included(clone(
+            key))) ?=> no_room
+        let Some(slot) = store.fetch(tx, h.k.slots, key) ?=> no_room else {
+            continue
+        }
+        if same_host(slot.host, on) {
+            list.push(mut out, LeaseAt(slot: clone(key), lease: clone(lease)))
+        }
+    }
+    Ok(runner.Answer(value: take out, covers: take covers))
+}
+
 // ---- What a client names ----------------------------------------------------------------------
 pub fn jobs_view() -> runner.client.ViewEntry[Bytes, ()] {
     runner.client.query_as_entry(code.describe(jobs_ready), result.unwrap(ready_slots()))
@@ -650,6 +716,10 @@ pub fn jobs_view() -> runner.client.ViewEntry[Bytes, ()] {
 
 pub fn host_view() -> runner.client.ViewEntry[Bytes, ()] {
     runner.client.query_as_entry(code.describe(host_ready), result.unwrap(ready_slots()))
+}
+
+pub fn leases_view() -> runner.client.ViewEntry[(), List[LeaseAt]] {
+    runner.client.query_as_entry(code.describe(leases), result.unwrap(leases_slots()))
 }
 
 pub fn repos_view() -> runner.client.ViewEntry[(), List[RepoAt]] {
@@ -762,6 +832,8 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
     runner.transact_recovered(mut r, code.describe(member_set), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(boat_connect), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(repos), repos_slots()?, VIEW_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(leases), leases_slots()?, VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(lookup), lookup_slots()?, ENTRY_BYTES,
         runner.DEFAULT_STEPS)
 }

@@ -1,0 +1,144 @@
+// The `fank` program (docs/SPEC.md §6.5): `fank run` and `fank logs`. It finds the repository
+// by its slug with the `FleetDirectory`'s `lookup` query, then opens the repository's Place.
+//
+// Hirsel gap: a program grant names a directory only under `{cwd}` or `{fd}`, never the user's
+// config directory, so the CLI token `fank login` would store there is read from `FANK_TOKEN`.
+// The FleetDirectory's wire address is `FANK_DIRECTORY` (`host:port`).
+const TOKEN: String = "FANK_TOKEN"
+
+const DIRECTORY: String = "FANK_DIRECTORY"
+
+/// Where the run pages are: `FANK_ORIGIN`, or the platform's own origin.
+const ORIGIN: String = "FANK_ORIGIN"
+
+const DEFAULT_ORIGIN: String = "https://ci.hirsel.ai"
+
+fn said(out: Stdout, text: String) waits {
+    let _ = stdout.write(out, text)
+}
+
+fn failed(report: Stderr, text: String, status: u8) -> Result[(), Exit] waits {
+    let _ = stderr.write(report, "\(text)\n")
+    Error(Exit(status: status))
+}
+
+fn setting(vars: Env, name: String) -> Option[String] {
+    match env.get(vars, name) {
+        Ok(Some(v)) => if string.byte_len(v) == 0 {
+            None
+        } else {
+            Some(string.from(v))
+        },
+        _ => None,
+    }
+}
+
+/// The repository `slug` names, as the Directory answers the caller.
+fn find(tasks: Tasks, net: Net, clock: Clock, random: Random, at: String, token: String,
+    slug: String) -> Result[directory.RepoAt, String] waits {
+    let Ok(address) = std.net.parse_addr(at) else {
+        return Error("fank: \(DIRECTORY) is not host:port")
+    }
+    let mut c = cli.open_at(tasks, net, clock, random, directory.entry_keys(), address,
+        string.into_bytes(string.from(at)), token)?
+    let found = runner.client.fence(mut c, directory.lookup_view(), string.from(slug), tasks,
+        cli.OPEN_MS)
+    runner.client.close(take c)
+    match found {
+        Ok(image) => match image.value {
+            Some(repo) => Ok(clone(repo)),
+            None => Error("fank: no repository \(slug) you can see"),
+        },
+        Error(_) => Error("fank: the Directory did not answer"),
+    }
+}
+
+/// A session to the repository's Place.
+fn reach(tasks: Tasks, net: Net, clock: Clock, random: Random, r: directory.RepoAt,
+    token: String) -> Result[runner.client.Client, String] waits {
+    let Some(at) = view r.reach else {
+        return Error("fank: \(r.slug) is not running")
+    }
+    let Ok(address) = std.net.parse_addr(at) else {
+        return Error("fank: \(r.slug) has no reachable address")
+    }
+    cli.open(tasks, net, clock, random, address, string.into_bytes(string.from(at)), token)
+}
+
+fn fresh_nonce(random: Random) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(16)
+    host.random(random, mut raw)
+    let mut text = string.new()
+    std.hex.encode(mut text, raw)
+    string.into_bytes(take text)
+}
+
+pub fn main(a: Args, vars: Env, net: Net, clock: Clock, random: Random, tasks: Tasks, out: Stdout,
+    report: Stderr) -> Result[(), Exit] waits {
+    let mut argv: List[String] = list.new()
+    let mut i = 0u64
+    while i < args.len(a) {
+        if let Some(v) = args.get(a, i) {
+            list.push(mut argv, string.from(v))
+        }
+        i += 1
+    }
+    let command = match cli.parse(argv) {
+        Ok(take c) => take c,
+        Error(take why) => return failed(report, why, 64u8),
+    }
+    let Some(token) = setting(vars, TOKEN) else {
+        return failed(report, "fank: set \(TOKEN) to your CLI token", 64u8)
+    }
+    let Some(at) = setting(vars, DIRECTORY) else {
+        return failed(report, "fank: set \(DIRECTORY) to the Directory's host:port", 64u8)
+    }
+    let origin = match setting(vars, ORIGIN) {
+        Some(o) => o,
+        None => string.from(DEFAULT_ORIGIN),
+    }
+    let slug = match command {
+        Run(r) => string.from(r.repo),
+        Logs(l) => string.from(l.repo),
+    }
+    let found = match find(tasks, net, clock, random, at, token, slug) {
+        Ok(take r) => take r,
+        Error(take why) => return failed(report, why, 1u8),
+    }
+    let mut c = match reach(tasks, net, clock, random, found, token) {
+        Ok(take c) => take c,
+        Error(take why) => return failed(report, why, 1u8),
+    }
+    let key = iface.place_name(found.repo, found.epoch)
+    let ended = match command {
+        Run(r) => match cli.submit(mut c, r, fresh_nonce(random)) {
+            Ok(run) => {
+                said(out, "\(cli.run_url(origin, key, run))\n")
+                Ok(())
+            },
+            Error(take why) => Error(take why),
+        },
+        Logs(l) => logs(mut c, tasks, out, l),
+    }
+    runner.client.close(take c)
+    match ended {
+        Ok(()) => Ok(()),
+        Error(take why) => failed(report, why, 1u8),
+    }
+}
+
+/// `fank logs`: the step's output from byte `from` to its end, written as it arrives.
+fn logs(mut c: runner.client.Client, tasks: Tasks, out: Stdout, l: cli.LogArgs) -> Result[(),
+    String] waits {
+    let Some(at) = cli.locate(mut c, tasks, l.run, l.step)? else {
+        return Error("fank: run \(l.run) has no step \(l.step)")
+    }
+    let _ = cli.follow(mut c, at, 0u8, l.from, scoped fn(row: logs.Row) -> bool waits {
+        match string.from_utf8(clone(row.data)) {
+            Ok(take text) => said(out, text),
+            Error(_) => said(out, "\u{fffd}"),
+        }
+        true
+    })?
+    Ok(())
+}

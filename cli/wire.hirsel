@@ -1,6 +1,6 @@
 // The CLI's wire session to a `Repo` Place (docs/SPEC.md §3.3, §6.5): `submit` for `fank run`,
 // and the offset-addressed log rows for `fank logs`.
-const OPEN_MS: u64 = 10_000
+pub const OPEN_MS: u64 = 10_000
 
 const CALL_MS: u32 = 30_000
 
@@ -10,16 +10,22 @@ const TAIL_MS: u64 = 15_000
 /// A session as the bearer of `token`, the CLI token `fank login` stored.
 pub fn open(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr, authority: Bytes,
     token: String) -> Result[runner.client.Client, String] waits {
+    open_at(tasks, net, clock, random, repo.entry_keys(), address, authority, token)
+}
+
+/// A session to the Place whose entries `keys` names, as the bearer of `token`.
+pub fn open_at(tasks: Tasks, net: Net, clock: Clock, random: Random, keys: List[Bytes],
+    address: Addr, authority: Bytes, token: String) -> Result[runner.client.Client, String] waits {
     let mut held: Bytes = list.new()
     list.append(mut held, string.as_bytes(token))
     let source: runner.credential.Credential = Provider(fn() -> Option[Bytes] {
         Some(clone(held))
     })
     match runner.client.client_at(tasks, runner.client.worker_cost(SocketWithProvider), net, clock,
-        random, repo.entry_keys(), std.wsock.defaults(std.http_origin.native_origin()), address,
-        authority, take source, None, OPEN_MS) {
+        random, keys, std.wsock.defaults(std.http_origin.native_origin()), address, authority,
+        take source, None, OPEN_MS) {
         Ok(take c) => Ok(take c),
-        Error(_) => Error("fank: cannot reach the repository's Place"),
+        Error(_) => Error("fank: cannot reach the Place"),
     }
 }
 

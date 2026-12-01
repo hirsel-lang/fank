@@ -1,0 +1,31 @@
+// The `fank` program (SPEC §6.5): `fank run` and `fank logs` over `hirsel.ai/fank/cli`.
+pkg_v1.Package(
+    name: "hirsel.ai/fank/cli_main",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../../iface",
+            authority: [])),
+        ("logs", Path(package: "hirsel.ai/fank/logs", major: 1, path: "../../logs", authority: [])),
+        ("cli", Path(package: "hirsel.ai/fank/cli", major: 1, path: "..", authority: [Clock, Dir,
+            Net, Random, Secret, Tasks])),
+        ("directory", Path(package: "hirsel.ai/fank/directory", major: 1,
+            path: "../../places/directory", authority: [Clock, Dir, Random, Secret, Tasks])),
+    ],
+    program: Some(Program(
+        module: Some("main"),
+        grants: Some([
+            Clock,
+            Random,
+            Tasks,
+            Stdout,
+            Stderr,
+            Env(["FANK_TOKEN", "FANK_DIRECTORY", "FANK_ORIGIN"]),
+            Net(Connect(cidr: "0.0.0.0/0", first_port: 1, last_port: 65535)),
+        ]),
+    )),
+)
