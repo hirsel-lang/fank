@@ -165,6 +165,39 @@ pub fn offer(place: String, broker: String, bucket: String, pack: iface.PackRef,
     take out
 }
 
+/// What every offer is written with: the key that signs its pack token, and the three origins a
+/// guest reaches (`directory.json`, §1.3).
+pub opaque type Offers: send {
+    signer: std.jwt.Signer,
+    front: String,
+    broker: String,
+    bucket: String
+}
+
+pub fn offering(take signer: std.jwt.Signer, front: String, broker: String, bucket: String) ->
+    Offers {
+    Offers(signer: take signer, front: string.from(front), broker: string.from(broker),
+        bucket: string.from(bucket))
+}
+
+/// The offer of one slot, its pack token signed at this call for the slot's expiry, so every
+/// write carries the same claims. `None` when the child's base is no `/hirsel` path.
+fn offer_of(o: Offers, slot: directory_kernel.SlotKey, of: directory.SlotBrief) -> Option[String] {
+    let pack = iface.PackRef(run: slot.run, pack: slot.pack, gen: slot.gen)
+    let bearer = pack_token(o.signer, slot.repo, of.epoch, pack, of.token_exp_ms)?
+    let place = place_url(o.front, of.reach)?
+    Some(offer(place, o.broker, o.bucket, pack, bearer))
+}
+
+/// The offer of a host slot's create order (§4.4).
+pub fn offered(o: Offers, slot: directory_kernel.SlotKey, of: directory.SlotBrief) ->
+    directory_work.Told {
+    match offer_of(o, slot, of) {
+        Some(take text) => Offered(take text),
+        None => Nothing,
+    }
+}
+
 /// The `place` of an offer: the Front's origin and the child's path on it. The agent opens
 /// `<place>/hirsel`, and a `Reach.base` is that whole path.
 fn place_url(front: String, base: String) -> Option[String] {
@@ -207,42 +240,40 @@ const OFFER_FILE: String = "/work/.fank/offer.json"
 /// Boat ends a setup command after 30 s, so the agent is detached from it.
 const AGENT_START: String = "setsid /opt/fank/hirsel-run /opt/fank/agent.image &"
 
-/// The Directory's Boat driver: the linked account's API, the key that signs pack tokens, and
-/// the three origins a guest may reach.
+/// The Directory's Boat driver: the linked account's API, what its offers are written with, and
+/// the hosts of the three origins a guest may reach.
 pub opaque type Driver: send {
     provider: boat.Provider,
-    signer: std.jwt.Signer,
+    offers: Offers,
     clock: Clock,
-    front: String,
-    broker: String,
-    bucket: String,
     reached: List[String]
 }
 
-/// A driver whose guests open the Front at `front`, the Directory's broker at `broker` and the
-/// CAS bucket at `bucket`, each an `https` origin. `None` when one of them is not.
-pub fn driver(take provider: boat.Provider, take signer: std.jwt.Signer, clock: Clock,
-    front: String, broker: String, bucket: String) -> Option[Driver] {
+/// A driver whose guests open the origins of `offers`, each an `https` origin. `None` when one
+/// of them is not.
+pub fn driver(take provider: boat.Provider, take offers: Offers, clock: Clock) -> Option[Driver] {
     let mut reached: List[String] = list.new()
-    list.push(mut reached, origin_host(broker)?)
-    list.push(mut reached, origin_host(front)?)
-    list.push(mut reached, origin_host(bucket)?)
-    Some(Driver(provider: take provider, signer: take signer, clock: clock, front: string.from(
-        front), broker: string.from(broker), bucket: string.from(bucket), reached: take reached))
+    list.push(mut reached, origin_host(offers.broker)?)
+    list.push(mut reached, origin_host(offers.front)?)
+    list.push(mut reached, origin_host(offers.bucket)?)
+    Some(Driver(provider: take provider, offers: take offers, clock: clock, reached: take reached))
+}
+
+/// The offer of a host slot, written with the driver's offers.
+pub fn driver_offered(d: Driver, slot: directory_kernel.SlotKey, of: directory.SlotBrief) ->
+    directory_work.Told {
+    offered(d.offers, slot, of)
 }
 
 /// The create body of one slot. Every send of a slot carries the same key, size, lifetime and
 /// offer; only the pack token is signed again, for the same pack and expiry.
 fn create_body(d: Driver, slot: directory_kernel.SlotKey, key: String, ttl_ms: u64, fail_fast: bool,
-    of: directory.SlotBrief) -> Option[Bytes] {
-    let pack = iface.PackRef(run: slot.run, pack: slot.pack, gen: slot.gen)
-    let bearer = pack_token(d.signer, slot.repo, of.epoch, pack, of.token_exp_ms)?
-    let place = place_url(d.front, of.reach)?
+    of: directory.BoatSlot) -> Option[Bytes] {
+    let written = offer_of(d.offers, slot, of.brief)?
     let mut labels: List[(String, String)] = list.new()
     list.push(mut labels, (string.from(SLOT_LABEL), string.from(key)))
     let mut files: List[boat.File] = list.new()
-    list.push(mut files, boat.File(path: string.from(OFFER_FILE), content: offer(place, d.broker,
-        d.bucket, pack, bearer)))
+    list.push(mut files, boat.File(path: string.from(OFFER_FILE), content: take written))
     Some(boat.create_body(boat.CreateSpec(size: Some(string.from(of.size)), name: None,
         ttl_seconds: ttl_ms / 1000, no_env: true, from: Some(string.from(SNAPSHOT)),
         labels: take labels, network: Allow(clone(d.reached)), inbound: Some(BoatOnly),

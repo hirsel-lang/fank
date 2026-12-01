@@ -181,6 +181,7 @@ fn told(o: Held, ask: work.Ask) -> work.Told waits {
         Census => work.outside.census(o.grant),
         Way(base) => work.outside.way(o.net, o.clock, o.front, base, System, WAY_MS),
         Read(remote, req) => work.outside.read(o.git, remote, req),
+        Offer(slot, brief) => work.outside.driver_offered(o.driver, slot, brief),
         // An operator alert is a line on the process's log.
         Act(Alert(slot, text), _) => {
             let _ = stderr.write(o.errors,
@@ -258,8 +259,9 @@ pub fn main(d: Dir, state: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, 
             boat_client), secret.share(kek), None) else {
             return Error(refused("fank-directory: no Boat client (BOAT_CLIENT_ID)"))
         }
-        let Some(take driver) = work.outside.driver(take provider, std.jwt.signer(EdDsa, random,
-            secret.share(signing)), c, s.front, s.broker, s.bucket) else {
+        let offers = work.outside.offering(std.jwt.signer(EdDsa, random, secret.share(signing)),
+            s.front, s.broker, s.bucket)
+        let Some(take driver) = work.outside.driver(take provider, take offers, c) else {
             return Error(refused("fank-directory: directory.json names an origin with no host"))
         }
         let Some((git_pool, take git)) = work.outside.git(n, c, tasks) else {

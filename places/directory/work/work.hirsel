@@ -9,18 +9,21 @@
 /// whose `Ensure` body is the Directory's verify key; `Outside` seeds the child from it under
 /// the hub secret (TEN-6). `Census` lists every key registered in the `Repo` class (TEN-5).
 /// `Way` asks for the wire route to the child whose `places.Reach` has this base. `Read` is a
-/// git read of the remote named. `Act` is any other act of the kernel; a Boat call comes with
-/// what the Place holds for it (`directory.boat_brief`), `None` while no account is linked.
+/// git read of the remote named. `Offer` is the offer of a host slot's create order (§4.1,
+/// §4.4), written from what the Place holds for it (`directory.offer_brief`). `Act` is any other
+/// act of the kernel; a Boat call comes with what the Place holds for it
+/// (`directory.boat_brief`), `None` while no account is linked.
 pub type Ask = Child(tenants.effects.Job) | Census | Way(String) | Read(String, iface.FetchReq)
-    | Act(directory_kernel.Act, Option[directory.BoatBrief])
+    | Offer(directory_kernel.SlotKey, directory.SlotBrief) | Act(directory_kernel.Act, Option[
+    directory.BoatBrief])
 
 /// What came back. `Answered` is the platform's answer to a child job. `Renewed` is the linked
 /// Boat account's refreshed tokens, in place of the call asked: the worker stores them and the
-/// kernel repeats the call. `Nothing` is a call that failed or timed out, or a child with no
-/// route: the work is done again.
+/// kernel repeats the call. `Offered` is a written offer. `Nothing` is a call that failed or
+/// timed out, or a child with no route: the work is done again.
 pub type Told = Answered(tenants.effects.Answer) | Listed(List[Bytes]) | Routed(
     runner.wire_client.Route) | Fetched(iface.EffectResult) | Acted(directory_kernel.Outcome)
-    | Renewed(directory_kernel.BoatTokens) | Nothing
+    | Renewed(directory_kernel.BoatTokens) | Offered(String) | Nothing
 
 pub type Outside = scoped fn(Ask) -> Told waits
 
@@ -349,10 +352,39 @@ fn act_outside(mut w: Worker, act: directory_kernel.Act, outside: Outside) -> Re
     }
 }
 
+/// Hands one provision order to its host's queue (§4.4), a create with the offer of its slot.
+/// An order whose offer cannot be written yet stays claimed: its claim runs out and the kernel
+/// repeats it.
+fn order(mut w: Worker, id: runner.triggers.Id, fence: u64, take job: directory_kernel.Act,
+    outside: Outside) -> Result[(), String] waits {
+    let offer = match job {
+        HostCreate(_, slot, _, _) => {
+            let brief: Option[directory.SlotBrief] = home_call(mut w,
+                runner.client.unrecovered_entry(code.describe(directory.offer_brief)), clone(slot))?
+            let Some(take of) = take brief else {
+                return Ok(())
+            }
+            let Offered(take text) = outside(Offer(clone(slot), take of)) else {
+                return Ok(())
+            }
+            Some(take text)
+        },
+        _ => None,
+    }
+    home_call(mut w, runner.client.transact_entry(code.describe(directory.host_order)),
+        directory.Ordered(id: id, fence: fence, order: directory.HostOrder(job: take job,
+        offer: take offer)))
+}
+
 /// Performs one claimed job and reports it.
 fn perform(mut w: Worker, take held: runner.triggers.Claimed[directory_kernel.Act],
     outside: Outside) -> Result[(), String] waits {
     let runner.triggers.Claimed(id: id, fence: fence, arg: take job, ..) = take held
+    match job {
+        HostCreate(_, _, _, _) => return order(mut w, id, fence, take job, outside),
+        HostDestroy(_, _, _) => return order(mut w, id, fence, take job, outside),
+        _ => {},
+    }
     let outcome: Option[directory_kernel.Outcome] = match job {
         Child(child) => match child.call {
             Ensure(_) => ensure(mut w, child, outside)?,

@@ -220,7 +220,8 @@ pkg fn order(link: agent.Link, events: Receiver[agent.In], clock: Clock, id: u64
 
 /// What stands for everything outside the two Places in a law that runs the Directory's worker:
 /// the platform's `places` (the one child, already listening at `reach`), the git remote (it
-/// holds `fetched`) and Boat (it never answers). Everything asked of it is kept.
+/// holds `fetched`) and Boat (it never answers). Offers are written with the worker's own code
+/// under the law's key. Everything asked of it is kept.
 pkg type World {
     /// The `Repo` class and the hub secret, as the Directory process holds them.
     grant: tenants.effects.Grant,
@@ -234,7 +235,20 @@ pkg type World {
     /// The remote and the ref of each read.
     read: List[(String, iface.Forge)],
     /// The slot of each VM asked of Boat.
-    created: List[directory_kernel.SlotKey]
+    created: List[directory_kernel.SlotKey],
+    offers: work.outside.Offers
+}
+
+/// The origins the law's offers name.
+pkg const FRONT: String = "https://front.example"
+
+pkg const BROKER: String = "https://broker.example"
+
+pkg const BUCKET: String = "https://bucket.example"
+
+/// The offers of the Directory the law runs, signed with `SIGNING_KEY`.
+pkg fn law_offers(random: Random) -> work.outside.Offers {
+    work.outside.offering(signer(random, SIGNING_KEY), FRONT, BROKER, BUCKET)
 }
 
 /// The Directory process's grant for the `Repo` class `p`, under the law's hub secret.
@@ -260,6 +274,7 @@ fn told(mut world: World, ask: work.Ask) -> work.Told waits {
             list.push(mut world.read, (string.from(remote), clone(req.ref_name)))
             Fetched(FetchDone(clone(world.fetched)))
         },
+        Offer(slot, brief) => work.outside.offered(world.offers, slot, brief),
         Act(BoatCreate(slot, _, _, _), _) => {
             list.push(mut world.created, clone(slot))
             Nothing

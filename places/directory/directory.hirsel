@@ -158,16 +158,12 @@ pub fn job_key(j: directory_kernel.Act) -> Option[Bytes] {
     Some(take out)
 }
 
-fn queue_of(j: directory_kernel.Act) -> Bytes {
-    match j {
-        HostCreate(host, _, _, _) => host_queue(host),
-        HostDestroy(host, _, _) => host_queue(host),
-        _ => work_queue(),
-    }
-}
-
 fn job_release() -> runner.triggers.Entry[runner.triggers.Released[directory_kernel.Act]] {
     result.unwrap(runner.triggers.transact(code.describe(job_released)))
+}
+
+fn order_release() -> runner.triggers.Entry[runner.triggers.Released[HostOrder]] {
+    result.unwrap(runner.triggers.transact(code.describe(order_released)))
 }
 
 fn tick_entry() -> runner.triggers.Entry[u64] {
@@ -178,14 +174,30 @@ fn tick_entry() -> runner.triggers.Entry[u64] {
 pub fn entries() -> runner.triggers.Entries {
     let mut out = runner.triggers.empty_entries()
     result.unwrap(runner.triggers.allow(mut out, job_release()))
+    result.unwrap(runner.triggers.allow(mut out, order_release()))
     result.unwrap(runner.triggers.allow(mut out, tick_entry()))
     take out
 }
 
 /// A claim holds a job for a minute, twice the kernel's own call timeout. A job whose claim ran
 /// out is dropped: the kernel repeats the act, and `job_released` queues a child's again.
+/// Every act, a provision order included, is the worker's first.
 fn jobs() -> runner.triggers.Family[directory_kernel.Act] {
     result.unwrap(runner.triggers.family(b"work", 60000u64, 1u64, job_release()))
+}
+
+/// A provision order on a host's queue (§4.4): the kernel's `HostCreate` or `HostDestroy`, and
+/// for a create the offer the worker wrote and signed for its slot (§4.1), which hostd places in
+/// MMDS. A destroy carries none.
+pub type HostOrder: codec + send {
+    job: directory_kernel.Act,
+    offer: Option[String]
+}
+
+/// The orders on the hosts' queues, held as long as the worker's jobs. One whose claim ran out
+/// is dropped, and the kernel repeats the act.
+fn orders() -> runner.triggers.Family[HostOrder] {
+    result.unwrap(runner.triggers.family(b"host", 60000u64, 1u64, order_release()))
 }
 
 fn queue_job(mut tx: store.Tx, h: Tables, take j: directory_kernel.Act) -> Result[(), Fault] {
@@ -195,8 +207,7 @@ fn queue_job(mut tx: store.Tx, h: Tables, take j: directory_kernel.Act) -> Resul
     if let Some(_) = store.fetch(tx, h.pending, clone(key)) ?=> stored {
         return Ok(())
     }
-    let to = queue_of(j)
-    let id = runner.triggers.enqueue(mut tx, h.q, entries(), jobs(), take to, take j,
+    let id = runner.triggers.enqueue(mut tx, h.q, entries(), jobs(), work_queue(), take j,
         AfterCommit) ?=> queue
     store.put(mut tx, h.pending, take key, id) ?=> stored
     Ok(())
@@ -284,6 +295,12 @@ fn job_released(mut tx: store.Tx, h: Tables, _author: runner.Caller,
     Ok(())
 }
 
+/// A provision order whose claim ran out. The kernel repeats the act by itself.
+fn order_released(mut tx: store.Tx, h: Tables, _author: runner.Caller,
+    take item: runner.triggers.Released[HostOrder]) -> Result[(), Fault] {
+    forget(mut tx, h, item.arg.job, item.id)
+}
+
 fn ready_table(h: Tables) -> store.Table[runner.triggers.Slot, ()] {
     runner.triggers.ready_table(h.q)
 }
@@ -314,23 +331,57 @@ pub fn host_ready(tx: store.Tx, h: Tables, caller: runner.Caller, take _key: Byt
     } else {
         list.new()
     }
-    runner.triggers.ready_answer(h.q, jobs(), name)
+    runner.triggers.ready_answer(h.q, orders(), name)
 }
 
 /// hostd claims its next provision order. Claiming is how the host is heard (§4.4 Host loss), so
 /// the claim first tells the kernel the host is alive.
 pub fn host_claim(mut tx: store.Tx, h: Tables, caller: runner.Caller, take _key: Bytes) -> Result[
-    Option[runner.triggers.Claimed[directory_kernel.Act]], Fault] {
+    Option[runner.triggers.Claimed[HostOrder]], Fault] {
     let id = host_of(caller)?
     let now = store.info(mut tx).at
     let acts = directory_kernel.host_alive(mut tx, h.k, now, id) ?=> fault
     settle(mut tx, h, take acts)?
-    let handed = runner.triggers.claim(mut tx, h.q, jobs(), host_queue(id), caller) ?=> queue
+    let handed = runner.triggers.claim(mut tx, h.q, orders(), host_queue(id), caller) ?=> queue
     Ok(take handed)
 }
 
-/// Who may complete `job`: the host it is for completes its provision orders, the worker the
-/// rest.
+/// A provision order the worker claimed from `work`, with the offer it wrote for a create.
+pub type Ordered: codec + send {
+    id: runner.triggers.Id,
+    fence: u64,
+    order: HostOrder
+}
+
+/// The worker hands a provision order to its host's queue: the `work` item is done, and the
+/// order is the act's one pending item until its host completes it (`job_done`).
+pub fn host_order(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Ordered) -> Result[(),
+    Fault] {
+    worker(caller)?
+    let Ordered(id: id, fence: fence, order: take order) = take a
+    let to = match order.job {
+        HostCreate(host, _, _, _) => match order.offer {
+            Some(_) => host_queue(host),
+            None => return Error(Invalid("a create order carries its offer")),
+        },
+        HostDestroy(host, _, _) => match order.offer {
+            Some(_) => return Error(Invalid("a destroy order carries no offer")),
+            None => host_queue(host),
+        },
+        _ => return Error(Invalid("not a provision order")),
+    }
+    let Some(take key) = job_key(order.job) else {
+        return Error(Invalid("not a provision order"))
+    }
+    runner.triggers.complete(mut tx, h.q, id, fence, caller) ?=> queue
+    let next = runner.triggers.enqueue(mut tx, h.q, entries(), orders(), take to, take order,
+        AfterCommit) ?=> queue
+    store.put(mut tx, h.pending, take key, next) ?=> stored
+    Ok(())
+}
+
+/// Who may complete `job`: the host it is for completes its provision orders (the worker hands
+/// them on with `host_order`), the worker the rest.
 fn performer(caller: runner.Caller, job: directory_kernel.Act) -> Result[(), Fault] {
     let host = match job {
         HostCreate(host, _, _, _) => host,
@@ -746,13 +797,18 @@ pub fn leases(tx: store.Tx, h: Tables, caller: runner.Caller, take _unit: ()) ->
 }
 
 // ---- What the Boat driver reads (§4.3) --------------------------------------------------------
-/// The slot a Boat create is for: its machine size, the key epoch and `Reach.base` of its
+/// What the offer of a slot is written from (§4.1): the key epoch and `Reach.base` of its
 /// repository's child, and when its pack token dies.
 pub type SlotBrief: codec + send {
-    size: String,
     epoch: u32,
     reach: String,
     token_exp_ms: u64
+}
+
+/// The slot a Boat create is for: its machine size and its offer's brief.
+pub type BoatSlot: codec + send {
+    size: String,
+    brief: SlotBrief
 }
 
 /// What one Boat call needs of the Place: the linked account, its tokens still wrapped, and the
@@ -762,10 +818,23 @@ pub type BoatBrief: codec + send {
     access: Bytes,
     refresh: Bytes,
     expires_ms: u64,
-    slot: Option[SlotBrief]
+    slot: Option[BoatSlot]
 }
 
-fn slot_brief(tx: store.Tx, h: Tables, key: directory_kernel.SlotKey) -> Result[Option[SlotBrief],
+/// The brief of a slot whose repository's child is reached. `None` otherwise.
+fn slot_brief(tx: store.Tx, h: Tables, key: directory_kernel.SlotKey, row: directory_kernel.Slot) ->
+    Option[SlotBrief] {
+    let Ok(Some(saved)) = tenants.directory.row(tx, h.k.places, iface.repo_id(key.repo)) else {
+        return None
+    }
+    let Some(reach) = view saved.entry.reach else {
+        return None
+    }
+    Some(SlotBrief(epoch: saved.entry.epoch, reach: string.from(reach.base),
+        token_exp_ms: row.token_exp_ms))
+}
+
+fn boat_slot(tx: store.Tx, h: Tables, key: directory_kernel.SlotKey) -> Result[Option[BoatSlot],
     Fault] {
     let Some(row) = store.fetch(tx, h.k.slots, key) ?=> stored else {
         return Ok(None)
@@ -773,14 +842,23 @@ fn slot_brief(tx: store.Tx, h: Tables, key: directory_kernel.SlotKey) -> Result[
     let Boat(size) = view row.driver else {
         return Ok(None)
     }
-    let Ok(Some(saved)) = tenants.directory.row(tx, h.k.places, iface.repo_id(key.repo)) else {
+    let Some(take brief) = slot_brief(tx, h, key, row) else {
         return Ok(None)
     }
-    let Some(reach) = view saved.entry.reach else {
+    Ok(Some(BoatSlot(size: string.from(size), brief: take brief)))
+}
+
+/// The worker reads what the offer of a host slot is written from, for its create order.
+pub fn offer_brief(mut tx: store.Tx, h: Tables, caller: runner.Caller,
+    take key: directory_kernel.SlotKey) -> Result[Option[SlotBrief], Fault] {
+    worker(caller)?
+    let Some(row) = store.fetch(tx, h.k.slots, key) ?=> stored else {
         return Ok(None)
     }
-    Ok(Some(SlotBrief(size: string.from(size), epoch: saved.entry.epoch, reach: string.from(
-        reach.base), token_exp_ms: row.token_exp_ms)))
+    if let None = row.host {
+        return Ok(None)
+    }
+    Ok(slot_brief(tx, h, key, row))
 }
 
 /// The worker reads what a Boat call needs. `None` while no account is linked.
@@ -791,7 +869,7 @@ pub fn boat_brief(mut tx: store.Tx, h: Tables, caller: runner.Caller, take slot:
         return Ok(None)
     }
     let of_slot = match slot {
-        Some(key) => slot_brief(tx, h, key)?,
+        Some(key) => boat_slot(tx, h, key)?,
         None => None,
     }
     Ok(Some(BoatBrief(org: string.from(account.org), access: clone(account.access), refresh: clone(
@@ -908,6 +986,8 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
         clone(h.q)
     })
     runner.transact_recovered(mut r, code.describe(job_released), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(order_released), WIDE_BYTES,
+        runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(tick), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(jobs_ready), ready_slots()?, ENTRY_BYTES,
         runner.DEFAULT_STEPS)?
@@ -916,6 +996,7 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
     runner.query_as(mut r, code.describe(host_ready), ready_slots()?, ENTRY_BYTES,
         runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(host_claim), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(host_order), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(census), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(effect), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(hook), WIDE_BYTES, runner.DEFAULT_STEPS)?
@@ -926,6 +1007,8 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
     runner.transact_recovered(mut r, code.describe(member_set), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(boat_connect), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(boat_brief), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(offer_brief), WIDE_BYTES,
+        runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(boat_renewed), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(host_put), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(secret_set), ENTRY_BYTES, runner.DEFAULT_STEPS)?

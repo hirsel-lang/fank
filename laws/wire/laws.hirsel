@@ -320,7 +320,7 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     let mut world = World(grant: class_grant(p), net: net, child: there, fetched: iface.Fetched(
         sha: commit(), head_src: Some(boat_pipeline()), base_src: None, changed: list.new(),
         oids: list.new(), author_email: string.from("ada@example.com")), ways: list.new(),
-        read: list.new(), created: list.new())
+        read: list.new(), created: list.new(), offers: law_offers(random))
     // The class key of repository 1 at key epoch 1 (SPEC §1.1), written without fank's helpers.
     let mut id_part: Bytes = list.new()
     list.put_word_be(mut id_part, 1u64)
@@ -329,6 +329,7 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     let class_key = tenants.directory.key(tenants.keys.join(id_parts), 1u32)
     // The child is ensured, given its settings and reported.
     let mut active = false
+    let mut child_base = string.new()
     for _ in 0u64 .. 60u64 {
         let _ = fleet_turn(mut w, mut world, 100u64)?
         if let Some(seen) = looked(mut ada_home, tasks, "hirsel-lang/fank")? {
@@ -354,6 +355,7 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
                         return Error("the worker asked for a route the platform did not answer")
                     }
                 }
+                child_base = string.from(listed[0].reach.base)
                 active = true
                 break
             }
@@ -429,6 +431,7 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
             return Error("Boat was asked for a VM of another run")
         }
     }
+    host_create_carries_its_offer(tasks, net, clock, random, home, mut w, mut world, child_base)?
     // A grant made in the Directory, and its removal.
     let grant_entry: runner.client.Callee[directory.MemberChange, Result[(), directory.Fault]] =
         runner.client.transact_entry(code.describe(directory.member_set))
@@ -617,14 +620,39 @@ fn broker_serves_live_leases_only(clock: Clock, random: Random, tasks: Tasks, ne
     if list.len(leases_of(mut ada_home, tasks)?) != 0 {
         return Error("a person was shown a lease")
     }
-    // The provision order: h1's queue, not h2's.
-    let claim_entry: runner.client.Callee[Bytes, Result[Option[runner.triggers.Claimed[
+    // The provision order: the worker's first, then h1's queue, not h2's. The law is the worker
+    // and hands the create on with an offer of its own; `fleet_serves_an_added_repository` reads
+    // the worker's.
+    let job_entry: runner.client.Callee[Bytes, Result[Option[runner.triggers.Claimed[
         directory_kernel.Act]], directory.Fault]] = runner.client.transact_entry(code.describe(
+        directory.job_claim))
+    let mut forwarded = false
+    for _ in 0u64 .. 100u64 {
+        if let Some(take got) = fleet_call(mut w, job_entry, list.new())? {
+            if let HostCreate(_, created, _, _) = got.arg {
+                if created == slot {
+                    fleet_call(mut w, runner.client.transact_entry(code.describe(
+                        directory.host_order)), directory.Ordered(id: got.id, fence: got.fence,
+                        order: directory.HostOrder(job: clone(got.arg), offer: Some(string.from(
+                        "the law's offer")))))?
+                    forwarded = true
+                    break
+                }
+            }
+        } else {
+            pause(clock)
+        }
+    }
+    if !forwarded {
+        return Error("the worker was never handed the placed slot's create")
+    }
+    let claim_entry: runner.client.Callee[Bytes, Result[Option[runner.triggers.Claimed[
+        directory.HostOrder]], directory.Fault]] = runner.client.transact_entry(code.describe(
         directory.host_claim))
     if let Some(_) = fleet_call(mut h2, claim_entry, list.new())? {
         return Error("h2 was handed an order for a pack placed on h1")
     }
-    let mut handed: Option[runner.triggers.Claimed[directory_kernel.Act]] = None
+    let mut handed: Option[runner.triggers.Claimed[directory.HostOrder]] = None
     for _ in 0u64 .. 100u64 {
         if let Some(take got) = fleet_call(mut h1, claim_entry, list.new())? {
             handed = Some(take got)
@@ -635,16 +663,16 @@ fn broker_serves_live_leases_only(clock: Clock, random: Random, tasks: Tasks, ne
     let Some(take held) = take handed else {
         return Error("h1 was never handed the pack's provision order")
     }
-    let ours_created = match held.arg {
+    let ours_created = match held.arg.job {
         HostCreate(_, created, _, _) => created == slot,
         _ => false,
     }
-    if !ours_created {
-        return Error("h1's first order is not the create of the placed slot")
+    if !ours_created || held.arg.offer != Some(string.from("the law's offer")) {
+        return Error("h1's first order is not the create of the placed slot, with its offer")
     }
     fleet_call(mut h1, runner.client.transact_entry(code.describe(directory.job_done)),
-        directory.Done(id: held.id, fence: held.fence, job: clone(held.arg), outcome: Some(HostUp(
-        slot))))?
+        directory.Done(id: held.id, fence: held.fence, job: clone(held.arg.job), outcome: Some(
+        HostUp(slot))))?
     // The broker, fed by h1's session, on plain TCP: TLS is the runtime's.
     let (asks, inbox): (Sender[broker.Ask], Receiver[broker.Ask]) = channel.new(64)
     let registry = task.spawn(tasks, bytes 1_048_576, take inbox, broker.registry_task)
@@ -765,6 +793,95 @@ fn broker_serves_live_leases_only(clock: Clock, random: Random, tasks: Tasks, ne
         Ok(Stopped(_)) => Ok(()),
         _ => Error("the Directory's Place did not stop"),
     }
+}
+
+/// A Firecracker pack placed on host h1 of repository 1 (Active, its child at `child_base`):
+/// h1 is handed its create order with the offer of its slot (SPEC §4.1, §4.4), and completes
+/// it. The expected offer and token claims are the spec's, written out here: the Front origin
+/// and the child's path, the law's broker and bucket, the pack, and a pack token the
+/// Directory's key signed for audience `r-1.1`, action `Pack`, the 16-byte big-endian subject
+/// and the order's own kill deadline as its expiry.
+fn host_create_carries_its_offer(tasks: Tasks, net: Net, clock: Clock, random: Random, home: Addr,
+    mut w: work.Worker, mut world: World, child_base: String) -> Result[(), String] waits {
+    let ours = signer(random, SIGNING_KEY)
+    let until = host.wall_ms(clock) + 600000u64
+    let mut admin = dial_keys(tasks, net, clock, random, home, Some(mint(ours, "", Cli, text_bytes(
+        "google:ada"), until)), directory.entry_keys()) ?=> |_| "ada could not connect"
+    fleet_call(mut admin, runner.client.transact_entry(code.describe(directory.host_put)),
+        directory.HostPut(id: text_bytes("h1"), host: fc_host(Active)))?
+    let mut demander = dial_keys(tasks, net, clock, random, home, Some(mint(ours, "fleet",
+        Directory, list.new(), until)), directory.entry_keys()) ?=> |_| "no worker session"
+    let effect_entry: runner.client.Callee[directory_kernel.EffectItem, Result[
+        directory.EffectAnswer, directory.Fault]] = runner.client.transact_entry(code.describe(
+        directory.effect))
+    let pack = iface.PackRef(run: 900u64, pack: 0u32, gen: 1u32)
+    let _ = fleet_call(mut demander, effect_entry, directory_kernel.EffectItem(repo: 1u64,
+        effect: Demand(iface.DemandReq(pack: pack, class: Trusted, driver: Firecracker(2, 2048),
+        policy: law_policy(443u16), ttl_ms: 600000u64))))?
+    let mut h1 = dial_keys(tasks, net, clock, random, home, Some(mint(ours, "fleet", Host,
+        text_bytes("h1"), until)), directory.entry_keys()) ?=> |_| "h1 could not connect"
+    let claim_entry: runner.client.Callee[Bytes, Result[Option[runner.triggers.Claimed[
+        directory.HostOrder]], directory.Fault]] = runner.client.transact_entry(code.describe(
+        directory.host_claim))
+    let mut handed: Option[runner.triggers.Claimed[directory.HostOrder]] = None
+    for _ in 0u64 .. 100u64 {
+        let _ = fleet_turn(mut w, mut world, 100u64)?
+        if let Some(take got) = fleet_call(mut h1, claim_entry, list.new())? {
+            handed = Some(take got)
+            break
+        }
+    }
+    let Some(take held) = take handed else {
+        return Error("h1 was never handed the Firecracker pack's create order")
+    }
+    let slot = directory_kernel.SlotKey(repo: 1u64, run: 900u64, pack: 0u32, gen: 1u32)
+    let deadline = match held.arg.job {
+        HostCreate(_, created, _, vm) => if created == slot {
+            vm.deadline_ms
+        } else {
+            return Error("h1's order is the create of another slot")
+        },
+        _ => return Error("h1's first order is not a create"),
+    }
+    let Some(written) = view held.arg.offer else {
+        return Error("the create order carries no offer")
+    }
+    let Some(path) = std.string.strip_suffix(child_base, "/hirsel") else {
+        return Error("the child's base is not a /hirsel path")
+    }
+    let head =
+        "{\"v\":1,\"place\":\"https://front.example\(path)\",\"broker\":\"https://broker.example\",\"bucket\":\"https://bucket.example\",\"pack\":{\"run\":900,\"pack\":0,\"gen\":1},\"token\":\""
+    let Some(rest) = std.string.strip_prefix(written, head) else {
+        return Error(
+            "the offer does not name the child's place, the broker, the bucket and the pack")
+    }
+    let Some(bearer) = std.string.strip_suffix(rest, "\"}") else {
+        return Error("the offer does not end with its token")
+    }
+    let key = std.jwt.ed25519_key(unhex(VERIFY_KEY)) ?=> |_| "no verify key"
+    let Some(claims) = token.verify(string.from(bearer), key, host.wall_ms(clock)) else {
+        return Error("the offer's token is not signed by the Directory's key")
+    }
+    let mut subject: Bytes = list.new()
+    list.put_word_be(mut subject, 900u64)
+    list.append(mut subject, b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    let is_pack = match claims.action {
+        Pack => true,
+        _ => false,
+    }
+    if claims.audience != "r-1.1" || !is_pack || claims.subject != subject {
+        return Error("the offer's token is not the pack token of the slot's pack")
+    }
+    if claims.expires_ms != deadline {
+        return Error("the offer's token dies otherwise than the order's VM")
+    }
+    fleet_call(mut h1, runner.client.transact_entry(code.describe(directory.job_done)),
+        directory.Done(id: held.id, fence: held.fence, job: clone(held.arg.job), outcome: Some(
+        HostUp(slot))))?
+    runner.client.close(take h1)
+    runner.client.close(take demander)
+    runner.client.close(take admin)
+    Ok(())
 }
 
 // ---- The broker law's harness -----------------------------------------------------------------
