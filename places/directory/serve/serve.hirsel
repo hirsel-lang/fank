@@ -13,8 +13,8 @@ const KEY_USE: String = "sign(ed25519)"
 /// An Ed25519 public key (RFC 8032 §5.1.5).
 const PUBLIC_BYTES: u64 = 32
 
-/// What the worker's turns spend beside the Place's own task: its wire sessions, one git
-/// answer of 64 MiB at most and the objects read from it.
+/// The worker's own task: its wire sessions, one git answer of 64 MiB at most and the objects
+/// read from it.
 const WORKING_BYTES: u64 = 268_435_456
 
 const WAY_MS: u64 = 10_000
@@ -163,8 +163,8 @@ fn ready(watching: Receiver[Receiver[runner.Phase]]) -> bool waits {
 }
 
 // ---- The worker's outside (§1.3) --------------------------------------------------------------
-/// What the Directory process answers its worker with.
-type Held {
+/// What the Directory process answers its worker with. It moves into the worker's own task.
+type Held: send {
     grant: tenants.effects.Grant,
     git: work.outside.Git,
     driver: work.outside.Driver,
@@ -215,6 +215,21 @@ fn work_until(o: Held, ended: Receiver[()], signing: Secret, public: Bytes, home
     }
 }
 
+/// The worker's own task: everything `work_until` needs, moved out of the main task.
+type Working: send {
+    held: Held,
+    ended: Receiver[()],
+    signing: Secret,
+    public: Bytes,
+    home: Addr,
+    tasks: Tasks,
+    random: Random
+}
+
+fn work_task(take w: Working) waits {
+    work_until(w.held, w.ended, w.signing, w.public, w.home, w.tasks, w.random)
+}
+
 /// `d` is the Directory's store, `state` holds `directory.json` and the wrapped signing key.
 /// `kek` (use `wrap`) wraps that key and the Boat tokens, `hub` (use `mac`) derives each child's
 /// seed (TEN-6), `boat_client` is the Boat OAuth client's secret, whose id is `BOAT_CLIENT_ID`.
@@ -238,15 +253,16 @@ pub fn main(d: Dir, state: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, 
         let s = settings(state) ?=> refused
         let signing = signing_key(state, random, kek) ?=> refused
         let public = verify_key(signing) ?=> refused
-        let Ok(take provider) = boat.connect(n, c, tasks, vars, secret.share(boat_client),
-            secret.share(kek), None) else {
+        // The pools stay in this task for the worker's whole life; the worker holds handles.
+        let Ok((boat_pool, take provider)) = boat.connect(n, c, tasks, vars, secret.share(
+            boat_client), secret.share(kek), None) else {
             return Error(refused("fank-directory: no Boat client (BOAT_CLIENT_ID)"))
         }
         let Some(take driver) = work.outside.driver(take provider, std.jwt.signer(EdDsa, random,
             secret.share(signing)), c, s.front, s.broker, s.bucket) else {
             return Error(refused("fank-directory: directory.json names an origin with no host"))
         }
-        let Some(take git) = work.outside.git(n, c, tasks) else {
+        let Some((git_pool, take git)) = work.outside.git(n, c, tasks) else {
             return Error(refused("fank-directory: no HTTP client for git"))
         }
         let mut classes: Map[String, places.Places] = map.new()
@@ -259,17 +275,33 @@ pub fn main(d: Dir, state: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, 
         let (watch, watching): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
             channel.new(1u64)
         let (ending, ended): (Sender[()], Receiver[()]) = channel.new(1u64)
-        let place = match task.try_spawn(tasks, bytes int.saturating_add(need, WORKING_BYTES),
-            Hosted(config: take configured, stop: take stop, status: latest.handle(status),
-            watch: take watch, ended: take ending, errors: errors), host_place) {
+        let place = match task.try_spawn(tasks, bytes need, Hosted(config: take configured,
+            stop: take stop, status: latest.handle(status), watch: take watch, ended: take ending,
+            errors: errors), host_place) {
             Ok(take spawned) => take spawned,
             Error((take cap, _)) => return Error(Start(runner.hosting_shortage(take cap))),
         }
+        let mut worker: Option[Task[()]] = None
         if ready(watching) {
             if let Some(home) = latest.read(status).addr {
-                work_until(held, ended, signing, public, home, tasks, random)
+                let working = Working(held: take held, ended: take ended, signing: secret.share(
+                    signing), public: clone(public), home, tasks, random)
+                match task.try_spawn(tasks, bytes WORKING_BYTES, take working, work_task) {
+                    Ok(take spawned) => {
+                        worker = Some(take spawned)
+                    },
+                    Error(_) => {
+                        let _ = stderr.write(errors,
+                            "fank-directory: no room for the worker task\n")
+                    },
+                }
             }
         }
+        if let Some(take w) = take worker {
+            let _ = task.join(take w)
+        }
+        drop(take boat_pool)
+        drop(take git_pool)
         match task.join(take place) {
             Ok(take outcome) => Ok((take outcome) ?=> Start),
             Error(_) => Error(Start(Missing("operate"))),

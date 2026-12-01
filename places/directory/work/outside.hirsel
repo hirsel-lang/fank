@@ -55,17 +55,21 @@ const GIT_BODY_MAX: u64 = 67_108_864
 
 const GIT_MS: u64 = 60_000
 
-/// The HTTP client the git reads go out on, verified under WebPKI trust.
-pub opaque type Git {
-    pool: std.http_client.Pool,
+/// The HTTP client the git reads go out on, verified under WebPKI trust. It holds a handle on
+/// the pool `git` returns beside it; its reads end when that pool is dropped.
+pub opaque type Git: send {
+    client: std.http_client.Client,
     clock: Clock
 }
 
-pub fn git(net: Net, clock: Clock, tasks: Tasks) -> Option[Git] {
+pub fn git(net: Net, clock: Clock, tasks: Tasks) -> Option[(std.http_client.Pool, Git)] {
     let mut bounds = std.http_client.limits(GIT_BODY_MAX)
     bounds.redirects = Return
     match std.http_client.pool(net, clock, tasks, System, bounds) {
-        Ok(take pool) => Some(Git(pool: take pool, clock: clock)),
+        Ok(take pool) => {
+            let client = std.http_client.handle(pool)
+            Some((take pool, Git(client: take client, clock: clock)))
+        },
         Error(_) => None,
     }
 }
@@ -86,8 +90,8 @@ fn upload_pack(g: Git, remote: String, body: Bytes) -> Result[Bytes, gitread.Git
     let mut answer: Bytes = list.new()
     let asked = std.http_client.Fetch(method: string.from("POST"), url: "\(remote)/git-upload-pack",
         headers: take headers, body: take segments)
-    let head = match std.http_client.fetch_all(std.http_client.handle(g.pool), mut answer,
-        take asked, std.clock.deadline_after_ms(host.mono_ns(g.clock), GIT_MS)) {
+    let head = match std.http_client.fetch_all(g.client, mut answer, take asked,
+        std.clock.deadline_after_ms(host.mono_ns(g.clock), GIT_MS)) {
         Ok(take h) => take h,
         Error(_) => return Error(Unreached("the remote did not answer")),
     }
@@ -205,7 +209,7 @@ const AGENT_START: String = "setsid /opt/fank/hirsel-run /opt/fank/agent.image &
 
 /// The Directory's Boat driver: the linked account's API, the key that signs pack tokens, and
 /// the three origins a guest may reach.
-pub opaque type Driver {
+pub opaque type Driver: send {
     provider: boat.Provider,
     signer: std.jwt.Signer,
     clock: Clock,

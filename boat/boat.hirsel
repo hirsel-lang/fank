@@ -36,8 +36,10 @@ pub type Identity: codec + send {
     preferred_name: Option[String],
 }
 
-pub opaque type Provider {
-    pool: std.http_client.Pool,
+/// The Boat client. It holds a handle on the pool `connect` returns beside it, so it can move to
+/// another task; its fetches end when that pool is dropped.
+pub opaque type Provider: send {
+    client: std.http_client.Client,
     origin: String,
     tls_use: String,
     clock: Clock,
@@ -53,7 +55,8 @@ fn join(left: String, right: String) -> String {
 }
 
 pub fn connect(net: Net, clock: Clock, tasks: Tasks, vars: Env, take client_secret: Secret,
-    take wrapping_key: Secret, take mock: Option[(String, Bytes)]) -> Result[Provider, Error] {
+    take wrapping_key: Secret, take mock: Option[(String, Bytes)]) -> Result[(std.http_client.Pool,
+    Provider), Error] {
     let Ok(Some(id)) = env.get(vars, "BOAT_CLIENT_ID") else {
         return Error(Config)
     }
@@ -86,9 +89,10 @@ pub fn connect(net: Net, clock: Clock, tasks: Tasks, vars: Env, take client_secr
     http_limits.conns_max = 1
     http_limits.waiters_max = 1
     let pool = std.http_client.pool(net, clock, tasks, take trust, http_limits) ?=> |_| Config
-    Ok(Provider(pool: take pool, origin: take origin, tls_use: string.from(tls_use), clock,
-        client_id: string.from(id), client_secret: take client_secret,
-        wrapping_key: take wrapping_key))
+    let client = std.http_client.handle(pool)
+    Ok((take pool, Provider(client: take client, origin: take origin, tls_use: string.from(tls_use),
+        clock, client_id: string.from(id), client_secret: take client_secret,
+        wrapping_key: take wrapping_key)))
 }
 
 pkg fn header(name: String, value: Bytes) -> std.http_client.Header {
@@ -101,7 +105,7 @@ pkg fn request(p: Provider, method: String, url: String, take headers: List[std.
     let mut response: Bytes = list.new()
     let req = std.http_client.Fetch(method: string.from(method), url: string.from(url),
         headers: take headers, body: take body)
-    let head = std.http_client.fetch_all(std.http_client.handle(p.pool), mut response, take req,
+    let head = std.http_client.fetch_all(p.client, mut response, take req,
         std.clock.deadline_after_ms(host.mono_ns(p.clock), deadline_ms)) ?=> Transport
     let status = std.http_client.status(head)
     if status >= 300 && status < 400 {
