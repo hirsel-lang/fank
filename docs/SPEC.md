@@ -503,6 +503,8 @@ The **offer** is the only thing placed in a guest:
 
 The agent is a pure Hirsel static image run by the runtime-only launcher of Compiler 6236 (`5fa90e91`, on `origin/main`): `hirsel-run /opt/fank/agent.image`, with grants `Exec=/etc/fank/exec.policy step`, `Net` (Resolve; Connect 443 and Tls to the two origins in the offer; listen on `127.0.0.1:3128`), `Clock`, `Tasks`, `Random`, `Dir=/work`. It verifies both origins with ordinary WebPKI trust.
 
+The offer is the file `/work/.fank/offer.json`; the agent's log spools are `/work/.fank/spool-<stream>`. `agent/build.sh` writes the image and the policy. Profile `step` is the guest's own `/usr/bin/env` (pinned) with the one form `[Lit("-i"), Rest]` and cwd label `work` = `/work`, so a command runs as `env -i NAME=VALUE… argv…` and sees exactly the `StepSpec` environment. Each `raw` slot in `StepSpec.slots` is fetched once per attempt from `GET <broker>/raw/<name>` and passed as `<name>=<value>`; those values and the pack token are the agent's redaction needles (§5.4).
+
 ### 4.2 Guest wire protocol
 
 Transport: one wire session (current subprotocol) to `<place>/hirsel` over TLS, opened by the agent, credential = the pack token in Hello. `bind_app` returns Caller issuer `2`, subject `PackRef`. No inbound port on the guest. Client: the generated Hirsel client.
@@ -520,11 +522,11 @@ type Refused = Stale | Gap(u64) | LogCap | Denied(String)
 | 2 | `start` | transact | `(id, StepRef)` → `StepSpec` or `Stale` | Commits `Offered → Started(lease+1)`, `renewed_ms = now`. `StepSpec{fence, commands, env, workdir, timeout_ms, grace_ms, flush_ms, chunk_max, log_cap, slots, egress, inputs, outputs, shell_allowed}`. Inputs leave only in this reply. |
 | 3 | `renew` | 3953 renew (addendum a) | `(id, StepRef, fence)` → `Continue`, `Cancel(grace_ms)` or `Stale` | Every 20 s. On `Stale`, or 70 s without a reply, the agent kills the step and stops sending. |
 | 4 | `append` | transact | `(StepRef, fence, stream: u8, offset: u64, bytes ≤ 131_072)` → `Ack(committed)`, `Gap(committed)`, `LogCap` or `Stale` | §5.1. Also renews. |
-| 5 | `finish` | 3953 complete | `(id, StepRef, fence, exit, artifacts: List[{name, digest, size}])` → `Done`, `Gap(stream, committed)` or `Stale` | Requires every stream's last sent offset to equal `committed`; else `Gap` and the agent flushes first. Writes `Finished`, artifact rows, the cache row, dependents' readiness. |
+| 5 | `finish` | 3953 complete | `(id, StepRef, fence, exit, ends: List[u64], artifacts: List[{name, digest, size}])` → `Done`, `Behind(stream, committed)` or `Stale` | `ends[s]` is how many bytes the agent wrote to stream `s`. Requires `committed[s] == ends[s]` for every stream; else `Behind(s, committed[s])`, and the agent resends that stream from `committed` and finishes again. Writes `Finished`, artifact rows, the cache row, dependents' readiness. |
 | 6 | `leave` | transact | `(PackRef, reason)` → `()` | The agent has no more work. Emits `Release{pack}`. |
 | 7 | `control` | query subscription | `(PackRef)` → one row `{open: bool, cancel: Option[(step, grace_ms)], shell: Option[ShellGrant]}` | Commit-bound push of cancel, drain and shell grant. |
 
-Agent loop: `claim` → `start` → fetch inputs → run commands in order in a fresh `/work/<step>` (stop at the first non-zero exit) → upload outputs → flush logs → `finish` → `claim` … until `control.open` is false, then `leave` and power off. The controller releases the pack regardless of `leave`.
+Agent loop: `claim` → `start` → fetch inputs → run commands in order in a fresh `/work/s<step>-a<attempt>` (stop at the first non-zero exit) → upload outputs → flush logs → `finish` → `claim` … until `control.open` is false, then `leave` and power off. The controller releases the pack regardless of `leave`.
 
 **Cancel.** On `Cancel(grace_ms)` (from `renew` or `control`): SIGTERM to the command, wait `grace_ms`, SIGKILL, `finish(Cancelled)` or `finish(TimedOut)`. `Exec` cannot kill a process group today; stray children die with the VM.
 

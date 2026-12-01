@@ -11,7 +11,7 @@ edges = ["std@1"]
 id = "hirsel.ai/fank/agent@1"
 version = "1.0.0"
 source = "member:agent"
-edges = ["hirsel.ai/fank/iface@1", "std@1"]
+edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank_plan@1", "hirsel.ai/redact@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/fank/broker@1"

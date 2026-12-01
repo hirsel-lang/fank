@@ -1,2 +1,822 @@
-// fank-agent: guest agent, static image under the runtime-only launcher (SPEC §4.1–4.2).
-// Lane 10008 fills this module.
+// fank-agent: the guest agent (SPEC §4.1–4.2, §5.1).
+//
+// The agent is a deterministic machine with no I/O of its own. `handle` applies one event
+// (a controller reply, a lost session, a control row, bytes the step wrote, the step's exit,
+// a finished input fetch or output upload, or the passage of time) and returns the actions
+// the driver carries out: calls to send, the next command to spawn, signals, fetch and
+// upload work, and power-off. `run.hirsel` drives it over Exec, the clock and the wire
+// session; `laws.hirsel` drives it against a fake controller over a lossy network.
+// ---- Guest wire calls (§4.2) ----------------------------------------------------------------
+pub type AppendCall: codec + send {
+    step: iface.StepRef,
+    fence: u32,
+    stream: u8,
+    offset: u64,
+    data: Bytes
+}
+
+pub type FinishCall: codec + send {
+    item: u64,
+    step: iface.StepRef,
+    fence: u32,
+    exit: iface.Exit,
+    /// Each stream's final offset; `finish` is `Behind` unless every one is committed.
+    ends: List[u64],
+    artifacts: List[iface.Artifact]
+}
+
+pub type Call: codec + send = Claim(within_ms: u64) | Start(item: u64, step: iface.StepRef) | Renew(
+    item: u64, step: iface.StepRef, fence: u32) | Append(AppendCall) | Finish(FinishCall) | Leave(
+    pack: iface.PackRef, reason: String)
+
+pub type ClaimReply: codec + send = Claimed(item: u64, step: iface.StepRef) | Empty
+
+pub type StartReply: codec + send = Spec(iface.StepSpec) | StartRefused(iface.Refused)
+
+pub type RenewReply: codec + send = Continue | Cancel(grace_ms: u64) | RenewRefused(iface.Refused)
+
+pub type AppendReply: codec + send = Ack(committed: u64) | AppendRefused(iface.Refused)
+
+/// `Behind` is `finish`'s `Gap(stream, committed)`: a stream was not fully committed.
+pub type FinishReply: codec + send = Done | Behind(stream: u8, committed: u64) | FinishRefused(
+    iface.Refused)
+
+pub type Reply: codec + send = ClaimDone(ClaimReply) | StartDone(StartReply) | RenewDone(RenewReply)
+    | AppendDone(AppendReply) | FinishDone(FinishReply) | Left
+
+pub type CancelOrder: codec + send {
+    step: u32,
+    grace_ms: u64
+}
+
+/// The `control` subscription row (§4.2). The shell grant joins with §5.5 (lane 10013).
+pub type Control: codec + send {
+    open: bool,
+    cancel: Option[CancelOrder]
+}
+
+// ---- Machine interface ------------------------------------------------------------------------
+pub type Event: send = Reply(id: u64, reply: Reply) | Lost | ControlRow(Control) | Wrote(stream: u8,
+    len: u64) | Exited(Termination) | SpawnFailed(String) | Prepared(Result[(), String]) | Uploaded(
+    Result[List[iface.Artifact], String]) | Tick
+
+/// `SendLog` asks the driver to read `len` spool bytes of `stream` from `offset` and send them
+/// as `append`. `Note` is agent diagnostics for stream 2. `Reconnect` drops the session: every
+/// call in flight is treated as lost.
+pub type Action = Send(id: u64, call: Call) | SendLog(id: u64, step: iface.StepRef, fence: u32,
+    stream: u8, offset: u64, len: u64) | Prepare(iface.StepRef) | Spawn(u32) | Signal(Signal)
+    | Upload | Note(String) | Reconnect | PowerOff
+
+pub const STREAMS: u64 = 3
+
+pub const OUTPUT: u8 = 0
+
+pub const DIAGNOSTICS: u8 = 2
+
+pub const RENEW_MS: u64 = 20_000
+
+pub const LEASE_MS: u64 = 70_000
+
+pub const CLAIM_WITHIN_MS: u64 = 25_000
+
+/// A call with no reply after this long is lost with its session.
+pub const CALL_MS: u64 = 35_000
+
+const NEVER: u64 = 18_446_744_073_709_551_615
+
+/// One log stream's offsets. Spool bytes `[committed, written)` are held; `[committed, sent)`
+/// were sent and await their acknowledgement.
+type Lane {
+    committed: u64,
+    sent: u64,
+    written: u64,
+    /// When the oldest unsent byte arrived; 0 when a resend is due at once.
+    since_ms: u64,
+    call: u64,
+    call_ms: u64
+}
+
+/// Why a step is being stopped. SIGTERM is sent at once and SIGKILL at `kill_at`.
+type Why: key = Cancelled | TimedOut
+
+type Stop: key {
+    why: Why,
+    kill_at: u64,
+    killed: bool
+}
+
+/// Work outside the machine that an abandoned attempt still waits for before claiming again.
+type Pending: key = Nothing | Process | Fetching | Storing
+
+type Phase: key = Idle | Claiming | Starting | Restart | Preparing | Running(u32) | Uploading
+    | Draining | Finishing | Abandoned(Pending) | Leaving | Off
+
+pub type Attempt {
+    item: u64,
+    step: iface.StepRef,
+    spec: iface.StepSpec,
+    started_ms: u64,
+    acked_ms: u64,
+    renew_at: u64,
+    renew_call: u64,
+    renew_ms: u64,
+    exit: iface.Exit,
+    artifacts: List[iface.Artifact],
+    stop: Option[Stop],
+    alive: bool
+}
+
+pub type Machine {
+    pack: iface.PackRef,
+    /// Spool capacity per stream in bytes.
+    capacity: u64,
+    next_id: u64,
+    open: bool,
+    phase: Phase,
+    /// The one claim, start, finish or leave call in flight (0 when none) and when it was sent.
+    call: u64,
+    call_ms: u64,
+    claimed: Option[(u64, iface.StepRef)],
+    attempt: Option[Attempt],
+    lanes: List[Lane]
+}
+
+fn fresh_lanes() -> List[Lane] {
+    let mut lanes: List[Lane] = list.new()
+    let mut i: u64 = 0
+    while i < STREAMS {
+        list.push(mut lanes, Lane(committed: 0, sent: 0, written: 0, since_ms: 0, call: 0,
+            call_ms: 0))
+        i += 1
+    }
+    lanes
+}
+
+pub fn new(pack: iface.PackRef, capacity: u64) -> Machine {
+    Machine(pack: pack, capacity: capacity, next_id: 1, open: true, phase: Idle, call: 0,
+        call_ms: 0, claimed: None, attempt: None, lanes: fresh_lanes())
+}
+
+/// Free spool bytes of `stream`: how much the driver may read from the step's pipe now.
+pub fn room(m: Machine, stream: u8) -> u64 {
+    let lane = m.lanes[int.widen(stream)]
+    m.capacity - (lane.written - lane.committed)
+}
+
+/// Bytes of `stream` the step has written in this attempt: the spool offset of the next write.
+pub fn written(m: Machine, stream: u8) -> u64 {
+    m.lanes[int.widen(stream)].written
+}
+
+pub fn off(m: Machine) -> bool {
+    match m.phase {
+        Off => true,
+        _ => false,
+    }
+}
+
+/// The live attempt, if any: the driver reads its spec to spawn commands and move artifacts.
+pub fn attempt(m: Machine) -> Option[View[Attempt]] in m {
+    match m.attempt {
+        Some(a) => Some(view a),
+        None => None,
+    }
+}
+
+/// The earliest monotonic millisecond at which `handle(Tick)` has something to do.
+pub fn deadline(m: Machine, now_ms: u64) -> u64 {
+    let mut at: u64 = NEVER
+    match m.phase {
+        Idle => return now_ms,
+        Restart => return now_ms,
+        Off => return NEVER,
+        _ => {},
+    }
+    if m.call != 0 {
+        at = earliest(at, m.call_ms + CALL_MS)
+    }
+    if let Some(a) = m.attempt {
+        if live(m.phase) {
+            at = earliest(at, a.acked_ms + LEASE_MS)
+            if a.renew_call == 0 {
+                at = earliest(at, a.renew_at)
+            } else {
+                at = earliest(at, a.renew_ms + CALL_MS)
+            }
+            if running(m.phase) && a.stop == None {
+                at = earliest(at, a.started_ms + a.spec.timeout_ms)
+            }
+            for lane in m.lanes {
+                if lane.call != 0 {
+                    at = earliest(at, lane.call_ms + CALL_MS)
+                } else if lane.sent < lane.written {
+                    at = earliest(at, lane.since_ms + a.spec.flush_ms)
+                }
+            }
+        }
+        if let Some(s) = a.stop {
+            if a.alive && !s.killed {
+                at = earliest(at, s.kill_at)
+            }
+        }
+    }
+    at
+}
+
+fn earliest(a: u64, b: u64) -> u64 {
+    if b < a {
+        b
+    } else {
+        a
+    }
+}
+
+fn running(p: Phase) -> bool {
+    match p {
+        Running(_) => true,
+        _ => false,
+    }
+}
+
+/// Phases in which the attempt holds a lease and its logs are flowing.
+fn live(p: Phase) -> bool {
+    match p {
+        Preparing => true,
+        Running(_) => true,
+        Uploading => true,
+        Draining => true,
+        Finishing => true,
+        _ => false,
+    }
+}
+
+fn exit_of(w: Why) -> iface.Exit {
+    match w {
+        Cancelled => Cancelled,
+        TimedOut => TimedOut,
+    }
+}
+
+fn fresh_id(mut m: Machine) -> u64 {
+    let id = m.next_id
+    m.next_id += 1
+    id
+}
+
+fn send(mut m: Machine, mut out: List[Action], take c: Call, now_ms: u64) {
+    let id = fresh_id(mut m)
+    m.call = id
+    m.call_ms = now_ms
+    list.push(mut out, Send(id: id, call: take c))
+}
+
+/// Applies one event at monotonic millisecond `now_ms` and returns the actions it causes.
+pub fn handle(mut m: Machine, take ev: Event, now_ms: u64) -> List[Action] {
+    let mut out: List[Action] = list.new()
+    match take ev {
+        Reply(id, reply: take r) => replied(mut m, mut out, id, take r, now_ms),
+        Lost => lost(mut m, now_ms),
+        ControlRow(take row) => control(mut m, mut out, take row, now_ms),
+        Wrote(stream, len) => wrote(mut m, stream, len, now_ms),
+        Exited(t) => exited(mut m, mut out, t),
+        SpawnFailed(take why) => spawn_failed(mut m, take why),
+        Prepared(take r) => prepared(mut m, mut out, take r),
+        Uploaded(take r) => uploaded(mut m, take r),
+        Tick => {},
+    }
+    poll(mut m, mut out, now_ms)
+    out
+}
+
+// ---- Events -----------------------------------------------------------------------------------
+fn replied(mut m: Machine, mut out: List[Action], id: u64, take r: Reply, now_ms: u64) {
+    if id == 0 {
+        return
+    }
+    if id == m.call {
+        m.call = 0
+        main_reply(mut m, mut out, take r, now_ms)
+        return
+    }
+    let mut renew = false
+    if let Some(a) = m.attempt {
+        renew = a.renew_call == id
+    }
+    if renew {
+        renew_reply(mut m, mut out, take r, now_ms)
+        return
+    }
+    let mut i: u64 = 0
+    while i < STREAMS {
+        if m.lanes[i].call == id {
+            m.lanes[i].call = 0
+            append_reply(mut m, mut out, i, take r, now_ms)
+            return
+        }
+        i += 1
+    }
+    // A reply to a call this machine no longer waits for (an old session): ignored.
+}
+
+fn main_reply(mut m: Machine, mut out: List[Action], take r: Reply, now_ms: u64) {
+    match take r {
+        ClaimDone(Claimed(item, step)) => {
+            m.claimed = Some((item, step))
+            m.phase = Starting
+            send(mut m, mut out, Start(item: item, step: step), now_ms)
+        },
+        ClaimDone(Empty) => {
+            m.phase = Idle
+        },
+        StartDone(Spec(take spec)) => {
+            let Some((item, step)) = m.claimed else {
+                return
+            }
+            m.claimed = None
+            m.lanes = fresh_lanes()
+            m.attempt = Some(Attempt(item: item, step: step, spec: take spec, started_ms: now_ms,
+                acked_ms: now_ms, renew_at: now_ms + RENEW_MS, renew_call: 0, renew_ms: 0,
+                exit: Code(0), artifacts: list.new(), stop: None, alive: false))
+            m.phase = Preparing
+            list.push(mut out, Prepare(step))
+        },
+        StartDone(StartRefused(_)) => {
+            m.claimed = None
+            m.phase = Idle
+        },
+        FinishDone(Done) => {
+            m.attempt = None
+            m.phase = Idle
+        },
+        FinishDone(Behind(stream, committed)) => {
+            let i: u64 = int.widen(stream)
+            if i < STREAMS {
+                rewind(mut m.lanes[i], committed)
+            }
+            m.phase = Draining
+        },
+        FinishDone(FinishRefused(_)) => {
+            m.attempt = None
+            m.phase = Idle
+        },
+        Left => {
+            m.phase = Off
+            list.push(mut out, PowerOff)
+        },
+        _ => {},
+    }
+}
+
+fn renew_reply(mut m: Machine, mut out: List[Action], take r: Reply, now_ms: u64) {
+    let mut grace: Option[u64] = None
+    let mut refused = false
+    if let Some(mut a) = m.attempt {
+        a.renew_call = 0
+        match r {
+            RenewDone(Continue) => {
+                a.acked_ms = now_ms
+            },
+            RenewDone(Cancel(grace_ms)) => {
+                a.acked_ms = now_ms
+                grace = Some(grace_ms)
+            },
+            _ => {
+                refused = true
+            },
+        }
+    }
+    if let Some(g) = grace {
+        stop(mut m, mut out, Cancelled, g, now_ms)
+    }
+    if refused {
+        abandon(mut m, mut out)
+    }
+}
+
+fn append_reply(mut m: Machine, mut out: List[Action], i: u64, take r: Reply, now_ms: u64) {
+    let lane = m.lanes[i]
+    match r {
+        AppendDone(Ack(committed)) => {
+            if committed < lane.committed || committed > lane.written {
+                abandon(mut m, mut out)
+                return
+            }
+            m.lanes[i].committed = committed
+            if lane.sent < committed {
+                m.lanes[i].sent = committed
+            }
+            if let Some(mut a) = m.attempt {
+                a.acked_ms = now_ms
+            }
+        },
+        AppendDone(AppendRefused(Gap(committed))) => {
+            if committed > lane.written {
+                abandon(mut m, mut out)
+                return
+            }
+            rewind(mut m.lanes[i], committed)
+        },
+        _ => abandon(mut m, mut out),
+    }
+}
+
+/// The controller holds `[0, c)`: send again from `c` at once. Bytes below `c` are released.
+fn rewind(mut lane: Lane, c: u64) {
+    if c > lane.committed {
+        lane.committed = c
+    }
+    lane.sent = lane.committed
+    lane.since_ms = 0
+    lane.call = 0
+}
+
+/// The session dropped: every call in flight is lost and is sent again by `poll`.
+fn lost(mut m: Machine, now_ms: u64) {
+    let had = m.call != 0
+    m.call = 0
+    let mut i: u64 = 0
+    while i < STREAMS {
+        let c = m.lanes[i].committed
+        rewind(mut m.lanes[i], c)
+        i += 1
+    }
+    if let Some(mut a) = m.attempt {
+        if a.renew_call != 0 {
+            a.renew_call = 0
+            a.renew_at = now_ms
+        }
+    }
+    if !had {
+        return
+    }
+    match m.phase {
+        Claiming => {
+            m.phase = Idle
+        },
+        Starting => {
+            m.phase = Restart
+        },
+        Finishing => {
+            m.phase = Draining
+        },
+        Leaving => {
+            m.phase = Idle
+        },
+        _ => {},
+    }
+}
+
+fn control(mut m: Machine, mut out: List[Action], take row: Control, now_ms: u64) {
+    m.open = row.open
+    if let Some(order) = row.cancel {
+        let mut ours = false
+        if let Some(a) = m.attempt {
+            ours = a.step.step == order.step && live(m.phase)
+        }
+        if ours {
+            stop(mut m, mut out, Cancelled, order.grace_ms, now_ms)
+        }
+    }
+}
+
+fn wrote(mut m: Machine, stream: u8, n: u64, now_ms: u64) {
+    let i: u64 = int.widen(stream)
+    let lane = m.lanes[i]
+    if lane.written - lane.committed + n > m.capacity {
+        fail("spool overrun: the driver wrote past room()")
+    }
+    if lane.sent == lane.written {
+        m.lanes[i].since_ms = now_ms
+    }
+    m.lanes[i].written = lane.written + n
+}
+
+fn exited(mut m: Machine, mut out: List[Action], t: Termination) {
+    let phase = m.phase
+    if let Some(mut a) = m.attempt {
+        a.alive = false
+        match phase {
+            Running(i) => {
+                if let Some(s) = a.stop {
+                    a.exit = exit_of(s.why)
+                    m.phase = Draining
+                    return
+                }
+                match t {
+                    Exited(0) => {
+                        let next = i + 1
+                        if (int.widen(next) : u64) < list.len(a.spec.commands) {
+                            a.alive = true
+                            m.phase = Running(next)
+                            list.push(mut out, Spawn(next))
+                        } else if list.len(a.spec.outputs) > 0 {
+                            m.phase = Uploading
+                            list.push(mut out, Upload)
+                        } else {
+                            m.phase = Draining
+                        }
+                    },
+                    Exited(code) => {
+                        a.exit = Code(int.widen(code))
+                        m.phase = Draining
+                    },
+                    Signalled(sig) => {
+                        a.exit = Signal(sig)
+                        m.phase = Draining
+                    },
+                }
+                return
+            },
+            _ => {},
+        }
+    }
+    if phase == Abandoned(Process) {
+        m.attempt = None
+        m.phase = Idle
+    }
+}
+
+fn spawn_failed(mut m: Machine, take why: String) {
+    let phase = m.phase
+    if let Some(mut a) = m.attempt {
+        a.alive = false
+        if running(phase) {
+            a.exit = AgentError(take why)
+            m.phase = Draining
+            return
+        }
+    }
+    if phase == Abandoned(Process) {
+        m.attempt = None
+        m.phase = Idle
+    }
+}
+
+fn prepared(mut m: Machine, mut out: List[Action], take r: Result[(), String]) {
+    if m.phase == Abandoned(Fetching) {
+        m.attempt = None
+        m.phase = Idle
+        return
+    }
+    if m.phase != Preparing {
+        return
+    }
+    if let Some(mut a) = m.attempt {
+        if let Some(s) = a.stop {
+            a.exit = exit_of(s.why)
+            m.phase = Draining
+            return
+        }
+        match take r {
+            Ok(()) => {
+                if list.len(a.spec.commands) == 0 {
+                    m.phase = Draining
+                } else {
+                    a.alive = true
+                    m.phase = Running(0)
+                    list.push(mut out, Spawn(0))
+                }
+            },
+            Error(take why) => {
+                a.exit = AgentError(take why)
+                m.phase = Draining
+            },
+        }
+    }
+}
+
+fn uploaded(mut m: Machine, take r: Result[List[iface.Artifact], String]) {
+    if m.phase == Abandoned(Storing) {
+        m.attempt = None
+        m.phase = Idle
+        return
+    }
+    if m.phase != Uploading {
+        return
+    }
+    if let Some(mut a) = m.attempt {
+        if let Some(s) = a.stop {
+            a.exit = exit_of(s.why)
+        } else {
+            match take r {
+                Ok(take done) => {
+                    a.artifacts = take done
+                },
+                Error(take why) => {
+                    a.exit = AgentError(take why)
+                },
+            }
+        }
+        m.phase = Draining
+    }
+}
+
+// ---- Stopping a step --------------------------------------------------------------------------
+/// Cancel or timeout: SIGTERM now, SIGKILL after `grace_ms`, then `finish` with the reason.
+fn stop(mut m: Machine, mut out: List[Action], why: Why, grace_ms: u64, now_ms: u64) {
+    if let Some(mut a) = m.attempt {
+        if a.stop != None {
+            return
+        }
+        a.stop = Some(Stop(why: why, kill_at: now_ms + grace_ms, killed: false))
+        if a.alive {
+            list.push(mut out, Signal(SigTerm))
+            list.push(mut out, Note("fank-agent: stopping the step: SIGTERM\n"))
+        }
+    }
+}
+
+/// The lease is gone (Stale, a refused append, or 70 s without an acknowledgement): kill the
+/// step, stop sending for it, and claim again once nothing outside the machine is running.
+fn abandon(mut m: Machine, mut out: List[Action]) {
+    let phase = m.phase
+    let mut pending: Pending = Nothing
+    if let Some(mut a) = m.attempt {
+        pending = match phase {
+            Preparing => Fetching,
+            Uploading => Storing,
+            _ => if a.alive {
+                Process
+            } else {
+                Nothing
+            },
+        }
+        if a.alive {
+            list.push(mut out, Signal(SigKill))
+        }
+        a.renew_call = 0
+    }
+    m.call = 0
+    let mut i: u64 = 0
+    while i < STREAMS {
+        m.lanes[i].call = 0
+        i += 1
+    }
+    if pending == Nothing {
+        m.attempt = None
+        m.phase = Idle
+    } else {
+        m.phase = Abandoned(pending)
+    }
+}
+
+// ---- Issuing what is due ----------------------------------------------------------------------
+fn poll(mut m: Machine, mut out: List[Action], now_ms: u64) {
+    if expired(m, now_ms) {
+        list.push(mut out, Reconnect)
+        lost(mut m, now_ms)
+    }
+    match m.phase {
+        Idle => {
+            if m.open {
+                m.phase = Claiming
+                send(mut m, mut out, Claim(within_ms: CLAIM_WITHIN_MS), now_ms)
+            } else {
+                m.phase = Leaving
+                let pack = m.pack
+                send(mut m, mut out, Leave(pack: pack, reason: "drained"), now_ms)
+            }
+            return
+        },
+        Restart => {
+            if let Some((item, step)) = m.claimed {
+                m.phase = Starting
+                send(mut m, mut out, Start(item: item, step: step), now_ms)
+            } else {
+                m.phase = Idle
+            }
+            return
+        },
+        _ => {},
+    }
+    if !live(m.phase) {
+        return
+    }
+    let mut lease_gone = false
+    if let Some(a) = m.attempt {
+        lease_gone = now_ms >= a.acked_ms + LEASE_MS
+    }
+    if lease_gone {
+        abandon(mut m, mut out)
+        return
+    }
+    timers(mut m, mut out, now_ms)
+    logs(mut m, mut out, now_ms)
+    if m.phase == Draining && m.call == 0 && flushed(m) {
+        finish(mut m, mut out, now_ms)
+    }
+}
+
+/// Whether any call has waited `CALL_MS` without a reply.
+fn expired(m: Machine, now_ms: u64) -> bool {
+    if m.call != 0 && now_ms >= m.call_ms + CALL_MS {
+        return true
+    }
+    for lane in m.lanes {
+        if lane.call != 0 && now_ms >= lane.call_ms + CALL_MS {
+            return true
+        }
+    }
+    if let Some(a) = m.attempt {
+        if a.renew_call != 0 && now_ms >= a.renew_ms + CALL_MS {
+            return true
+        }
+    }
+    false
+}
+
+fn timers(mut m: Machine, mut out: List[Action], now_ms: u64) {
+    let phase = m.phase
+    let mut timeout: Option[u64] = None
+    let mut kill = false
+    let mut renew: Option[(u64, iface.StepRef, u32)] = None
+    if let Some(mut a) = m.attempt {
+        if running(phase) && a.stop == None && now_ms >= a.started_ms + a.spec.timeout_ms {
+            timeout = Some(a.spec.grace_ms)
+        }
+        if let Some(mut s) = a.stop {
+            if a.alive && !s.killed && now_ms >= s.kill_at {
+                s.killed = true
+                kill = true
+            }
+        }
+        if a.renew_call == 0 && now_ms >= a.renew_at {
+            renew = Some((a.item, a.step, a.spec.fence))
+        }
+    }
+    if kill {
+        list.push(mut out, Signal(SigKill))
+        list.push(mut out, Note("fank-agent: grace over: SIGKILL\n"))
+    }
+    if let Some(grace) = timeout {
+        stop(mut m, mut out, TimedOut, grace, now_ms)
+    }
+    if let Some((item, step, fence)) = renew {
+        let id = fresh_id(mut m)
+        if let Some(mut a) = m.attempt {
+            a.renew_call = id
+            a.renew_ms = now_ms
+            a.renew_at = now_ms + RENEW_MS
+        }
+        list.push(mut out, Send(id: id, call: Renew(item: item, step: step, fence: fence)))
+    }
+}
+
+/// The flush rule (§5.1): one `append` in flight per stream; send when `chunk_max` bytes are
+/// unsent, when the oldest unsent byte is `flush_ms` old, or at once while draining.
+fn logs(mut m: Machine, mut out: List[Action], now_ms: u64) {
+    let mut params: Option[(iface.StepRef, u32, u64, u64)] = None
+    if let Some(a) = m.attempt {
+        params = Some((a.step, a.spec.fence, a.spec.chunk_max, a.spec.flush_ms))
+    }
+    let Some((step, fence, chunk_max, flush_ms)) = params else {
+        return
+    }
+    let draining = m.phase == Draining
+    let mut i: u64 = 0
+    while i < STREAMS {
+        let lane = m.lanes[i]
+        let unsent = lane.written - lane.sent
+        let due = unsent >= chunk_max || draining || now_ms >= lane.since_ms + flush_ms
+        if lane.call == 0 && unsent > 0 && due {
+            let len = if unsent < chunk_max {
+                unsent
+            } else {
+                chunk_max
+            }
+            let id = fresh_id(mut m)
+            m.lanes[i].call = id
+            m.lanes[i].call_ms = now_ms
+            m.lanes[i].sent = lane.sent + len
+            m.lanes[i].since_ms = now_ms
+            list.push(mut out, SendLog(id: id, step: step, fence: fence, stream: int.narrow(i),
+                offset: lane.sent, len: len))
+        }
+        i += 1
+    }
+}
+
+fn flushed(m: Machine) -> bool {
+    for lane in m.lanes {
+        if lane.call != 0 || lane.committed != lane.written {
+            return false
+        }
+    }
+    true
+}
+
+fn finish(mut m: Machine, mut out: List[Action], now_ms: u64) {
+    let mut c: Option[FinishCall] = None
+    if let Some(a) = m.attempt {
+        let mut ends: List[u64] = list.new()
+        for lane in m.lanes {
+            list.push(mut ends, lane.written)
+        }
+        c = Some(FinishCall(item: a.item, step: a.step, fence: a.spec.fence, exit: clone(a.exit),
+            ends: take ends, artifacts: clone(a.artifacts)))
+    }
+    if let Some(take call) = c {
+        m.phase = Finishing
+        send(mut m, mut out, Finish(take call), now_ms)
+    }
+}

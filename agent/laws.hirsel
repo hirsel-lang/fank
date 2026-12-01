@@ -1,0 +1,483 @@
+// Agent laws (SPEC §4.2, §5.1, brief 10008): the agent machine against a fake controller over a
+// network that drops, reorders and reconnects, with a scripted step process.
+//
+// The fake controller follows the §4.2 call table and the §5.1 `append` semantics and nothing
+// of the agent's code. The oracle is the step's own byte string: what the controller
+// committed for the finished attempt must equal it, and every attempt's committed rows must be
+// a prefix of it with every resent overlap byte-identical. Bugs these catch: a resend that
+// skips or repeats bytes after a gap or a lost session, a spool that hands out overwritten
+// bytes on wrap, a finish before the last byte is acknowledged, a pipe read past spool room
+// (a lost byte), and a kill that arrives later than `grace_ms` after the cancel.
+const SEEDS: u64 = 300
+
+const STEPS: u64 = 200_000
+
+const RING: u64 = 1_000
+
+const GRACE_MS: u64 = 30_000
+
+type Rng {
+    s: u64
+}
+
+fn roll(mut r: Rng) -> u64 {
+    let mut x = r.s
+    x = x ^ int.wrapping_shl(x, 13)
+    x = x ^ (x >> 7)
+    x = x ^ int.wrapping_shl(x, 17)
+    r.s = x
+    x
+}
+
+fn below(mut r: Rng, n: u64) -> u64 {
+    roll(mut r) % n
+}
+
+/// The step's bytes: a deterministic string that no shifted copy of itself matches, so a
+/// skipped or repeated range is visible.
+fn script(len: u64, seed: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(len)
+    let mut r = Rng(s: int.wrapping_mul(seed, 2_654_435_761) + 1)
+    let mut i: u64 = 0
+    while i < len {
+        list.push(mut b, int.truncate(roll(mut r)))
+        i += 1
+    }
+    b
+}
+
+fn spec_for(fence: u32, timeout_ms: u64) -> iface.StepSpec {
+    let mut argv: List[String] = list.new()
+    list.push(mut argv, "step")
+    let mut commands: List[List[String]] = list.new()
+    list.push(mut commands, take argv)
+    iface.StepSpec(fence: fence, commands: take commands, env: list.new(), workdir: "/work/0",
+        timeout_ms: timeout_ms, grace_ms: GRACE_MS, flush_ms: 2_000, chunk_max: 300,
+        log_cap: 1_073_741_824, slots: list.new(), egress: list.new(), inputs: list.new(),
+        outputs: list.new(), shell_allowed: false)
+}
+
+// ---- The fake controller ----------------------------------------------------------------------
+type Ctl {
+    run: u64,
+    step: u32,
+    attempt: u32,
+    fence: u32,
+    started: bool,
+    renewed_ms: u64,
+    logs: List[Bytes],
+    /// The finished attempt's exit, once `finish` committed.
+    done: Option[iface.Exit],
+    left: bool,
+    /// From this time on, `renew` answers `Cancel` and the control row carries the cancel.
+    cancel_at: u64,
+    timeout_ms: u64,
+    broken: Option[String]
+}
+
+fn fresh_logs() -> List[Bytes] {
+    let mut rows: List[Bytes] = list.new()
+    let mut i: u64 = 0
+    while i < STREAMS {
+        list.push(mut rows, list.new())
+        i += 1
+    }
+    rows
+}
+
+fn same(a: iface.StepRef, b: iface.StepRef) -> bool {
+    a.run == b.run && a.step == b.step && a.attempt == b.attempt
+}
+
+fn finished(c: Ctl) -> bool {
+    match c.done {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The finished attempt's exit as text, "" while unfinished.
+fn exit_name(c: Ctl) -> String {
+    match c.done {
+        Some(Code(0)) => "ok",
+        Some(Cancelled) => "cancelled",
+        Some(_) => "other",
+        None => "",
+    }
+}
+
+fn current(c: Ctl) -> iface.StepRef {
+    iface.StepRef(run: c.run, step: c.step, attempt: c.attempt)
+}
+
+fn fenced(c: Ctl, s: iface.StepRef, fence: u32) -> bool {
+    c.started && !finished(c) && same(s, current(c)) && fence == c.fence
+}
+
+/// §3.4 rule 4 seen from the controller: an attempt not renewed for 90 s is lost and the step
+/// is offered again as a new attempt.
+fn expire(mut c: Ctl, now_ms: u64) {
+    if c.started && !finished(c) && now_ms >= c.renewed_ms + 90_000 {
+        c.attempt += 1
+        c.started = false
+        c.logs = fresh_logs()
+    }
+}
+
+fn serve(mut c: Ctl, take call: Call, oracle: Bytes, now_ms: u64) -> Reply {
+    match take call {
+        Claim(..) => {
+            if !finished(c) && !c.started {
+                ClaimDone(Claimed(item: 7, step: current(c)))
+            } else {
+                ClaimDone(Empty)
+            }
+        },
+        Start(item: _, step: s) => {
+            if !finished(c) && !c.started && same(s, current(c)) {
+                c.started = true
+                c.fence += 1
+                c.renewed_ms = now_ms
+                StartDone(Spec(spec_for(c.fence, c.timeout_ms)))
+            } else {
+                StartDone(StartRefused(Stale))
+            }
+        },
+        Renew(item: _, step: s, fence) => {
+            if !fenced(c, s, fence) {
+                return RenewDone(RenewRefused(Stale))
+            }
+            c.renewed_ms = now_ms
+            if now_ms >= c.cancel_at {
+                RenewDone(Cancel(grace_ms: GRACE_MS))
+            } else {
+                RenewDone(Continue)
+            }
+        },
+        Append(take a) => append(mut c, take a, oracle, now_ms),
+        Finish(take f) => {
+            if !fenced(c, f.step, f.fence) {
+                return FinishDone(FinishRefused(Stale))
+            }
+            let mut i: u64 = 0
+            while i < STREAMS {
+                if f.ends[i] != list.len(c.logs[i]) {
+                    return FinishDone(Behind(stream: int.narrow(i), committed: list.len(c.logs[i])))
+                }
+                i += 1
+            }
+            c.done = Some(clone(f.exit))
+            FinishDone(Done)
+        },
+        Leave(..) => {
+            c.left = true
+            Left
+        },
+    }
+}
+
+/// §5.1 `append`: `offset == c` writes at `c`; `offset < c` drops the overlapping prefix and
+/// writes the rest; `offset > c` is `Gap(c)` and writes nothing.
+fn append(mut c: Ctl, take a: AppendCall, oracle: Bytes, now_ms: u64) -> Reply {
+    if !fenced(c, a.step, a.fence) {
+        return AppendDone(AppendRefused(Stale))
+    }
+    let i: u64 = int.widen(a.stream)
+    let have = list.len(c.logs[i])
+    if a.offset > have {
+        return AppendDone(AppendRefused(Gap(have)))
+    }
+    let n = list.len(a.data)
+    let mut k: u64 = 0
+    while k < n {
+        let at = a.offset + k
+        if at < have {
+            if c.logs[i][at] != a.data[k] {
+                c.broken = Some("a resent byte differs from the committed one")
+            }
+        } else {
+            list.push(mut c.logs[i], a.data[k])
+        }
+        k += 1
+    }
+    c.renewed_ms = now_ms
+    if i == 0 {
+        let log = view c.logs[0]
+        let mut j: u64 = 0
+        while j < list.len(log) {
+            if j >= list.len(oracle) || log[j] != oracle[j] {
+                c.broken = Some("committed output is not a prefix of what the step wrote")
+                j = list.len(log)
+            }
+            j += 1
+        }
+    }
+    AppendDone(Ack(committed: list.len(c.logs[i])))
+}
+
+// ---- The step process -------------------------------------------------------------------------
+type Step {
+    alive: bool,
+    pos: u64,
+    /// Ignores SIGTERM: only SIGKILL ends it.
+    stubborn: bool,
+    /// When the process ended, if it was signalled.
+    died_ms: Option[u64]
+}
+
+// ---- The world --------------------------------------------------------------------------------
+type World {
+    now: u64,
+    rng: Rng,
+    m: Machine,
+    spools: List[Spool],
+    ctl: Ctl,
+    proc: Step,
+    oracle: Bytes,
+    to_ctl: List[(u64, Call)],
+    to_agent: List[(u64, Reply)],
+    events: List[Event],
+    drops: u64,
+    /// When the agent was first told of the cancel while the step ran.
+    cancel_seen: Option[u64],
+    control_sent: bool,
+    off: bool
+}
+
+fn world(seed: u64, len: u64, cancel_at: u64, stubborn: bool, timeout_ms: u64) -> World {
+    let pack = iface.PackRef(run: 412, pack: 0, gen: 1)
+    let mut spools: List[Spool] = list.new()
+    let mut i: u64 = 0
+    while i < STREAMS {
+        list.push(mut spools, memory(RING))
+        i += 1
+    }
+    World(now: 0, rng: Rng(s: int.wrapping_mul(seed, 0x9E37_79B9_7F4A_7C15) + 0x1234_5678), m: new(
+        pack, RING), spools: take spools, ctl: Ctl(run: 412, step: 3, attempt: 1, fence: 0,
+        started: false, renewed_ms: 0, logs: fresh_logs(), done: None, left: false,
+        cancel_at: cancel_at, timeout_ms: timeout_ms, broken: None), proc: Step(alive: false,
+        pos: 0, stubborn: stubborn, died_ms: None), oracle: script(len, seed), to_ctl: list.new(),
+        to_agent: list.new(), events: list.new(), drops: 0, cancel_seen: None, control_sent: false,
+        off: false)
+}
+
+fn feed(mut w: World, take ev: Event) waits {
+    list.push(mut w.events, take ev)
+    while list.len(w.events) > 0 {
+        let e = option.unwrap(list.pop(mut w.events))
+        let now = w.now
+        let actions = handle(mut w.m, take e, now)
+        for take a in take actions {
+            act(mut w, take a)
+        }
+    }
+}
+
+fn act(mut w: World, take a: Action) waits {
+    match take a {
+        Send(id, call: take c) => list.push(mut w.to_ctl, (id, take c)),
+        SendLog(id, step, fence, stream, offset, len) => {
+            let mut data: Bytes = list.with_capacity(len)
+            result.unwrap(get(mut w.spools[int.widen(stream)], offset, len, mut data))
+            list.push(mut w.to_ctl, (id, Append(AppendCall(step: step, fence: fence, stream: stream,
+                offset: offset, data: take data))))
+        },
+        Prepare(_) => list.push(mut w.events, Prepared(Ok(()))),
+        Spawn(_) => {
+            w.proc.alive = true
+            w.proc.pos = 0
+            w.proc.died_ms = None
+        },
+        Signal(s) => {
+            let kill = match s {
+                SigKill => true,
+                _ => false,
+            }
+            if w.proc.alive && (kill || !w.proc.stubborn) {
+                w.proc.alive = false
+                w.proc.died_ms = Some(w.now)
+                list.push(mut w.events, Exited(Signalled(if kill {
+                    9
+                } else {
+                    15
+                })))
+            }
+        },
+        Upload => list.push(mut w.events, Uploaded(Ok(list.new()))),
+        Note(text) => {
+            let b = string.as_bytes(text)
+            let space = room(w.m, DIAGNOSTICS)
+            let n = if list.len(b) < space {
+                list.len(b)
+            } else {
+                space
+            }
+            if n > 0 {
+                let at = written(w.m, DIAGNOSTICS)
+                result.unwrap(put(mut w.spools[2], at, list.slice(b, 0, n)))
+                list.push(mut w.events, Wrote(stream: DIAGNOSTICS, len: n))
+            }
+        },
+        Reconnect => {
+            list.clear(mut w.to_ctl)
+            list.clear(mut w.to_agent)
+        },
+        PowerOff => {
+            w.off = true
+        },
+    }
+}
+
+/// One scheduling choice. Returns false when the run is over.
+fn turn(mut w: World, drop_budget: u64) -> bool waits {
+    if w.off {
+        return false
+    }
+    let now = w.now
+    expire(mut w.ctl, now)
+    let pick = below(mut w.rng, 100)
+    if pick < 35 && list.len(w.to_ctl) > 0 {
+        let k = below(mut w.rng, list.len(w.to_ctl))
+        let (id, take c) = list.remove(mut w.to_ctl, k)
+        let reply = serve(mut w.ctl, take c, w.oracle, now)
+        list.push(mut w.to_agent, (id, take reply))
+    } else if pick < 65 && list.len(w.to_agent) > 0 {
+        let k = below(mut w.rng, list.len(w.to_agent))
+        let (id, take r) = list.remove(mut w.to_agent, k)
+        let cancel = match r {
+            RenewDone(Cancel(..)) => true,
+            _ => false,
+        }
+        note_cancel(mut w, cancel)
+        feed(mut w, Reply(id: id, reply: take r))
+    } else if pick < 68 && w.drops < drop_budget {
+        w.drops += 1
+        if below(mut w.rng, 2) == 0 && list.len(w.to_ctl) > 0 {
+            let k = below(mut w.rng, list.len(w.to_ctl))
+            let _ = list.remove(mut w.to_ctl, k)
+        } else if list.len(w.to_agent) > 0 {
+            let k = below(mut w.rng, list.len(w.to_agent))
+            let _ = list.remove(mut w.to_agent, k)
+        }
+    } else if pick < 69 && w.drops < drop_budget {
+        w.drops += 1
+        list.clear(mut w.to_ctl)
+        list.clear(mut w.to_agent)
+        feed(mut w, Lost)
+    } else if pick < 72 && !w.control_sent && (finished(w.ctl) || now >= w.ctl.cancel_at) {
+        let open = !finished(w.ctl)
+        w.control_sent = !open
+        let cancelling = now >= w.ctl.cancel_at
+        let order = if cancelling {
+            Some(CancelOrder(step: w.ctl.step, grace_ms: GRACE_MS))
+        } else {
+            None
+        }
+        note_cancel(mut w, cancelling)
+        feed(mut w, ControlRow(Control(open: open, cancel: order)))
+    } else if pick < 88 && w.proc.alive {
+        write(mut w)
+    } else {
+        let due = deadline(w.m, now)
+        let step = 1 + below(mut w.rng, 3_000)
+        let later = if due > now && due < now + step {
+            due
+        } else {
+            now + step
+        }
+        w.now = later
+        feed(mut w, Tick)
+    }
+    true
+}
+
+fn note_cancel(mut w: World, cancel: bool) {
+    if cancel && w.cancel_seen == None && w.proc.alive {
+        w.cancel_seen = Some(w.now)
+    }
+}
+
+/// The step writes a piece of its bytes: at most what the spool has room for (the pipe blocks
+/// beyond it), then exits 0 after its last byte.
+fn write(mut w: World) waits {
+    let left = list.len(w.oracle) - w.proc.pos
+    if left == 0 {
+        w.proc.alive = false
+        feed(mut w, Exited(Exited(0)))
+        return
+    }
+    let want = 1 + below(mut w.rng, 700)
+    let space = room(w.m, OUTPUT)
+    let mut n = if want < left {
+        want
+    } else {
+        left
+    }
+    if space < n {
+        n = space
+    }
+    if n == 0 {
+        return
+    }
+    let at = w.proc.pos
+    result.unwrap(put(mut w.spools[0], at, list.slice(w.oracle, at, at + n)))
+    w.proc.pos = at + n
+    feed(mut w, Wrote(stream: OUTPUT, len: n))
+}
+
+fn run_world(mut w: World, drop_budget: u64) waits {
+    let mut i: u64 = 0
+    while i < STEPS && turn(mut w, drop_budget) {
+        i += 1
+    }
+}
+
+@test
+fn every_byte_is_acked_exactly_once() -> Result[(), String] waits {
+    let mut seed: u64 = 1
+    while seed <= SEEDS {
+        let len = 1 + (seed * 7_919) % 20_000
+        let mut w = world(seed, len, 18_446_744_073_709_551_615, false, 3_600_000)
+        run_world(mut w, 40)
+        if let Some(why) = w.ctl.broken {
+            return Error(clone(why))
+        }
+        if !w.off || !w.ctl.left {
+            return Error("the agent did not finish and leave")
+        }
+        if exit_name(w.ctl) != "ok" {
+            return Error("the step did not finish with Code(0)")
+        }
+        if w.ctl.logs[0] != w.oracle {
+            return Error("committed output differs from what the step wrote")
+        }
+        seed += 1
+    }
+    Ok(())
+}
+
+@test
+fn cancel_reaches_the_process_within_grace() -> Result[(), String] waits {
+    let mut seed: u64 = 1
+    while seed <= SEEDS {
+        let cancel_at = 5_000 + (seed * 104_729) % 60_000
+        let mut w = world(seed, 400_000, cancel_at, seed % 2 == 0, 3_600_000)
+        run_world(mut w, 10)
+        if let Some(why) = w.ctl.broken {
+            return Error(clone(why))
+        }
+        if let Some(seen) = w.cancel_seen {
+            match w.proc.died_ms {
+                Some(at) => if at > seen + GRACE_MS {
+                    return Error("the step outlived its grace after the cancel")
+                },
+                None => return Error("the cancelled step was never ended"),
+            }
+            if finished(w.ctl) && exit_name(w.ctl) != "cancelled" {
+                return Error("a cancelled step finished with an exit other than Cancelled")
+            }
+        }
+        seed += 1
+    }
+    Ok(())
+}

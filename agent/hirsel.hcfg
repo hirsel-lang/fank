@@ -1,10 +1,14 @@
+// fank-agent: guest agent, static image under the runtime-only launcher (SPEC §4.1–4.2).
 pkg_v1.Package(
     name: "hirsel.ai/fank/agent",
     version: "1.0.0",
     charge: ChargeV1,
-    sources: [("agent.hirsel", "agent")],
+    sources: [("agent.hirsel", "agent"), ("spool.hirsel", "agent"), ("run.hirsel", "agent")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../iface", authority: [])),
+        ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../plan", authority: [])),
+        ("redact", Path(package: "hirsel.ai/redact", major: 1, path: "../redact", authority: [])),
     ],
+    tests: Some(Tests(sources: [("laws.hirsel", "agent")], root_limit: Some(268435456), grants: [], runs: [])),
 )

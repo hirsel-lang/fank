@@ -1,0 +1,96 @@
+// The log spool (SPEC §5.1): a ring of `capacity` bytes per stream holding the bytes the
+// step wrote that the `Repo` Place has not acknowledged. Offsets are absolute stream offsets;
+// byte `o` lives at `o % capacity`. The machine (`room`) keeps written − committed within
+// the capacity, so a write never overwrites an unacknowledged byte. In the guest the ring is
+// a 64 MiB file under the work directory; laws use the in-memory form.
+pub const SPOOL_BYTES: u64 = 67_108_864
+
+pub type Spool {
+    capacity: u64,
+    store: Store
+}
+
+type Store = Memory(Bytes) | Disk(HostFile)
+
+pub fn memory(capacity: u64) -> Spool {
+    let mut b: Bytes = list.with_capacity(capacity)
+    list.fill(mut b, capacity, 0)
+    Spool(capacity: capacity, store: Memory(take b))
+}
+
+/// A file-backed ring at `name` in `d`, replacing any earlier file.
+pub fn disk(d: Dir, name: String, capacity: u64) -> Result[Spool, IoError] waits {
+    let _ = host.remove(d, name)
+    let f = host.open(d, name, CreateNew)?
+    Ok(Spool(capacity: capacity, store: Disk(take f)))
+}
+
+/// Writes `data` at stream offset `offset`, wrapping at the capacity.
+pub fn put(mut s: Spool, offset: u64, data: Bytes) -> Result[(), WriteError] waits {
+    let n = list.len(data)
+    let at = offset % s.capacity
+    let first = if n < s.capacity - at {
+        n
+    } else {
+        s.capacity - at
+    }
+    put_at(mut s.store, at, list.slice(data, 0, first))?
+    if first < n {
+        put_at(mut s.store, 0, list.slice(data, first, n))?
+    }
+    Ok(())
+}
+
+fn put_at(mut store: Store, at: u64, data: View[Bytes]) -> Result[(), WriteError] waits {
+    match store {
+        Memory(mut b) => {
+            list.copy_from_slice(mut b, at, data)
+            Ok(())
+        },
+        Disk(mut f) => host.write_at(mut f, at, data),
+    }
+}
+
+/// Appends `len` bytes from stream offset `offset` to `into`.
+pub fn get(mut s: Spool, offset: u64, len: u64, mut into: Bytes) -> Result[(), IoError] waits {
+    let at = offset % s.capacity
+    let first = if len < s.capacity - at {
+        len
+    } else {
+        s.capacity - at
+    }
+    get_at(mut s.store, at, first, mut into)?
+    if first < len {
+        get_at(mut s.store, 0, len - first, mut into)?
+    }
+    Ok(())
+}
+
+fn get_at(mut store: Store, at: u64, len: u64, mut into: Bytes) -> Result[(), IoError] waits {
+    match store {
+        Memory(b) => {
+            list.append(mut into, list.slice(b, at, at + len))
+            Ok(())
+        },
+        Disk(mut f) => {
+            let mut chunk: Bytes = list.with_capacity(len)
+            let mut done: u64 = 0
+            while done < len {
+                list.clear(mut chunk)
+                let n = host.read_at(mut f, at + done, mut chunk)?
+                if n == 0 {
+                    // Never written: a hole reads as zeros only past the file's end.
+                    return Error(Other(5))
+                }
+                let take_n = if n < len - done {
+                    n
+                } else {
+                    len - done
+                }
+                list.append(mut into, list.slice(chunk, 0, take_n))
+                done += take_n
+            }
+            Ok(())
+        },
+    }
+}

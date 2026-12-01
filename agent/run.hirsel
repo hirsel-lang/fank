@@ -1,0 +1,653 @@
+// The agent's driver: carries out the machine's actions over Exec, the work directory, the
+// clock and the network, and feeds what happens back as events. Everything that decides is in
+// `agent.hirsel`; this file only moves bytes.
+//
+// Tasks: one per output pipe (reads a frame only when the driver grants credit, so a full
+// spool blocks the step's writes), one owning the process (polls for exit, applies signals),
+// and one per input fetch or output upload. All report to one inbox the loop waits on until the
+// machine's next deadline.
+const OFFER: String = ".fank/offer.json"
+
+const FRAME: u64 = 65_536
+
+/// Room a reader needs before it may read: both readers' frames plus the redactor's hold-back.
+const SLACK: u64 = 1_048_576
+
+const UPLOAD_MAX: u64 = 268_435_456
+
+const POLL_NS: u64 = 100_000_000
+
+const HTTP_MS: u64 = 600_000
+
+pub type Offer: send {
+    place: String,
+    broker: String,
+    pack: iface.PackRef,
+    token: String
+}
+
+/// What reaches the loop.
+pub type In: send = Ev(Event) | Frame(u8, Bytes) | PipeEnd(u8) | Ended(Termination) | Fetched(
+    Result[List[String], String])
+
+/// The controller session (lane 10010 binds it to the `Repo` Place over a wire session).
+pub type Link: send {
+    calls: Sender[(u64, Call)],
+    reset: Sender[()]
+}
+
+pub type Caps {
+    work: Dir,
+    exec: Exec,
+    clock: Clock,
+    tasks: Tasks,
+    pool: std.http_client.Pool
+}
+
+type Reader {
+    credit: Sender[u64],
+    waiting: bool,
+    open: bool
+}
+
+type Driver {
+    m: Machine,
+    offer: Offer,
+    caps: Caps,
+    link: Link,
+    inbox: Sender[In],
+    spools: List[Spool],
+    readers: List[Reader],
+    signals: Option[Sender[Signal]],
+    held: Option[Termination],
+    dir: String,
+    secrets: List[String],
+    redactor: redact.Redactor,
+    off: bool
+}
+
+pub fn main(args: Args, work: Dir, exec: Exec, net: Net, clock: Clock, tasks: Tasks) -> Result[(),
+    String] waits {
+    let _ = args
+    let offer = read_offer(work)?
+    let pool = match std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
+        UPLOAD_MAX)) {
+        Ok(take p) => take p,
+        Error(_) => return Error("fank-agent: no HTTP pool"),
+    }
+    let caps = Caps(work: work, exec: exec, clock: clock, tasks: tasks, pool: take pool)
+    let (inbox, rx): (Sender[In], Receiver[In]) = channel.new(64)
+    let link = dial(offer, net, clock, tasks, channel.sender(inbox))?
+    let mut spools: List[Spool] = list.new()
+    for i in 0u64 .. 3 {
+        let mut name = string.from(".fank/spool-")
+        string.push_u64(mut name, i)
+        match disk(work, name, SPOOL_BYTES) {
+            Ok(take s) => list.push(mut spools, take s),
+            Error(_) => return Error("fank-agent: cannot create the spool"),
+        }
+    }
+    let m = new(offer.pack, SPOOL_BYTES)
+    let mut d = Driver(m: take m, offer: take offer, caps: take caps, link: take link, inbox: inbox,
+        spools: take spools, readers: list.new(), signals: None, held: None, dir: string.new(),
+        secrets: list.new(), redactor: redact.redactor(redact.automaton(list.new())), off: false)
+    drive(mut d, rx)
+    Ok(())
+}
+
+/// The wire session to `<place>/hirsel`. Bound in lane 10010; until then there is no session.
+fn dial(o: Offer, net: Net, clock: Clock, tasks: Tasks, take inbox: Sender[In]) -> Result[Link,
+    String] {
+    let _ = o.pack.run
+    let _ = take inbox
+    Error("fank-agent: no controller session: the wire client binds in lane 10010")
+}
+
+fn read_offer(work: Dir) -> Result[Offer, String] waits {
+    let mut f = host.open(work, OFFER, Read) ?=> |_| "offer: unreadable"
+    let mut raw: Bytes = list.with_capacity(16_384)
+    let n = host.read(mut f, mut raw) ?=> |_| "offer: unreadable"
+    let _ = host.close(take f)
+    list.truncate(mut raw, n)
+    let text = string.from_utf8(take raw) ?=> |_| "offer: not UTF-8"
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "offer: not JSON"
+        let place = json_text(doc, "place")?
+        let broker = json_text(doc, "broker")?
+        let token = json_text(doc, "token")?
+        let pack = json_field(doc, "pack")?
+        let run = json_u64(pack, "run")?
+        let number = json_u64(pack, "pack")?
+        let gen = json_u64(pack, "gen")?
+        if number > 4_294_967_295 || gen > 4_294_967_295 {
+            return Error("offer: pack out of range")
+        }
+        Ok(Offer(place: take place, broker: take broker, pack: iface.PackRef(run: run,
+            pack: int.narrow(number), gen: int.narrow(gen)), token: take token))
+    }
+}
+
+fn json_field(value: std.json.Json, name: String) -> Result[View[std.json.Json], String] in value {
+    let Obj(members) = value else {
+        return Error("offer: not an object")
+    }
+    let Some(found) = std.json.find(members, name) else {
+        return Error("offer: missing field")
+    }
+    Ok(found)
+}
+
+fn json_text(value: View[std.json.Json], name: String) -> Result[String, String] {
+    let Str(t) = json_field(value, name)? else {
+        return Error("offer: field is not text")
+    }
+    Ok(string.from(text.as_string(t)))
+}
+
+fn json_u64(value: View[std.json.Json], name: String) -> Result[u64, String] {
+    let field = json_field(value, name)?
+    let Some(n) = std.json.as_u64(field) else {
+        return Error("offer: field is not a number")
+    }
+    Ok(n)
+}
+
+// ---- The loop ---------------------------------------------------------------------------------
+fn clock_ms(d: Driver) -> u64 {
+    host.mono_ns(d.caps.clock) / 1_000_000
+}
+
+fn drive(mut d: Driver, rx: Receiver[In]) waits {
+    apply(mut d, Tick)
+    while !d.off {
+        let at = deadline(d.m, clock_ms(d))
+        let until = if at == NEVER {
+            Never
+        } else {
+            At(d.caps.clock, int.wrapping_mul(at, 1_000_000))
+        }
+        match channel.receive_until(rx, until) {
+            Ok(take i) => inbound(mut d, take i),
+            Error(Empty) => apply(mut d, Tick),
+            Error(Closed) => return,
+        }
+    }
+}
+
+fn inbound(mut d: Driver, take i: In) waits {
+    match take i {
+        Ev(take ev) => apply(mut d, take ev),
+        Frame(r, take data) => {
+            let mut out: Bytes = list.new()
+            redact.feed(mut d.redactor, data, mut out)
+            spool_output(mut d, take out)
+            d.readers[int.widen(r)].waiting = true
+            grant(mut d)
+        },
+        PipeEnd(r) => {
+            d.readers[int.widen(r)].open = false
+            reaped(mut d)
+        },
+        Ended(t) => {
+            d.held = Some(t)
+            reaped(mut d)
+        },
+        Fetched(take r) => {
+            match take r {
+                Ok(take secrets) => {
+                    d.secrets = take secrets
+                    let mut set = redact.needles(d.secrets)
+                    let mut own: List[String] = list.new()
+                    list.push(mut own, clone(d.offer.token))
+                    for n in redact.needles(own) {
+                        list.push(mut set, clone(n))
+                    }
+                    d.redactor = redact.redactor(redact.automaton(set))
+                    apply(mut d, Prepared(Ok(())))
+                },
+                Error(take why) => apply(mut d, Prepared(Error(take why))),
+            }
+        },
+    }
+}
+
+/// The process exit reaches the machine only after both pipes are drained, so every byte the
+/// step wrote is spooled before the attempt can finish.
+fn reaped(mut d: Driver) waits {
+    for r in d.readers {
+        if r.open {
+            return
+        }
+    }
+    let Some(t) = d.held else {
+        return
+    }
+    d.held = None
+    d.signals = None
+    d.readers = list.new()
+    let mut out: Bytes = list.new()
+    redact.finish(mut d.redactor, mut out)
+    spool_output(mut d, take out)
+    apply(mut d, Exited(t))
+}
+
+fn spool_output(mut d: Driver, take data: Bytes) waits {
+    if list.len(data) == 0 {
+        return
+    }
+    let at = written(d.m, OUTPUT)
+    let n = list.len(data)
+    match put(mut d.spools[0], at, data) {
+        Ok(()) => apply(mut d, Wrote(stream: OUTPUT, len: n)),
+        Error(_) => fatal(mut d, "fank-agent: spool write failed\n"),
+    }
+}
+
+/// Grants a waiting reader one frame of credit while the output spool has room for it.
+fn grant(mut d: Driver) waits {
+    let mut i: u64 = 0
+    while i < list.len(d.readers) {
+        if d.readers[i].waiting && d.readers[i].open && room(d.m, OUTPUT) >= SLACK {
+            d.readers[i].waiting = false
+            let _ = channel.send(d.readers[i].credit, FRAME)
+        }
+        i += 1
+    }
+}
+
+fn fatal(mut d: Driver, take why: String) {
+    let _ = take why
+    d.off = true
+}
+
+fn apply(mut d: Driver, take ev: Event) waits {
+    let actions = handle(mut d.m, take ev, clock_ms(d))
+    for a in actions {
+        perform(mut d, a)
+    }
+    grant(mut d)
+}
+
+fn perform(mut d: Driver, a: Action) waits {
+    match a {
+        Send(id, call: c) => {
+            let _ = channel.send(d.link.calls, (id, clone(c)))
+        },
+        SendLog(id, step, fence, stream: stream, offset: offset, len: len) => {
+            let mut data: Bytes = list.new()
+            match get(mut d.spools[int.widen(stream)], offset, len, mut data) {
+                Ok(()) => {
+                    let c = Append(AppendCall(step: step, fence: fence, stream: stream,
+                        offset: offset, data: take data))
+                    let _ = channel.send(d.link.calls, (id, take c))
+                },
+                Error(_) => fatal(mut d, "fank-agent: spool read failed\n"),
+            }
+        },
+        Prepare(step) => prepare(mut d, step),
+        Spawn(i) => spawn(mut d, i),
+        Signal(s) => {
+            if let Some(tx) = d.signals {
+                let _ = channel.send(tx, s)
+            }
+        },
+        Upload => upload(mut d),
+        Note(n) => {
+            let at = written(d.m, DIAGNOSTICS)
+            let data: Bytes = clone(string.as_bytes(n))
+            let len = list.len(data)
+            match put(mut d.spools[2], at, data) {
+                Ok(()) => apply(mut d, Wrote(stream: DIAGNOSTICS, len: len)),
+                Error(_) => fatal(mut d, "fank-agent: spool write failed\n"),
+            }
+        },
+        Reconnect => {
+            let _ = channel.send(d.link.reset, ())
+        },
+        PowerOff => {
+            d.off = true
+        },
+    }
+}
+
+// ---- Step work --------------------------------------------------------------------------------
+type Fetch: send {
+    work: Dir,
+    clock: Clock,
+    http: std.http_client.Client,
+    broker: String,
+    token: String,
+    dir: String,
+    inputs: List[iface.Artifact],
+    slots: List[String],
+    inbox: Sender[In]
+}
+
+fn step_dir(step: iface.StepRef) -> String {
+    let mut s = string.from("s")
+    string.push_u64(mut s, int.widen(step.step))
+    string.push(mut s, "-a")
+    string.push_u64(mut s, int.widen(step.attempt))
+    s
+}
+
+fn prepare(mut d: Driver, step: iface.StepRef) {
+    d.dir = step_dir(step)
+    let Some(a) = attempt(d.m) else {
+        return
+    }
+    let job = Fetch(work: d.caps.work, clock: d.caps.clock, http: std.http_client.handle(
+        d.caps.pool), broker: clone(d.offer.broker), token: clone(d.offer.token), dir: clone(d.dir),
+        inputs: clone(a.spec.inputs), slots: clone(a.spec.slots), inbox: channel.sender(d.inbox))
+    let _ = task.spawn(d.caps.tasks, bytes 1_048_576, take job, fetch_task)
+}
+
+fn fetch_task(take job: Fetch) waits {
+    let r = fetch_all(job)
+    let _ = channel.send(job.inbox, Fetched(take r))
+}
+
+fn bearer(token: String) -> List[std.http_client.Header] {
+    let mut v = string.from("Bearer ")
+    string.push(mut v, token)
+    let mut hs: List[std.http_client.Header] = list.new()
+    list.push(mut hs, std.http_client.Header(name: "Authorization", value: Public(clone(
+        string.as_bytes(v)))))
+    hs
+}
+
+fn cas_url(broker: String, sha256: Bytes) -> String {
+    let mut u = string.from(broker)
+    string.push(mut u, "/cas/sha256/")
+    string.push(mut u, std.hex.encode(sha256))
+    u
+}
+
+/// Makes the fresh step directory, fetches every raw secret slot (they become environment
+/// variables and redaction needles) and every input by digest, verifying each.
+fn fetch_all(job: Fetch) -> Result[List[String], String] waits {
+    host.mkdir(job.work, job.dir) ?=> |_| "fank-agent: cannot create the step directory"
+    let mut secrets: List[String] = list.new()
+    for name in job.slots {
+        let mut url = string.from(job.broker)
+        string.push(mut url, "/raw/")
+        string.push(mut url, name)
+        let mut body: Bytes = list.new()
+        let until_ns = std.clock.deadline_after_ms(host.mono_ns(job.clock), HTTP_MS)
+        let req = std.http_client.Fetch(method: "GET", url: take url, headers: bearer(job.token),
+            body: list.new())
+        let head = std.http_client.fetch_all(job.http, take req, mut body,
+            until_ns) ?=> |_| "fank-agent: secret fetch failed"
+        if std.http_client.status(head) != 200 {
+            return Error("fank-agent: secret fetch refused")
+        }
+        let value = string.from_utf8(take body) ?=> |_| "fank-agent: secret is not UTF-8"
+        list.push(mut secrets, take value)
+    }
+    for input in job.inputs {
+        fetch_input(job, input)?
+    }
+    Ok(take secrets)
+}
+
+fn fetch_input(job: Fetch, input: iface.Artifact) -> Result[(), String] waits {
+    let mut path: String = clone(job.dir)
+    string.push(mut path, "/")
+    string.push(mut path, input.name)
+    let mut f = host.open(job.work, path, CreateNew) ?=> |_| "fank-agent: cannot create an input"
+    let until_ns = std.clock.deadline_after_ms(host.mono_ns(job.clock), HTTP_MS)
+    let req = std.http_client.Fetch(method: "GET", url: cas_url(job.broker, input.digest.sha256),
+        headers: bearer(job.token), body: list.new())
+    let mut resp = std.http_client.fetch(job.http, take req,
+        until_ns) ?=> |_| "fank-agent: input fetch failed"
+    if std.http_client.status(std.http_client.fetch_head(resp)) != 200 {
+        return Error("fank-agent: input fetch refused")
+    }
+    let mut h = std.sha256.start()
+    let mut at: u64 = 0
+    loop {
+        let mut buf: Bytes = list.with_capacity(FRAME)
+        let n = std.http_client.fetch_read(mut resp,
+            mut buf) ?=> |_| "fank-agent: input fetch failed"
+        if n == 0 {
+            break
+        }
+        std.sha256.add(mut h, buf, 0, n)
+        host.write_at(mut f, at, buf) ?=> |_| "fank-agent: cannot write an input"
+        at += n
+    }
+    let _ = host.close(take f)
+    let sum = digest(h)
+    if at != input.size || !same_bytes(sum, input.digest.sha256) {
+        return Error("fank-agent: input digest mismatch")
+    }
+    Ok(())
+}
+
+fn same_bytes(a: Bytes, b: Bytes) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    let mut i: u64 = 0
+    while i < list.len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The text of an environment value. A `Tainted` value is opaque to pipelines; the agent is the
+/// one place that must hand it to the process, so it reads it through its codec.
+fn env_text(v: iface.EnvValue) -> String {
+    match v {
+        Lit(s) => string.from(s),
+        Tainted(f) => {
+            let sealed: std.codec.Codec[plan.Forge] = std.codec.of()
+            let open: std.codec.Codec[String] = std.codec.of()
+            let mut raw: Bytes = list.new()
+            result.unwrap(std.codec.encode(sealed, f, mut raw))
+            result.unwrap(std.codec.decode(open, raw))
+        },
+    }
+}
+
+fn pair(name: String, value: String) -> Bytes {
+    let mut s = string.from(name)
+    string.push(mut s, "=")
+    string.push(mut s, value)
+    clone(string.as_bytes(s))
+}
+
+/// Command `i` of the attempt in the step directory, under the `step` profile:
+/// `/usr/bin/env -i NAME=VALUE… argv…`, so the step sees exactly the spec's environment.
+fn launch(d: Driver, i: u32) -> Option[Launch] {
+    let Some(a) = attempt(d.m) else {
+        return None
+    }
+    let mut args: List[Bytes] = list.new()
+    list.push(mut args, clone(string.as_bytes("-i")))
+    for e in a.spec.env {
+        list.push(mut args, pair(e.name, env_text(e.value)))
+    }
+    let mut k: u64 = 0
+    while k < list.len(a.spec.slots) {
+        list.push(mut args, pair(a.spec.slots[k], d.secrets[k]))
+        k += 1
+    }
+    for word in a.spec.commands[int.widen(i)] {
+        list.push(mut args, clone(string.as_bytes(word)))
+    }
+    let mut path: String = clone(d.dir)
+    if list.len(string.as_bytes(a.spec.workdir)) > 0 {
+        string.push(mut path, "/")
+        string.push(mut path, a.spec.workdir)
+    }
+    Some(Launch(program: "step", args: take args, env: list.new(), dir: "work", path: take path,
+        stdin: Discard, stdout: Piped, stderr: Piped))
+}
+
+fn spawn(mut d: Driver, i: u32) waits {
+    let Some(l) = launch(d, i) else {
+        return
+    }
+    match exec.spawn(d.caps.exec, l) {
+        Ok(Spawned(take p, _, take o, take e)) => {
+            let (stx, srx): (Sender[Signal], Receiver[Signal]) = channel.new(4)
+            d.signals = Some(stx)
+            let _ = task.spawn(d.caps.tasks, bytes 65_536, (take p, srx, d.caps.clock,
+                channel.sender(d.inbox)), process_task)
+            d.readers = list.new()
+            pipe(mut d, 0, take o)
+            pipe(mut d, 1, take e)
+        },
+        Error(_) => apply(mut d, SpawnFailed("fank-agent: spawn refused")),
+    }
+}
+
+fn pipe(mut d: Driver, r: u8, take half: Option[ReadHalf]) {
+    let (ctx, crx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    match take half {
+        Some(take h) => {
+            list.push(mut d.readers, Reader(credit: ctx, waiting: true, open: true))
+            let _ = task.spawn(d.caps.tasks, bytes 262_144, (take h, r, crx, channel.sender(
+                d.inbox)), reader_task)
+        },
+        None => list.push(mut d.readers, Reader(credit: ctx, waiting: false, open: false)),
+    }
+}
+
+/// Reads one frame per credit; with no credit the pipe fills and the step blocks on write.
+fn reader_task(take x: (ReadHalf, u8, Receiver[u64], Sender[In])) waits {
+    let (take h, r, credit, inbox) = take x
+    let mut half = take h
+    loop {
+        let Ok(n) = channel.receive(credit) else {
+            return
+        }
+        let mut buf: Bytes = list.with_capacity(n)
+        match host.recv_bounded(mut half, mut buf, n, Never) {
+            Ok(0) => break,
+            Ok(_) => {
+                let _ = channel.send(inbox, Frame(r, take buf))
+            },
+            Error(_) => break,
+        }
+    }
+    let _ = channel.send(inbox, PipeEnd(r))
+}
+
+/// Owns the process: applies signals as they come and reports the exit.
+fn process_task(take x: (Proc, Receiver[Signal], Clock, Sender[In])) waits {
+    let (take p, signals, clock, inbox) = take x
+    let mut proc = take p
+    loop {
+        while let Ok(s) = channel.try_receive(signals) {
+            let _ = exec.signal(mut proc, s)
+        }
+        let until = At(clock, host.mono_ns(clock) + POLL_NS)
+        match exec.wait(mut proc, until) {
+            Ok(t) => {
+                let _ = channel.send(inbox, Ended(t))
+                return
+            },
+            Error(TimedOut) => {},
+            Error(_) => {
+                let _ = channel.send(inbox, Ended(Exited(255)))
+                return
+            },
+        }
+    }
+}
+
+type Outputs: send {
+    work: Dir,
+    clock: Clock,
+    http: std.http_client.Client,
+    broker: String,
+    token: String,
+    dir: String,
+    outputs: List[iface.ArtifactOut],
+    inbox: Sender[In]
+}
+
+fn upload(mut d: Driver) {
+    let Some(a) = attempt(d.m) else {
+        return
+    }
+    let job = Outputs(work: d.caps.work, clock: d.caps.clock, http: std.http_client.handle(
+        d.caps.pool), broker: clone(d.offer.broker), token: clone(d.offer.token), dir: clone(d.dir),
+        outputs: clone(a.spec.outputs), inbox: channel.sender(d.inbox))
+    let _ = task.spawn(d.caps.tasks, bytes 1_048_576, take job, store_task)
+}
+
+fn store_task(take job: Outputs) waits {
+    let mut done: List[iface.Artifact] = list.new()
+    let mut failed: Option[String] = None
+    for o in job.outputs {
+        match store_one(job, o) {
+            Ok(take a) => list.push(mut done, take a),
+            Error(take why) => {
+                failed = Some(take why)
+                break
+            },
+        }
+    }
+    let r: Result[List[iface.Artifact], String] = match take failed {
+        Some(take why) => Error(take why),
+        None => Ok(take done),
+    }
+    let _ = channel.send(job.inbox, Ev(Uploaded(take r)))
+}
+
+/// Hashes the output file and puts it at its digest on the broker's content-addressed route.
+fn store_one(job: Outputs, o: iface.ArtifactOut) -> Result[iface.Artifact, String] waits {
+    let mut path: String = clone(job.dir)
+    string.push(mut path, "/")
+    string.push(mut path, o.path)
+    let mut f = host.open(job.work, path, Read) ?=> |_| "fank-agent: an output is missing"
+    let mut body: Bytes = list.new()
+    let mut h = std.sha256.start()
+    loop {
+        let mut buf: Bytes = list.with_capacity(FRAME)
+        let n = host.read(mut f, mut buf) ?=> |_| "fank-agent: cannot read an output"
+        if n == 0 {
+            break
+        }
+        if list.len(body) + n > UPLOAD_MAX {
+            return Error("fank-agent: an output exceeds the upload limit")
+        }
+        std.sha256.add(mut h, buf, 0, n)
+        list.append(mut body, buf)
+    }
+    let _ = host.close(take f)
+    let sum = digest(h)
+    let size = list.len(body)
+    let until_ns = std.clock.deadline_after_ms(host.mono_ns(job.clock), HTTP_MS)
+    let mut reply: Bytes = list.new()
+    let req = std.http_client.Fetch(method: "PUT", url: cas_url(job.broker, sum), headers: bearer(
+        job.token), body: plain(take body))
+    let head = std.http_client.fetch_all(job.http, take req, mut reply,
+        until_ns) ?=> |_| "fank-agent: output upload failed"
+    let status = std.http_client.status(head)
+    if status != 200 && status != 201 {
+        return Error("fank-agent: output upload refused")
+    }
+    Ok(iface.Artifact(name: string.from(o.name), digest: plan.Digest(sha256: sum), size: size))
+}
+
+fn digest(h: std.sha256.Sha256) -> Bytes {
+    let sum = std.sha256.finish(h)
+    let mut raw: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut raw, sum[i])
+    }
+    raw
+}
+
+fn plain(take body: Bytes) -> List[std.http_client.Segment] {
+    let mut out: List[std.http_client.Segment] = list.new()
+    list.push(mut out, Plain(take body))
+    out
+}
