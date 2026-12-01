@@ -13,7 +13,12 @@ const FRAME: u64 = 65_536
 /// Room a reader needs before it may read: both readers' frames plus the redactor's hold-back.
 const SLACK: u64 = 1_048_576
 
-const UPLOAD_MAX: u64 = 268_435_456
+/// Bound on a broker reply body to an output upload; the agent reads only its status.
+const REPLY_MAX: u64 = 65_536
+
+const BAD_BROKER: String = "fank-agent: the broker URL is not an http(s) origin"
+
+const NO_BROKER: String = "fank-agent: cannot reach the broker"
 
 const POLL_NS: u64 = 100_000_000
 
@@ -41,6 +46,7 @@ pub type Caps {
     exec: Exec,
     clock: Clock,
     tasks: Tasks,
+    net: Net,
     pool: std.http_client.Pool
 }
 
@@ -70,12 +76,13 @@ pub fn main(args: Args, work: Dir, exec: Exec, net: Net, clock: Clock, tasks: Ta
     String] waits {
     let _ = args
     let offer = read_offer(work)?
+    // Each fetch is bounded by what it expects: an input by its size, a secret by the broker.
     let pool = match std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
-        UPLOAD_MAX)) {
+        18_446_744_073_709_551_615)) {
         Ok(take p) => take p,
         Error(_) => return Error("fank-agent: no HTTP pool"),
     }
-    let caps = Caps(work: work, exec: exec, clock: clock, tasks: tasks, pool: take pool)
+    let caps = Caps(work: work, exec: exec, clock: clock, tasks: tasks, net: net, pool: take pool)
     let (inbox, rx): (Sender[In], Receiver[In]) = channel.new(64)
     let link = dial(offer, net, clock, tasks, channel.sender(inbox))?
     let mut spools: List[Spool] = list.new()
@@ -412,6 +419,9 @@ fn fetch_input(job: Fetch, input: iface.Artifact) -> Result[(), String] waits {
         if n == 0 {
             break
         }
+        if at + n > input.size {
+            return Error("fank-agent: input digest mismatch")
+        }
         std.sha256.add(mut h, buf, 0, n)
         host.write_at(mut f, at, buf) ?=> |_| "fank-agent: cannot write an input"
         at += n
@@ -564,7 +574,7 @@ fn process_task(take x: (Proc, Receiver[Signal], Clock, Sender[In])) waits {
 type Outputs: send {
     work: Dir,
     clock: Clock,
-    http: std.http_client.Client,
+    net: Net,
     broker: String,
     token: String,
     dir: String,
@@ -576,9 +586,9 @@ fn upload(mut d: Driver) {
     let Some(a) = attempt(d.m) else {
         return
     }
-    let job = Outputs(work: d.caps.work, clock: d.caps.clock, http: std.http_client.handle(
-        d.caps.pool), broker: clone(d.offer.broker), token: clone(d.offer.token), dir: clone(d.dir),
-        outputs: clone(a.spec.outputs), inbox: channel.sender(d.inbox))
+    let job = Outputs(work: d.caps.work, clock: d.caps.clock, net: d.caps.net, broker: clone(
+        d.offer.broker), token: clone(d.offer.token), dir: clone(d.dir), outputs: clone(
+        a.spec.outputs), inbox: channel.sender(d.inbox))
     let _ = task.spawn(d.caps.tasks, bytes 1_048_576, take job, store_task)
 }
 
@@ -601,40 +611,154 @@ fn store_task(take job: Outputs) waits {
     let _ = channel.send(job.inbox, Ev(Uploaded(take r)))
 }
 
-/// Hashes the output file and puts it at its digest on the broker's content-addressed route.
+/// Hashes the output file, then streams it from the file to its digest on the broker's
+/// content-addressed route. Memory is one read buffer whatever the file size.
 fn store_one(job: Outputs, o: iface.ArtifactOut) -> Result[iface.Artifact, String] waits {
     let mut path: String = clone(job.dir)
     string.push(mut path, "/")
     string.push(mut path, o.path)
-    let mut f = host.open(job.work, path, Read) ?=> |_| "fank-agent: an output is missing"
-    let mut body: Bytes = list.new()
+    let (sum, size) = hash_file(job.work, path)?
+    put_file(job, path, sum, size)?
+    Ok(iface.Artifact(name: string.from(o.name), digest: plan.Digest(sha256: sum), size: size))
+}
+
+fn hash_file(work: Dir, path: String) -> Result[(Bytes, u64), String] waits {
+    let mut f = host.open(work, path, Read) ?=> |_| "fank-agent: an output is missing"
     let mut h = std.sha256.start()
+    let mut size: u64 = 0
+    let mut buf: Bytes = list.with_capacity(FRAME)
     loop {
-        let mut buf: Bytes = list.with_capacity(FRAME)
+        list.clear(mut buf)
         let n = host.read(mut f, mut buf) ?=> |_| "fank-agent: cannot read an output"
         if n == 0 {
             break
         }
-        if list.len(body) + n > UPLOAD_MAX {
-            return Error("fank-agent: an output exceeds the upload limit")
-        }
         std.sha256.add(mut h, buf, 0, n)
-        list.append(mut body, buf)
+        size += n
     }
     let _ = host.close(take f)
-    let sum = digest(h)
-    let size = list.len(body)
+    Ok((digest(h), size))
+}
+
+/// PUTs `size` bytes of `path` with a fixed length, one read buffer per `write`. The bytes
+/// sent are hashed again; an output that changed since `hash_file` is abandoned before the
+/// request completes, so the broker never stores it under `sum`.
+fn put_file(job: Outputs, path: String, sum: Bytes, size: u64) -> Result[(), String] waits {
+    let site = broker_site(job.broker)?
     let until_ns = std.clock.deadline_after_ms(host.mono_ns(job.clock), HTTP_MS)
-    let mut reply: Bytes = list.new()
-    let req = std.http_client.Fetch(method: "PUT", url: cas_url(job.broker, sum), headers: bearer(
-        job.token), body: plain(take body))
-    let head = std.http_client.fetch_all(job.http, take req, mut reply,
-        until_ns) ?=> |_| "fank-agent: output upload failed"
-    let status = std.http_client.status(head)
+    let mut c = connect(job.net, job.clock, site, until_ns)?
+    let mut target: String = clone(site.base)
+    string.push(mut target, "/cas/sha256/")
+    string.push(mut target, std.hex.encode(sum))
+    let req = std.http_client.Request(method: "PUT", target: take target, headers: bearer(
+        job.token), body: Fixed(size))
+    std.http_client.start(mut c, take req, until_ns) ?=> |_| "fank-agent: output upload failed"
+    let mut f = host.open(job.work, path, Read) ?=> |_| "fank-agent: an output is missing"
+    let mut h = std.sha256.start()
+    let mut sent: u64 = 0
+    let mut buf: Bytes = list.with_capacity(FRAME)
+    loop {
+        list.clear(mut buf)
+        let n = host.read(mut f, mut buf) ?=> |_| "fank-agent: cannot read an output"
+        if n == 0 {
+            break
+        }
+        if sent + n > size {
+            return Error("fank-agent: an output changed during its upload")
+        }
+        std.sha256.add(mut h, buf, 0, n)
+        std.http_client.write(mut c, buf) ?=> |_| "fank-agent: output upload failed"
+        sent += n
+    }
+    let _ = host.close(take f)
+    if sent != size || !same_bytes(digest(h), sum) {
+        return Error("fank-agent: an output changed during its upload")
+    }
+    std.http_client.finish_request(mut c, REPLY_MAX) ?=> |_| "fank-agent: output upload failed"
+    let status = std.http_client.status(std.http_client.head(c))
+    std.http_client.close(take c)
     if status != 200 && status != 201 {
         return Error("fank-agent: output upload refused")
     }
-    Ok(iface.Artifact(name: string.from(o.name), digest: plan.Digest(sha256: sum), size: size))
+    Ok(())
+}
+
+/// The broker origin from its URL: scheme, host, port, the Host authority and the path the
+/// routes hang off.
+type Site {
+    tls: bool,
+    host: String,
+    port: u16,
+    authority: String,
+    base: String
+}
+
+fn broker_site(url: String) -> Result[Site, String] {
+    let u = std.uri.parse(url) ?=> |_| BAD_BROKER
+    let Some(scheme) = u.scheme else {
+        return Error(BAD_BROKER)
+    }
+    let tls = match string.to_lower(string.slice(url, scheme.start, scheme.end)) {
+        "https" => true,
+        "http" => false,
+        _ => return Error(BAD_BROKER),
+    }
+    if let Some(_) = u.userinfo {
+        return Error(BAD_BROKER)
+    }
+    if let Some(_) = u.query {
+        return Error(BAD_BROKER)
+    }
+    let (span, bracketed) = match u.host {
+        Some(Name(s)) => (s, false),
+        Some(Ip6(s)) => (s, true),
+        None => return Error(BAD_BROKER),
+    }
+    if span.start == span.end {
+        return Error(BAD_BROKER)
+    }
+    let port = match std.uri.port_number(url, u) {
+        Some(p) => p,
+        None => if tls {
+            443u16
+        } else {
+            80u16
+        },
+    }
+    let from = if bracketed {
+        span.start - 1
+    } else {
+        span.start
+    }
+    let mut base = string.from(string.slice(url, u.path.start, u.path.end))
+    while string.ends_with(base, "/") {
+        string.truncate(mut base, string.byte_len(base) - 1)
+    }
+    Ok(Site(tls: tls, host: string.to_lower(string.slice(url, span.start, span.end)), port: port,
+        authority: string.from(string.slice(url, from, u.path.start)), base: take base))
+}
+
+fn connect(net: Net, clock: Clock, site: Site, until_ns: u64) -> Result[std.http_client.Connection,
+    String] waits {
+    let ip = match std.net.parse_ip(site.host) {
+        Ok(ip) => ip,
+        Error(_) => {
+            let mut found: List[Ip] = list.with_capacity(16)
+            let n = host.resolve(net, site.host, mut found, At(clock, until_ns)) ?=> |_| NO_BROKER
+            if n == 0 {
+                return Error(NO_BROKER)
+            }
+            found[0]
+        },
+    }
+    let address = Addr(ip: ip, port: site.port)
+    let c = if site.tls {
+        std.http_client.open_tls(net, address, site.authority, site.host, System, clock,
+            until_ns) ?=> |_| NO_BROKER
+    } else {
+        std.http_client.open(net, address, site.authority, clock, until_ns) ?=> |_| NO_BROKER
+    }
+    Ok(take c)
 }
 
 fn digest(h: std.sha256.Sha256) -> Bytes {
@@ -644,10 +768,4 @@ fn digest(h: std.sha256.Sha256) -> Bytes {
         list.push(mut raw, sum[i])
     }
     raw
-}
-
-fn plain(take body: Bytes) -> List[std.http_client.Segment] {
-    let mut out: List[std.http_client.Segment] = list.new()
-    list.push(mut out, Plain(take body))
-    out
 }

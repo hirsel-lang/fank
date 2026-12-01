@@ -8,6 +8,12 @@
 // skips or repeats bytes after a gap or a lost session, a spool that hands out overwritten
 // bytes on wrap, a finish before the last byte is acknowledged, a pipe read past spool room
 // (a lost byte), and a kill that arrives later than `grace_ms` after the cancel.
+//
+// The upload law puts an output larger than many read buffers to a fake broker that speaks
+// HTTP/1.1 from the RFC, not from the agent's client. Oracle: SHA-256 of the bytes the law
+// generated. The upload runs under the agent's own 1 MiB task budget with a 3 MiB output, so
+// an upload that holds the file in memory fails the law as well as one that skips, repeats or
+// truncates bytes.
 const SEEDS: u64 = 300
 
 const STEPS: u64 = 200_000
@@ -478,6 +484,190 @@ fn cancel_reaches_the_process_within_grace() -> Result[(), String] waits {
             }
         }
         seed += 1
+    }
+    Ok(())
+}
+
+const UPLOAD_BYTES: u64 = 3 * 1_048_576 + 17
+
+const UPLOAD_BUDGET: u64 = 1_048_576
+
+/// What the fake broker saw: method, target, body length and body SHA-256.
+type Received: send {
+    method: String,
+    target: String,
+    len: u64,
+    sum: Bytes
+}
+
+fn output_byte(at: u64) -> u8 {
+    int.narrow((at * 2_654_435_761 + (at >> 13)) % 251)
+}
+
+/// The CRLF-separated lines of `b[0..end)`.
+fn head_lines(b: Bytes, end: u64) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    let mut from: u64 = 0
+    let mut i: u64 = 0
+    while i + 1 < end {
+        if b[i] == 13 && b[i + 1] == 10 {
+            let mut line: Bytes = list.new()
+            list.append(mut line, list.slice(b, from, i))
+            list.push(mut out, string.from_utf8(take line) ?=> |_| "fake broker: head not UTF-8")
+            from = i + 2
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    Ok(take out)
+}
+
+/// The `n`th word of `s`, words being runs of non-space bytes.
+fn nth_word(s: String, n: u64) -> String {
+    let mut out: Bytes = list.new()
+    let mut k: u64 = 0
+    let mut inside = false
+    for c in string.as_bytes(s) {
+        if c == 32 {
+            if inside {
+                k += 1
+            }
+            inside = false
+        } else {
+            inside = true
+            if k == n {
+                list.push(mut out, c)
+            }
+        }
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn find_end(b: Bytes) -> Option[u64] {
+    let mut i: u64 = 0
+    while i + 4 <= list.len(b) {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return Some(i + 4)
+        }
+        i += 1
+    }
+    None
+}
+
+/// One request: the head up to CRLF CRLF, then exactly Content-Length body bytes (RFC 9112
+/// §6.3), hashed as they arrive; replies 201 and closes.
+fn fake_broker(take job: (Listener, Clock)) -> Result[Received, String] waits {
+    let (take l, clock) = take job
+    let mut listener = take l
+    let until = At(clock, host.mono_ns(clock) + 60_000_000_000)
+    let (socket, _) = host.accept(mut listener, until) ?=> |_| "fake broker: no connection"
+    let (take r, take w) = net.split(take socket)
+    let mut rd = take r
+    let mut wr = take w
+    let mut head: Bytes = list.with_capacity(65_536)
+    let end = loop {
+        if let Some(e) = find_end(head) {
+            break e
+        }
+        let n = host.recv_bounded(mut rd, mut head, 65_536, until) ?=> |_| "fake broker: read"
+        if n == 0 {
+            return Error("fake broker: EOF in the head")
+        }
+    }
+    let lines = head_lines(head, end)?
+    let method = nth_word(lines[0], 0)
+    let target = nth_word(lines[0], 1)
+    let mut len: Option[u64] = None
+    for line in lines {
+        let lower = string.to_lower(line)
+        if string.starts_with(lower, "content-length:") {
+            let v = nth_word(string.from(string.slice(lower, 15, string.byte_len(lower))), 0)
+            len = Some(std.int.parse_uint(v, 10) ?=> |_| "fake broker: bad Content-Length")
+        }
+        if string.starts_with(lower, "transfer-encoding:") {
+            return Error("fake broker: expected a fixed-length body")
+        }
+    }
+    let Some(want) = len else {
+        return Error("fake broker: no Content-Length")
+    }
+    let mut h = std.sha256.start()
+    let early = list.len(head) - end
+    std.sha256.add(mut h, head, end, end + early)
+    let mut got = early
+    let mut buf: Bytes = list.with_capacity(65_536)
+    while got < want {
+        list.clear(mut buf)
+        let n = host.recv_bounded(mut rd, mut buf, want - got, until) ?=> |_| "fake broker: read"
+        if n == 0 {
+            return Error("fake broker: EOF in the body")
+        }
+        std.sha256.add(mut h, buf, 0, n)
+        got += n
+    }
+    let reply = string.as_bytes(
+        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    let _ = host.send_pair(mut wr, reply, string.as_bytes(""), until) ?=> |_| "fake broker: write"
+    Ok(Received(method: take method, target: take target, len: got, sum: digest(h)))
+}
+
+@test
+fn upload_streams_from_the_file(work: Dir, clock: Clock, tasks: Tasks, net: Net) -> Result[(),
+    String] waits {
+    host.mkdir(work, "s1-a1") ?=> |_| "cannot make the step directory"
+    let mut f = host.open(work, "s1-a1/out.bin", CreateNew) ?=> |_| "cannot create the output"
+    let mut oracle = std.sha256.start()
+    let mut at: u64 = 0
+    while at < UPLOAD_BYTES {
+        let n = if UPLOAD_BYTES - at < 65_521 {
+            UPLOAD_BYTES - at
+        } else {
+            65_521
+        }
+        let mut b: Bytes = list.with_capacity(n)
+        for i in 0u64 .. n {
+            list.push(mut b, output_byte(at + i))
+        }
+        std.sha256.add(mut oracle, b, 0, n)
+        host.write_at(mut f, at, b) ?=> |_| "cannot write the output"
+        at += n
+    }
+    let _ = host.close(take f)
+    let want = digest(oracle)
+    let (listener, addr) = host.listen(net, std.net.localhost(0), 8) ?=> |_| "cannot listen"
+    let broker = task.spawn(tasks, bytes 4_194_304, (take listener, clock), fake_broker)
+    let mut url = string.from("http://127.0.0.1:")
+    string.push_u64(mut url, int.widen(addr.port))
+    string.push(mut url, "/v1/")
+    let (inbox, rx): (Sender[In], Receiver[In]) = channel.new(4)
+    let mut outs: List[iface.ArtifactOut] = list.new()
+    list.push(mut outs, iface.ArtifactOut(name: "out", path: "out.bin"))
+    let job = Outputs(work: work, clock: clock, net: net, broker: take url, token: "t0k",
+        dir: "s1-a1", outputs: take outs, inbox: inbox)
+    let uploader = task.spawn(tasks, bytes UPLOAD_BUDGET, take job, store_task)
+    if let Error(_) = task.join(take uploader) {
+        return Error("the upload task exceeded its memory budget or failed")
+    }
+    let seen = match task.join(take broker) {
+        Ok(Ok(take r)) => take r,
+        Ok(Error(take why)) => return Error(take why),
+        Error(_) => return Error("the fake broker failed"),
+    }
+    let Ok(Ev(Uploaded(Ok(arts)))) = channel.receive(rx) else {
+        return Error("the upload did not report success")
+    }
+    let mut target = string.from("/v1/cas/sha256/")
+    string.push(mut target, std.hex.encode(want))
+    if seen.method != "PUT" || seen.target != target {
+        return Error("the upload went to the wrong route")
+    }
+    if seen.len != UPLOAD_BYTES || !same_bytes(seen.sum, want) {
+        return Error("the broker received bytes other than the file's")
+    }
+    if list.len(arts) != 1 || arts[0].size != UPLOAD_BYTES || !same_bytes(arts[0].digest.sha256,
+        want) {
+        return Error("the reported artifact differs from the file")
     }
     Ok(())
 }
