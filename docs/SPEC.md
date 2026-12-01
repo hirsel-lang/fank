@@ -305,7 +305,7 @@ No grant, no clock, no randomness: time is an argument and every id comes from a
 - The kernel calls `evaluator.freeze` itself in `planned`, so the stored plan and its digest come from one place.
 - Not built yet: F5's real-bucket run.
 - A refused run has no plan rows. `evaluator.freeze` returns an error for a plan that is not admissible, so `Frozen.admission` is `Admitted` or `NeedsApproval`; `fetched` reads it before any `plans`, `steps`, `attempts` or `packs` row is written and ends a refused run there, which settles in that commit (lane 10024; lane 10021's "refused after its plan is recorded" could not be reached).
-- A superseded run's packs are released by the same `drain` as any idle pack, with reason `Finished`: stopping it ends every one of its steps in that commit. The Repo kernel never emits the `Superseded` release reason.
+- A superseded run's packs are released by the same `drain` as any idle pack, with reason `Finished`: stopping it ends every one of its steps in that commit. `ReleaseReason` is `Finished | Lost | Cancelled` and has no variant for a superseded run.
 
 ### 3.2 Tables
 
@@ -399,6 +399,8 @@ Waiting(reason) -> Creating(key, sent_ms) -> Up(vm_id, up_ms) -> Destroying(vm_i
 ```
 
 `Waiting.reason = Quota(Day | Hour | Minute | Active, retry_ms) | Capacity(host class) | Probe(no_ready_machine)`.
+
+An `Up` slot is on the agenda at `token_exp_ms`. If its pack has not been released by then, the Directory reports `Stuck("ttl expired")` and destroys the VM as a release does, so a repository that never releases a pack cannot hold a host's vCPUs and memory or a place among Boat's 100 for ever. Boat's TTL and fcd's deadline end the VM itself at that time.
 
 **Attempt.**
 
@@ -496,7 +498,7 @@ Laws are cases in this one harness. Each names the bug it alone catches; the ora
 | `effectful_fence` | For an `effectful` step, attempt *n+1* reaches `Started` only after the Boat or fcd model records attempt *n*'s VM as destroyed | A deploy runs twice after a lost lease |
 | `supersede_stops` | After a newer run in a `Supersede` group is admitted, no older run's attempt enters `Started`, and all its VMs reach destroyed | Force-push leaves the old push running and spending starts |
 | `quota_never_exceeded` | In every window of the Boat model's own clock, accepted creates ≤ the limit, where the model answers some fail-fast creates `no_ready_machine` and counts nothing for them; a create that is not `Trusted` is never among the last 40 of its day, counting it and every create requested before it | Ledger drift under ambiguous, delayed and resent creates |
-| `no_leaked_vm` | Every VM the Boat and host models created is, at quiescence, destroyed or named by a slot in `Ambiguous`/`Blocked`; every released pack was told `Destroyed`; a pack that is never released was told `Destroyed` if its host is switched off or `Gone`. Hosts are partitioned, switched off, drained and removed during the run | A crash between create and commit leaks a VM; a fail-fast create accepted late is orphaned; a slot stays `Up` on a host that is gone |
+| `no_leaked_vm` | Every VM the Boat and host models created is, at quiescence, destroyed or named by a slot in `Ambiguous`/`Blocked`; every released pack was told `Destroyed`; a pack that is never released was told `Destroyed` if its host is switched off or `Gone`, and, once the Directory has said it is `Up`, within an hour of the time the model's VM dies of age (Boat's TTL, fcd's deadline). Hosts are partitioned, switched off, drained and removed during the run | A crash between create and commit leaks a VM; a fail-fast create accepted late is orphaned; a slot stays `Up` on a host that is gone; an `Up` slot whose pack is never released stays `Up` after its VM's TTL |
 | `host_capacity_never_exceeded` | At every create, the VMs the fcd model runs on a host need no more vCPUs or memory than the host enrolled, with hosts partitioned, switched off, drained and removed under demand above capacity | A lost host's slots are freed while their VMs still run, and the host is filled again when it returns |
 | `member_change_takes_effect` | After the outbox has drained, each repository's `members` mirror (applying `member` as §1.3 states it, with messages delayed, repeated, reordered and lost) holds each person's last grant; a caller who is not `Admin` changes nothing | A grant after a removal is ignored as stale; a grant made before first sign-in is never bound |
 | `delivery_forwarded_once` | Every delivery the generator made reached its own repository's `ingest`, in exactly one outbox message, with ids reused across repositories and redelivered across day closes | An id seen by one repository hides another's delivery; a redelivery starts a second run |

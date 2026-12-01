@@ -739,11 +739,15 @@ fn save(mut tx: store.Tx, t: Tables, key: SlotKey, before: Option[Slot], after: 
     Ok(store.put(mut tx, t.slots, key, after) ?=> Store)
 }
 
-fn has_work(state: SlotState) -> bool {
+/// When a slot entering `state` at `now_ms` is next on the agenda. `Creating` and
+/// `Destroying` have outside work at once. `Up` has none until the token expires: a pack
+/// that is still not released then is ended by `work`.
+fn first_due(state: SlotState, now_ms: u64, token_exp_ms: u64) -> Option[u64] {
     match state {
-        Creating(_) => true,
-        Destroying(_, _, _) => true,
-        _ => false,
+        Creating(_) => Some(now_ms),
+        Destroying(_, _, _) => Some(now_ms),
+        Up(_, _) => Some(if token_exp_ms > now_ms { token_exp_ms } else { now_ms }),
+        _ => None,
     }
 }
 
@@ -753,11 +757,6 @@ fn enter(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, before: Slot,
     take state: SlotState, mut acts: List[Act]) -> Result[(), Refusal] {
     let mut after: Slot = clone(before)
     after.state = take state
-    after.due_ms = if has_work(after.state) {
-        Some(now_ms)
-    } else {
-        None
-    }
     let entered: SlotState = clone(after.state)
     match entered {
         Waiting(_) => {
@@ -787,6 +786,7 @@ fn enter(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, before: Slot,
             list.push(mut acts, Alert(key, clone(vm)))
         },
     }
+    after.due_ms = first_due(after.state, now_ms, after.token_exp_ms)
     let keeps_lease = match after.state {
         Creating(_) => true,
         Up(_, _) => true,
@@ -1501,6 +1501,15 @@ fn work(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, mut acts: List[A
                 },
                 None => list.push(mut acts, BoatDelete(key, clone(vm))),
             },
+        },
+        Up(vm, up_ms) => {
+            // The token has expired and the repository never released the pack. Boat's TTL
+            // and fcd's deadline end the VM now; the slot ends with it, so that its place
+            // on the host or among Boat's 100 is not held for ever.
+            let mut told: Slot = clone(slot)
+            tell(mut tx, t, now_ms, key, mut told, Stuck("ttl expired"))?
+            save(mut tx, t, key, Some(clone(slot)), told)?
+            return enter(mut tx, t, now_ms, key, told, Destroying(clone(vm), None, up_ms), mut acts)
         },
         _ => fail("agenda names a slot with no outside work"),
     }

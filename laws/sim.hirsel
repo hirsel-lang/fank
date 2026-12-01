@@ -424,8 +424,13 @@ type World {
     ops: List[HostOp],
     /// Whether the Directory has told the pack's repository that its slot is `Destroyed`.
     ended: List[bool],
+    /// Whether the Directory has told the pack's repository that its slot is `Up`.
+    risen: List[bool],
     /// The host each pack's VM was ordered on, or `NEVER`.
     placed: List[u64],
+    /// When each pack's VM dies of age by its maker's own record (the sandbox's TTL at Boat,
+    /// the kill deadline at fank-fcd), or `NEVER` while none was made.
+    vm_end: List[u64],
     quota: Option[String],
     capacity: Option[String]
 }
@@ -465,6 +470,9 @@ fn route(mut w: World, mut g: Rng, acts: List[directory_kernel.Act]) {
                 if let SlotEvent(pack, _, ev) = out.item {
                     if let Destroyed = ev {
                         let _ = list.set(mut w.ended, pack.run, true)
+                    }
+                    if let Up(_) = ev {
+                        let _ = list.set(mut w.risen, pack.run, true)
                     }
                 }
                 if !chance(mut g, 10) {
@@ -516,6 +524,7 @@ fn arrive(mut w: World, mut g: Rng, act: directory_kernel.Act, wanted: bool) {
             let made = boat_create(mut w.boat, w.now_ms, name, ttl_ms, w.wants[key.run].trusted,
                 w.charges[key.run].order)
             if made.1 {
+                let _ = list.set(mut w.vm_end, key.run, w.now_ms + ttl_ms)
                 if let None = w.quota {
                     w.quota = quota_broken(w.boat)
                 }
@@ -568,6 +577,7 @@ fn arrive(mut w: World, mut g: Rng, act: directory_kernel.Act, wanted: bool) {
             if !known {
                 list.push(mut h.vms, Vm(id: clone(id), vcpus: vm.vcpus, mem_mib: vm.mem_mib,
                     deadline_ms: vm.deadline_ms))
+                let _ = list.set(mut w.vm_end, key.run, vm.deadline_ms)
             }
             if overloaded(h, w.now_ms) {
                 if let None = w.capacity {
@@ -809,7 +819,7 @@ fn draw_fleet(mut g: Rng, shape: Shape, mut wants: List[Want]) -> List[Step] {
         } else {
             0
         }
-        let patient = shape.chaos && !boat && chance(mut g, 50)
+        let patient = shape.chaos && chance(mut g, 50)
         list.push(mut wants, Want(trusted: trusted, fate: fate, patient: patient))
         let ask_ms = if early {
             under(mut g, shape.bursts) * 20 * SIM_MINUTE + under(mut g, 20000)
@@ -862,13 +872,14 @@ fn run_fleet(mut db: store.Db, t: directory_kernel.Tables, seed: u64, shape: Sha
     let mut w = World(now_ms: 0, wake_ms: None, flights: list.new(), wants: list.new(),
         charges: list.new(), next_order: 0, boat: Boat(boxes: list.new(), keys: map.new(),
         accepts: list.new()), hosts: list.new(), ops: list.new(), ended: list.new(),
-        placed: list.new(), quota: None,
-        capacity: None)
+        risen: list.new(), placed: list.new(), vm_end: list.new(), quota: None, capacity: None)
     let script = draw_fleet(mut g, shape, mut w.wants)
     for _ in 0u64 .. shape.wants {
         list.push(mut w.charges, Charge(open: false, order: 0))
         list.push(mut w.ended, false)
+        list.push(mut w.risen, false)
         list.push(mut w.placed, NEVER)
+        list.push(mut w.vm_end, NEVER)
     }
     step(mut db, t, mut w, mut g, DoConnect)
     for i in 0u64 .. shape.hosts {
@@ -956,9 +967,11 @@ fn operator_tx(mut tx: store.Tx, e: OpEnv) -> Result[List[(directory_kernel.Slot
 /// that Boat accepts late is orphaned by another send's `no_ready_machine`; a slot on a host
 /// that was switched off or marked `Gone` stays `Up` for ever although its repository waits
 /// for it, or a VM is left running when a silent host comes back; a slot whose create was
-/// refused is never ended.
+/// refused is never ended; an `Up` slot whose pack is never released stays `Up` after its VM
+/// has died of age, holding its host's vCPUs or its place among Boat's 100 for ever.
 /// oracle: the sandboxes the Boat model and the reachable host models still hold when every
-/// pack has long been released, and the `Destroyed` events the Directory sent.
+/// pack has long been released, the `Destroyed` events the Directory sent, and the time at
+/// which Boat's TTL or fcd's deadline ended each VM by the models' own record.
 @test
 fn no_leaked_vm() -> Result[(), String] waits {
     for seed in 100u64 .. 116 {
@@ -1007,7 +1020,12 @@ fn no_leaked_vm() -> Result[(), String] waits {
                 if !w.wants[run].patient {
                     return Error(seeded(seed, "a released pack's slot never ended"))
                 }
-                // A job nobody ends may run on, but not on a host that is gone.
+                // A job nobody ends may run on, but not past the life of the VM the
+                // Directory said was up. It has had an hour since to see that VM destroyed.
+                if w.risen[run] && w.vm_end[run] + SIM_HOUR <= end_ms {
+                    return Error(seeded(seed, "a slot stayed up after its VM's TTL"))
+                }
+                // Nor on a host that is gone.
                 let at = w.placed[run]
                 if at != NEVER {
                     if let None = reachable_from(w.hosts[at], end_ms) {
