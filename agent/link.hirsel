@@ -21,8 +21,8 @@ type Session {
 }
 
 type LinkJob: send {
-    address: Addr,
-    authority: Bytes,
+    /// The Place's wire URL: `ws://` for an `http` origin, `wss://` for an `https` one.
+    url: String,
     pack: iface.PackRef,
     token: String,
     /// The Place's entry keys, as the session's Hello lists them.
@@ -35,7 +35,7 @@ type LinkJob: send {
     inbox: Sender[In]
 }
 
-const NO_PLACE: String = "fank-agent: the place URL is not an http origin"
+const NO_PLACE: String = "fank-agent: the place URL is not an http or https origin"
 
 /// Room for the session task: the client's buffers and one log chunk in flight each way.
 const LINK_BYTES: u64 = 16_777_216
@@ -48,31 +48,23 @@ const IDLE_NS: u64 = 1_000_000_000
 /// Starts the session task. The session itself opens at the first call, so a Place that is
 /// unreachable at boot is a lost call the machine retries, not a failed start.
 pub fn dial(o: Offer, net: Net, clock: Clock, random: Random, tasks: Tasks, take inbox: Sender[
-    In]) -> Result[Link, String] waits {
+    In]) -> Result[Link, String] {
     let site = broker_site(o.place) ?=> |_| NO_PLACE
-    if site.tls {
-        // `runner.client` dials plain TCP only at the pinned toolchain.
-        return Error("fank-agent: no TLS wire client: the place must be an http origin")
+    // Hirsel gap: `runner.wire_client.route` admits only the path `/hirsel`, so a Place under a
+    // Front path prefix (`/place/<PlaceKey>`, SPEC §1.4) has no wire route yet.
+    if site.base != "" {
+        return Error(NO_PLACE)
     }
-    let ip = match std.net.parse_ip(site.host) {
-        Ok(ip) => ip,
-        Error(_) => {
-            let mut found: List[Ip] = list.with_capacity(16)
-            let until = At(clock, host.mono_ns(clock) + OPEN_MS * 1_000_000)
-            let n = host.resolve(net, site.host, mut found, until) ?=> |_| NO_PLACE
-            if n == 0 {
-                return Error(NO_PLACE)
-            }
-            found[0]
-        },
+    let scheme = if site.tls {
+        "wss"
+    } else {
+        "ws"
     }
     let (orders, rx): (Sender[Order], Receiver[Order]) = channel.new(64)
-    let mut authority: Bytes = list.new()
-    list.append(mut authority, string.as_bytes(site.authority))
-    let job = LinkJob(address: Addr(ip: ip, port: site.port), authority: take authority,
-        pack: iface.PackRef(run: o.pack.run, pack: o.pack.pack, gen: o.pack.gen),
-        token: string.from(o.token), keys: repo.entry_keys(), net: net, clock: clock,
-        random: random, tasks: tasks, orders: take rx, inbox: take inbox)
+    let job = LinkJob(url: "\(scheme)://\(site.authority)/hirsel", pack: iface.PackRef(
+        run: o.pack.run, pack: o.pack.pack, gen: o.pack.gen), token: string.from(o.token),
+        keys: repo.entry_keys(), net: net, clock: clock, random: random, tasks: tasks,
+        orders: take rx, inbox: take inbox)
     let session = task.spawn(tasks, bytes LINK_BYTES, take job, link_task)
     Ok(Link(orders: take orders, session: take session))
 }
@@ -157,10 +149,15 @@ fn open_session(job: LinkJob) -> Option[Session] waits {
     let source: runner.credential.Credential = Provider(fn() -> Option[Bytes] {
         Some(clone(held))
     })
-    let Ok(take made) = runner.client.client_at(job.tasks, runner.client.worker_cost(
-        SocketWithProvider), job.net, job.clock, job.random, clone(job.keys), std.wsock.defaults(
-        std.http_origin.native_origin()), job.address, job.authority, take source, None,
-        OPEN_MS) else {
+    // The name resolves at every open, and an `https` Place is verified under WebPKI trust
+    // (§4.1). A TLS refusal is a session that did not open: the machine sees `Lost`.
+    let until = At(job.clock, host.mono_ns(job.clock) + OPEN_MS * 1_000_000)
+    let Ok(take wire) = runner.wire_client.route(job.net, job.url, System, until) else {
+        return None
+    }
+    let Ok(take made) = runner.client.client_route(job.tasks, runner.client.worker_cost(
+        SocketWithProvider), take wire, job.clock, job.random, clone(job.keys), std.wsock.defaults(
+        std.http_origin.native_origin()), take source, None, OPEN_MS) else {
         return None
     }
     let mut c = take made

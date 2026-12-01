@@ -18,9 +18,6 @@ const REPLY_MAX: u64 = 65_536
 
 const BAD_BROKER: String = "fank-agent: the broker URL is not an http(s) origin"
 
-/// The header a CAS `PUT` to the broker declares its length in (SPEC §4.5 row 4).
-pub const UPLOAD_LENGTH: String = "Upload-Length"
-
 const POLL_NS: u64 = 100_000_000
 
 const HTTP_MS: u64 = 600_000
@@ -78,8 +75,11 @@ pub fn main(args: Args, work: Dir, exec: Exec, net: Net, clock: Clock, random: R
     let _ = args
     let offer = read_offer(work)?
     // Each fetch is bounded by what it expects: an input by its size, a secret by the broker.
-    let pool = match std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
-        18_446_744_073_709_551_615)) {
+    let mut limits = std.http_client.limits(18_446_744_073_709_551_615)
+    // An output's bytes wait for the broker's answer as long as the request may take: they are
+    // never sent to a broker that is only slow (§4.5 row 4).
+    limits.continue_ns = HTTP_MS * 1_000_000
+    let pool = match std.http_client.pool(net, clock, tasks, System, limits) {
         Ok(take p) => take p,
         Error(_) => return Error("fank-agent: no HTTP pool"),
     }
@@ -808,22 +808,25 @@ fn put_file(job: Outputs, path: String, sum: Bytes, size: u64) -> Result[(), Str
     Ok(())
 }
 
-/// Asks the broker where to put `size` bytes under `sum`: a bodiless `PUT` declaring the length
-/// in `Upload-Length`, whose `307` names the presigned bucket URL. The pooled upload returns a
-/// redirect rather than following it.
-// Hirsel gap: `http_client.upload` sends no `Expect: 100-continue`, so the broker's 307 to a
-// `PUT` carrying the body could only come after the whole body; the length rides a header on a
-// bodiless request instead.
+/// Asks the broker where to put `size` bytes under `sum`. The `PUT` declares its length and
+/// `Expect: 100-continue`, and the broker answers before any body byte is sent (RFC 9110
+/// §10.1.1): its `307` names the presigned bucket URL, and the pooled upload returns a redirect
+/// rather than following it. The broker never takes an output's bytes, so one that asks for
+/// them, or stays silent past the wait, is a refused upload. An empty output has no body to
+/// hold back and carries no expectation.
 fn presigned_put(job: Outputs, sum: Bytes, size: u64, until_ns: u64) -> Result[String,
     String] waits {
-    let mut hs = bearer(job.token)
-    let mut n = string.new()
-    string.push_u64(mut n, size)
-    list.push(mut hs, std.http_client.Header(name: UPLOAD_LENGTH, value: Public(string.into_bytes(
-        take n))))
-    let ask = std.http_client.upload(job.http, "PUT", cas_url(job.broker, sum), hs, Some(0),
-        until_ns) ?=> |_| "fank-agent: output upload failed"
-    let reply = std.http_client.upload_finish(take ask) ?=> |_| "fank-agent: output upload failed"
+    let expected = std.http_client.upload_continue(job.http, "PUT", cas_url(job.broker, sum),
+        bearer(job.token), Some(size), until_ns) ?=> |_| "fank-agent: output upload failed"
+    let reply = match take expected {
+        Answered(take r) => take r,
+        Proceed(take ask) => {
+            if size != 0 {
+                return Error("fank-agent: output upload refused")
+            }
+            std.http_client.upload_finish(take ask) ?=> |_| "fank-agent: output upload failed"
+        },
+    }
     let head = std.http_client.fetch_head(reply)
     if std.http_client.status(head) != 307 {
         return Error("fank-agent: output upload refused")

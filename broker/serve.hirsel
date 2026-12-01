@@ -2,8 +2,12 @@
 // per connection (the guest's proxy asks every non-`CONNECT` request to close), the `leases`
 // subscription that says which slots are live, and the action each decision of `decide` names.
 //
-// Hirsel gap: `std.http`'s server has no `CONNECT` (501), so the broker reads and writes HTTP/1.1
-// heads on raw TLS halves itself.
+// Hirsel gap: `std.http` routes `CONNECT`, but its one TLS entry, `serve_https`, shares a single
+// `shareable` state value with every handler. A handler there cannot hold the registry's
+// `Sender`, the KEK `Secret` or the signer (OWN-4), and a tunnel task receives a codec argument
+// only, so neither `Net` nor a dialed `Socket` reaches it (`serve_with_factory` and `Context`
+// sessions are plain TCP only). The broker therefore reads and writes HTTP/1.1 heads on raw TLS
+// halves itself.
 //
 // State. One registry task owns the lease table: the last `leases` answer, and the CAS bytes
 // each live lease has been charged (§4.5 row 4). The feed task holds the broker's wire session
@@ -116,12 +120,11 @@ fn charge(asks: Sender[Ask], key: directory_kernel.SlotKey, n: u64) -> bool wait
 }
 
 // ---- The feed -------------------------------------------------------------------------------
-/// The broker's session to `FleetDirectory`: its address and authority, and the `Host` token it
-/// binds with (audience `fleet`, subject the host id; the Directory's own broker uses the
-/// worker's `Directory` token and sees the Boat slots).
+/// The broker's session to `FleetDirectory`: its wire URL (`wss://`, or `ws://` on a private
+/// network), and the `Host` token it binds with (audience `fleet`, subject the host id; the
+/// Directory's own broker uses the worker's `Directory` token and sees the Boat slots).
 pub type Feed: send {
-    address: Addr,
-    authority: String,
+    url: String,
     credential: String,
     asks: Sender[Ask],
     net: Net,
@@ -138,11 +141,19 @@ pub fn feed_task(take f: Feed) waits {
     let source: runner.credential.Credential = Provider(fn() -> Option[Bytes] {
         Some(clone(held))
     })
-    let mut name: Bytes = list.new()
-    list.append(mut name, string.as_bytes(f.authority))
-    if let Ok(take made) = runner.client.client_at(f.tasks, runner.client.worker_cost(
-        SocketWithProvider), f.net, f.clock, f.random, directory.entry_keys(), std.wsock.defaults(
-        std.http_origin.native_origin()), f.address, take name, take source, None, OPEN_MS) {
+    // A route that cannot be read or resolved, or whose TLS the Directory's name or WebPKI
+    // trust refuses, is a session that never opened: the table stays empty.
+    let until = At(f.clock, host.mono_ns(f.clock) + OPEN_MS * 1_000_000)
+    let opened = match runner.wire_client.route(f.net, f.url, System, until) {
+        Ok(take route) => match runner.client.client_route(f.tasks, runner.client.worker_cost(
+            SocketWithProvider), take route, f.clock, f.random, directory.entry_keys(),
+            std.wsock.defaults(std.http_origin.native_origin()), take source, None, OPEN_MS) {
+            Ok(take made) => Some(take made),
+            Error(_) => None,
+        },
+        Error(_) => None,
+    }
+    if let Some(take made) = take opened {
         let mut c = take made
         if let Ok(take sub) = runner.client.subscribe(mut c, directory.leases_view(), (), OPEN_MS) {
             let mut seen = 0u64
@@ -390,12 +401,7 @@ pub fn serve_conn(take r: ReadHalf, take w: WriteHalf, c: Conn) waits {
         refuse(mut wr, Expired)
         return
     }
-    let declared = if asked.verb == "PUT" && string.starts_with(asked.target, "/cas/") {
-        length_of(asked.fields, "upload-length")
-    } else {
-        length_of(asked.fields, "content-length")
-    }
-    let length = match declared {
+    let length = match length_of(asked.fields, "content-length") {
         Some(None) => {
             refuse(mut wr, BadTarget)
             return
@@ -420,10 +426,9 @@ pub fn serve_conn(take r: ReadHalf, take w: WriteHalf, c: Conn) waits {
         },
         CasWrite(hex, n) => {
             let at = cas_key(repo, held.lease.policy.cas_write, hex)
-            // Hirsel gap: `std.http_client` cannot send `Expect: 100-continue`, so the agent
-            // sends no body here and declares the length in `Upload-Length` (§4.5 row 4).
-            // The URL is signed before the charge, so a URL that cannot be handed out charges
-            // nothing.
+            // The answer goes out on the head: the agent holds the body back behind
+            // `Expect: 100-continue` (§4.5 row 4). The URL is signed before the charge, so a
+            // URL that cannot be handed out charges nothing.
             match presigned(keys, c.bucket, Put, at, now, held.lease.exp_ms) {
                 Ok(take url) => if charge(c.asks, slot, n) {
                     redirect(mut wr, 307u16, take url)
@@ -755,12 +760,11 @@ const SETTINGS_MAX: u64 = 65_536
 
 const DER_MAX: u64 = 16_384
 
-/// What `broker.json` holds. `directory` is the Directory's wire address (`ip:port`) and
-/// `authority` its TLS name; `verify_key` the hex of its Ed25519 public key; `listen` the guest
-/// port's address; `bucket_*` the CAS bucket (`Bucket`) and its SigV4 `region`.
+/// What `broker.json` holds. `directory` is the Directory's wire URL (`wss://host[:port]/hirsel`);
+/// `verify_key` the hex of its Ed25519 public key; `listen` the guest port's address; `bucket_*`
+/// the CAS bucket (`Bucket`) and its SigV4 `region`.
 pub type Settings {
-    directory: Addr,
-    authority: String,
+    directory: String,
     verify_key: Bytes,
     listen: Addr,
     bucket: Bucket,
@@ -805,9 +809,8 @@ fn settings_of(json: String) -> Result[Settings, String] {
         let b = Bucket(origin: get("bucket_origin")?, dest: plan.Dest(host: get("bucket_host")?,
             port: int.narrow(port)), path: get("bucket_path")?, access_key: get(
             "bucket_access_key")?, token: get("bucket_token")?)
-        Ok(Settings(directory: addr("directory")?, authority: get("authority")?,
-            verify_key: take key, listen: addr("listen")?, bucket: take b, aws_region: get(
-            "region")?))
+        Ok(Settings(directory: get("directory")?, verify_key: take key, listen: addr("listen")?,
+            bucket: take b, aws_region: get("region")?))
     }
 }
 
@@ -840,9 +843,9 @@ pub fn main(config: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks, k
         "s3") ?=> |_| "fank-broker: the bucket key cannot sign"
     let (asks, inbox): (Sender[Ask], Receiver[Ask]) = channel.new(64)
     let registry = task.spawn(tasks, bytes 1_048_576, take inbox, registry_task)
-    let feed = task.spawn(tasks, bytes 4_194_304, Feed(address: s.directory, authority: clone(
-        s.authority), credential: take credential, asks: channel.sender(asks), net: net,
-        clock: clock, random: random, tasks: tasks), feed_task)
+    let feed = task.spawn(tasks, bytes 4_194_304, Feed(url: clone(s.directory),
+        credential: take credential, asks: channel.sender(asks), net: net, clock: clock,
+        random: random, tasks: tasks), feed_task)
     let (take listener, _) = host.listen(net, s.listen,
         256u16) ?=> |_| "fank-broker: cannot listen on the guest port"
     let c = Conn(verify_key: clone(s.verify_key), bucket: clone(s.bucket), kek: secret.share(kek),

@@ -492,13 +492,13 @@ const UPLOAD_BYTES: u64 = 3 * 1_048_576 + 17
 
 const UPLOAD_BUDGET: u64 = 1_048_576
 
-/// What the fake broker saw: method, target, declared length, whether it was authorized, body
-/// length and body SHA-256.
+/// What the fake broker saw: method, target, declared length, whether it was authorized, and
+/// the length and SHA-256 of the body bytes that arrived.
 type Received: send {
     method: String,
     target: String,
-    /// The `Upload-Length` the request declared, if any.
-    declared: Option[u64],
+    /// The request's `Content-Length`.
+    declared: u64,
     /// Whether the request carried an `Authorization` field.
     authorized: bool,
     len: u64,
@@ -560,9 +560,10 @@ fn find_end(b: Bytes) -> Option[u64] {
     None
 }
 
-/// Two connections, one request each: the head up to CRLF CRLF, then exactly Content-Length
-/// body bytes (RFC 9112 §6.3), hashed as they arrive. The first is answered `307` to `bucket`,
-/// as the broker's CAS route answers (SPEC §4.5 row 4); the second `201`. Each reply closes.
+/// Two connections, one request each. The first is answered `307` to `bucket` at the end of its
+/// head, as the broker's CAS route answers (SPEC §4.5 row 4), and whatever body bytes still
+/// arrive are counted until the client closes. The second is answered `201` after exactly
+/// Content-Length body bytes (RFC 9112 §6.3), hashed as they arrive. Each reply closes.
 fn fake_broker(take job: (Listener, Clock, String)) -> Result[(Received, Received), String] waits {
     let (take l, clock, bucket) = take job
     let mut listener = take l
@@ -570,13 +571,15 @@ fn fake_broker(take job: (Listener, Clock, String)) -> Result[(Received, Receive
     let mut redirect = string.from("HTTP/1.1 307 Temporary Redirect\r\nLocation: ")
     string.push(mut redirect, bucket)
     string.push(mut redirect, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-    let ask = one_request(mut listener, until, string.as_bytes(redirect))?
+    let ask = one_request(mut listener, until, string.as_bytes(redirect), false)?
     let stored = one_request(mut listener, until, string.as_bytes(
-        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
+        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), true)?
     Ok((take ask, take stored))
 }
 
-fn one_request(mut listener: Listener, until: Until, reply: Bytes) -> Result[Received,
+/// `whole` replies after the declared body; otherwise the reply follows the head and the
+/// connection is read to its end.
+fn one_request(mut listener: Listener, until: Until, reply: Bytes, whole: bool) -> Result[Received,
     String] waits {
     let (socket, _) = host.accept(mut listener, until) ?=> |_| "fake broker: no connection"
     let (take r, take w) = net.split(take socket)
@@ -596,7 +599,6 @@ fn one_request(mut listener: Listener, until: Until, reply: Bytes) -> Result[Rec
     let method = nth_word(lines[0], 0)
     let target = nth_word(lines[0], 1)
     let mut len: Option[u64] = None
-    let mut declared: Option[u64] = None
     let mut authorized = false
     for line in lines {
         let mut lower = string.new()
@@ -604,10 +606,6 @@ fn one_request(mut listener: Listener, until: Until, reply: Bytes) -> Result[Rec
         if string.starts_with(lower, "content-length:") {
             let v = nth_word(string.from(string.slice(lower, 15, string.byte_len(lower))), 0)
             len = Some(std.int.parse_uint(v, 10) ?=> |_| "fake broker: bad Content-Length")
-        }
-        if string.starts_with(lower, "upload-length:") {
-            let v = nth_word(string.from(string.slice(lower, 14, string.byte_len(lower))), 0)
-            declared = Some(std.int.parse_uint(v, 10) ?=> |_| "fake broker: bad Upload-Length")
         }
         if string.starts_with(lower, "authorization:") {
             authorized = true
@@ -624,17 +622,39 @@ fn one_request(mut listener: Listener, until: Until, reply: Bytes) -> Result[Rec
     std.sha256.add(mut h, head, end, end + early)
     let mut got = early
     let mut buf: Bytes = list.with_capacity(65_536)
-    while got < want {
+    if !whole {
+        let _ = host.send_pair(mut wr, reply, string.as_bytes(""),
+            until) ?=> |_| "fake broker: write"
+    }
+    while !whole || got < want {
         list.clear(mut buf)
-        let n = host.recv_bounded(mut rd, mut buf, want - got, until) ?=> |_| "fake broker: read"
+        let most = if whole {
+            want - got
+        } else {
+            65_536
+        }
+        let n = match host.recv_bounded(mut rd, mut buf, most, until) {
+            Ok(n) => n,
+            Error(_) => if whole {
+                return Error("fake broker: read")
+            } else {
+                0
+            },
+        }
         if n == 0 {
-            return Error("fake broker: EOF in the body")
+            if whole {
+                return Error("fake broker: EOF in the body")
+            }
+            break
         }
         std.sha256.add(mut h, buf, 0, n)
         got += n
     }
-    let _ = host.send_pair(mut wr, reply, string.as_bytes(""), until) ?=> |_| "fake broker: write"
-    Ok(Received(method: take method, target: take target, declared, authorized, len: got,
+    if whole {
+        let _ = host.send_pair(mut wr, reply, string.as_bytes(""),
+            until) ?=> |_| "fake broker: write"
+    }
+    Ok(Received(method: take method, target: take target, declared: want, authorized, len: got,
         sum: digest(h)))
 }
 
@@ -695,14 +715,15 @@ fn upload_streams_from_the_file(work: Dir, clock: Clock, tasks: Tasks, net: Net)
     }
     let mut target = string.from("/v1/cas/sha256/")
     std.hex.encode(mut target, want)
-    if ask.method != "PUT" || ask.target != target || !ask.authorized || ask.len != 0 {
-        return Error("the agent did not ask the broker's CAS route, bodiless and authorized")
+    if ask.method != "PUT" || ask.target != target || !ask.authorized {
+        return Error("the agent did not ask the broker's CAS route, authorized")
     }
-    let Some(declared) = ask.declared else {
-        return Error("the ask declared no length")
+    if ask.declared != UPLOAD_BYTES {
+        return Error("the ask declared a length other than the file's")
     }
-    if declared != UPLOAD_BYTES {
-        return Error("the ask declared the wrong length")
+    // RFC 9110 §10.1.1: a client that is answered before 100 keeps its body.
+    if ask.len != 0 {
+        return Error("output bytes went to the broker")
     }
     if stored.method != "PUT" || stored.target != "/bucket/k?X-Amz-Signature=s" ||
         stored.authorized {

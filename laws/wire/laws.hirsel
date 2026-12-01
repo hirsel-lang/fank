@@ -606,9 +606,9 @@ fn broker_serves_live_leases_only(clock: Clock, random: Random, tasks: Tasks, ne
     // The broker, fed by h1's session, on plain TCP: TLS is the runtime's.
     let (asks, inbox): (Sender[broker.Ask], Receiver[broker.Ask]) = channel.new(64)
     let registry = task.spawn(tasks, bytes 1_048_576, take inbox, broker.registry_task)
-    let feed = task.spawn(tasks, bytes 4_194_304, broker.Feed(address: home, authority: string.from(
-        "127.0.0.1"), credential: take h1_token, asks: channel.sender(asks), net: net, clock: clock,
-        random: random, tasks: tasks), broker.feed_task)
+    let feed = task.spawn(tasks, bytes 4_194_304, broker.Feed(
+        url: "ws://127.0.0.1:\(home.port)/hirsel", credential: take h1_token, asks: channel.sender(
+        asks), net: net, clock: clock, random: random, tasks: tasks), broker.feed_task)
     let root = secret.seal(unhex(VERIFY_KEY), "kdf") ?=> |_| "no bucket root"
     let s3 = std.sigv4.open(clock, take root, string.from("auto"), string.from(
         "s3")) ?=> |_| "no bucket signer"

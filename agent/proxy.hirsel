@@ -6,8 +6,9 @@
 // with its response (the head asks the broker to close), so every request the broker reads
 // has a head this proxy wrote.
 //
-// Hirsel gap: `std.http`'s server has no `CONNECT`, so the proxy reads and writes HTTP/1.1
-// heads on raw sockets itself.
+// The proxy reads and writes HTTP/1.1 heads on raw sockets itself. It was written when
+// `std.http`'s server had no `CONNECT`; the pinned std routes one, and the proxy has not moved
+// onto it.
 pub const PROXY_PORT: u16 = 3128u16
 
 /// The longest request head the proxy reads.
