@@ -248,7 +248,7 @@ pub fn rerun_all(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: 
     let f = need_frozen(tx, t, r)?
     let next = next_run(tx, t)?
     st(store.put(mut tx, t.events, ek, EventRow(kind: ManualEvent, received_ms: now, sha: clone(
-        r.sha), run: Some(next), ref_name: clone(r.ref_name), title: None, author: plan.forge(
+        r.sha), run: Some(next), ref_name: clone(r.ref_name), title: None, author: iface.forge(
         string.from(by.id)))))?
     let packs = run_packs(tx, t, run)?
     for entry in packs {

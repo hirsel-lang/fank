@@ -43,7 +43,10 @@ pub type Out[R] {
 
 pub type RunEnd: codec + send = Success | Failure | Cancelled | TimedOut
 
-pub type RefusedWhy: codec + send = NoPipeline(String) | BadPlan(evaluator.Invalid)
+/// `NoPipeline`: the commit has no readable `.fank/pipeline.hirsel`. `Stopped`: its evaluation
+/// returned no plan. `BadPlan`: the plan it returned is not valid or not admissible.
+pub type RefusedWhy: codec + send = NoPipeline(String) | Stopped(evaluator.Stop) | BadPlan(
+    evaluator.Invalid)
 
 pub type RunState: codec + send = Evaluating | NeedsApproval(plan.Digest) | Admitted | Running
     | Done(RunEnd) | Superseded(u64) | Cancelled(iface.Subject) | Refused(RefusedWhy)
@@ -55,17 +58,17 @@ pub type EventRow: codec + send {
     received_ms: u64,
     sha: Option[plan.Sha],
     run: Option[u64],
-    ref_name: plan.Forge,
-    title: Option[plan.Forge],
-    author: plan.Forge
+    ref_name: iface.Forge,
+    title: Option[iface.Forge],
+    author: iface.Forge
 }
 
 pub type RunRow: codec + send {
     event: iface.EventKey,
     sha: Option[plan.Sha],
     base: Option[plan.Sha],
-    ref_name: plan.Forge,
-    base_ref: Option[plan.Forge],
+    ref_name: iface.Forge,
+    base_ref: Option[iface.Forge],
     pr: Option[u32],
     class: iface.Class,
     plan: Option[plan.Digest],
@@ -371,7 +374,7 @@ pub type Evaluated: send {
 }
 
 /// The completion of a `Fetch` effect, after the shell has evaluated the pipeline it read.
-pub type FetchOutcome: send = Missing(String) | Planned(Evaluated)
+pub type FetchOutcome: send = Missing(String) | Stopped(evaluator.Stop) | Planned(Evaluated)
 
 pub type RenewReply: codec + send = Continue | Cancel(u64)
 

@@ -202,8 +202,8 @@ fn pull_request_maps_head_base_and_fork() -> Result[(), ()] {
     }
     if p.same_repo || p.number != 12 || plan.sha_hex(p.head) !=
         "1111111111111111111111111111111111111111" || plan.sha_hex(p.base) !=
-        "2222222222222222222222222222222222222222" || !plan.forge_eq(p.base_ref, "main") ||
-        !plan.forge_eq(p.author, "mallory") {
+        "2222222222222222222222222222222222222222" || !iface.forge_eq(p.base_ref, "main") ||
+        !iface.forge_eq(p.author, "mallory") {
         fail("pull_request fields mapped wrong")
     }
     let own = signed_intake(

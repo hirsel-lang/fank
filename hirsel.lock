@@ -87,10 +87,22 @@ source = "member:logs"
 edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/redact@1", "std@1", "store@1"]
 
 [[package]]
+id = "hirsel.ai/fank/pipeline@1"
+version = "1.0.0"
+source = "member:pipeline"
+edges = ["hirsel.ai/fank_plan@1"]
+
+[[package]]
+id = "hirsel.ai/fank/pipeline_corpus@1"
+version = "1.0.0"
+source = "member:evaluator/corpus"
+edges = ["hirsel.ai/fank/evaluator@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank/repo@1", "hirsel.ai/fank/repo_kernel@1", "hirsel.ai/fank_plan@1", "std@1"]
+
+[[package]]
 id = "hirsel.ai/fank/repo@1"
 version = "1.0.0"
 source = "member:places/repo"
-edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank/logs@1", "hirsel.ai/fank/repo_kernel@1", "hirsel.ai/fank/token@1", "hirsel.ai/fank_plan@1", "runner@1", "std@1", "store@1"]
+edges = ["hirsel.ai/fank/evaluator@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank/logs@1", "hirsel.ai/fank/pipeline@1", "hirsel.ai/fank/repo_kernel@1", "hirsel.ai/fank/token@1", "hirsel.ai/fank_plan@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fank/repo_kernel@1"

@@ -209,7 +209,7 @@ pub type BoatAccount: codec + send {
 
 pub type Head: codec + send {
     sha: plan.Sha,
-    ref_name: plan.Forge,
+    ref_name: iface.Forge,
     outcome: iface.RunOutcome,
     waiting: u32,
     updated_ms: u64
@@ -2329,7 +2329,7 @@ pub fn delivery(mut tx: store.Tx, t: Tables, now_ms: u64, input: Hook) -> Result
     tick(mut tx, t, now_ms, ())
 }
 
-fn replace_crons(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64, crons: List[iface.Cron]) ->
+fn replace_crons(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64, crons: List[plan.Cron]) ->
     Result[(), Refusal] {
     let mut old: List[(u32, u64)] = list.new()
     {

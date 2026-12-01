@@ -1,0 +1,9 @@
+// stopped: steps
+// A pipeline that never returns. It is stopped at the step bound and no plan comes back.
+pub fn plan(_ev: fank_plan.Event) -> fank_plan.Plan {
+    let mut n: u64 = 0
+    while true {
+        n += 1
+    }
+    fank_plan.new()
+}

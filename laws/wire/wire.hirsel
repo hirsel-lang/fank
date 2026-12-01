@@ -38,14 +38,6 @@ pkg fn mint(s: std.jwt.Signer, audience: String, take action: token.Action, take
     text_bytes(text)
 }
 
-/// The harness's evaluator: the "source" is the encoded plan. The real one is `compiler.evaluate`.
-pkg fn decode_plan(source: Bytes, _event: plan.Event) -> Result[plan.Plan, String] {
-    match std.codec.decode((std.codec.of() : std.codec.Codec[plan.Plan]), source) {
-        Ok(take p) => Ok(take p),
-        Error(_) => Error("not a plan"),
-    }
-}
-
 pkg fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr, take held: Option[
     Bytes]) -> Result[runner.client.Client, runner.client.CallError] waits {
     dial_keys(tasks, net, clock, random, address, take held, repo.entry_keys())
@@ -114,26 +106,36 @@ pkg fn admitted[A: codec, R: codec](tasks: Tasks, net: Net, clock: Clock, random
     got
 }
 
-pkg fn main_plan() -> plan.Plan {
-    plan_on(Firecracker(2, 2048))
+/// The source of a pipeline with one step, `hello`, that runs `echo hello` on `driver` (an
+/// expression of `fank_plan.Driver`).
+fn pipeline_on(driver: String) -> Bytes {
+    let mut src = string.new()
+    string.push(mut src, "pub fn plan(_ev: fank_plan.Event) -> fank_plan.Plan {\n")
+    string.push(mut src, "    let mut p = fank_plan.new()\n")
+    string.push(mut src, "    let image = fank_plan.image(\n")
+    string.push(mut src,
+        "        \"0101010101010101010101010101010101010101010101010101010101010101\")\n")
+    string.push(mut src, "    let mut hello = fank_plan.step(\"hello\", ")
+    string.push(mut src, driver)
+    string.push(mut src, ", image, 600)\n")
+    string.push(mut src, "    let mut words: List[String] = list.new()\n")
+    string.push(mut src, "    list.push(mut words, \"echo\")\n")
+    string.push(mut src, "    list.push(mut words, \"hello\")\n")
+    string.push(mut src, "    fank_plan.argv(mut hello, take words)\n")
+    string.push(mut src, "    fank_plan.add(mut p, take hello)\n")
+    string.push(mut src, "    take p\n")
+    string.push(mut src, "}\n")
+    text_bytes(src)
+}
+
+/// A repository's `.fank/pipeline.hirsel`: one step on a Firecracker VM.
+pkg fn main_pipeline() -> Bytes {
+    pipeline_on("Firecracker(2, 2048)")
 }
 
 /// The same one step, on a Boat sandbox.
-pkg fn boat_plan() -> plan.Plan {
-    plan_on(Boat(string.from("small")))
-}
-
-fn plan_on(take driver: plan.Driver) -> plan.Plan {
-    let mut p = plan.new()
-    let mut image: Bytes = list.new()
-    list.fill(mut image, 32, 1u8)
-    let mut hello = plan.step("hello", take driver, plan.Digest(sha256: take image), 600)
-    let mut words: List[String] = list.new()
-    list.push(mut words, string.from("echo"))
-    list.push(mut words, string.from("hello"))
-    plan.argv(mut hello, take words)
-    plan.add(mut p, take hello)
-    take p
+pkg fn boat_pipeline() -> Bytes {
+    pipeline_on("Boat(\"small\")")
 }
 
 pkg fn commit() -> plan.Sha {
@@ -226,7 +228,7 @@ pkg type World {
     /// The class keys registered, as `places.list` would answer.
     registered: List[Bytes],
     /// The remote and the ref of each read.
-    read: List[(String, plan.Forge)],
+    read: List[(String, iface.Forge)],
     /// The slot of each VM asked of Boat.
     created: List[directory_kernel.SlotKey]
 }

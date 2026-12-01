@@ -10,7 +10,7 @@
 //   - The run's `Fetch`, its pack's `Demand` and, at the end, its `Release(Finished)` each reach
 //     the `directory` queue, in that order.
 //   - The agent's link is handed the plan's one step and its argv (`echo hello`, as written in
-//     `main_plan`), is told the pack's `control` row, and has its renew, append and finish
+//     `main_pipeline`), is told the pack's `control` row, and has its renew, append and finish
 //     answered. A guest holding a token for the next generation of the same pack is handed
 //     nothing and its `start` is answered `Stale`.
 //   - `fank logs` (the CLI's `locate` and `follow`) finds the step by its name and reads back
@@ -21,11 +21,11 @@
 // keyed by queue alone, a finish that leaves its item claimable, a link that maps a call to
 // another entry or never reports the `control` row, and a follow that repeats or skips rows.
 @test
-fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(),
-    String] waits {
+fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Net,
+    compiler: Compiler) -> Result[(), String] waits {
     let started = repo.Start(directory_key: unhex(VERIFY_KEY), audience: string.from(PLACE),
-        repo: REPO, evaluate: decode_plan, backing: runner.memory_backing(), selection: Current(
-        0u64), listen: Tcp(std.net.localhost(0u16)))
+        repo: REPO, compiler: compiler, backing: runner.memory_backing(), selection: Current(0u64),
+        listen: Tcp(std.net.localhost(0u16)))
     let running = match runner.fixture.start(repo.settings(take started, clock, random, tasks, net),
         5000u64) {
         Ok(take f) => take f,
@@ -82,12 +82,10 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     let serving = runner.client.serve(mut fleet, repo.effects_view(), runner.client.transact_entry(
         code.describe(repo.effect_claim)), repo.effects_queue(), 5000u32,
         5000u64) ?=> |_| "no effects view"
-    let mut source: Bytes = list.new()
-    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[plan.Plan]), mut source, main_plan())
-    let fetched = iface.Fetched(sha: commit(), head_src: Some(take source), base_src: None,
+    let fetched = iface.Fetched(sha: commit(), head_src: Some(main_pipeline()), base_src: None,
         changed: list.new(), oids: list.new(), author_email: string.from("ada@example.com"))
     match drain(mut fleet, serving, FetchDone(clone(fetched)), is_fetch)? {
-        Fetch(req) => if req.run != run || !plan.forge_eq(req.ref_name, "refs/heads/main") {
+        Fetch(req) => if req.run != run || !iface.forge_eq(req.ref_name, "refs/heads/main") {
             return Error("the Fetch is not for the submitted run on the default ref")
         },
         _ => {},
@@ -221,8 +219,8 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
 // repository's remote, an act that is queued but never handed to the worker, and a removal
 // that leaves the child.
 @test
-fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[
-    (), String] waits {
+fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, net: Net,
+    compiler: Compiler) -> Result[(), String] waits {
     let fleet_start = directory.Start(verify_key: unhex(VERIFY_KEY),
         backing: runner.memory_backing(), selection: Current(0u64), listen: Tcp(std.net.localhost(
         0u16)))
@@ -235,8 +233,8 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     let home = option.unwrap(runner.fixture.status(fleet).addr)
     // The child, as the platform starts it at `places.ensure`: from its seed, under its key.
     let child_start = repo.Start(directory_key: unhex(VERIFY_KEY), audience: string.from("r-1.1"),
-        repo: 1u64, evaluate: decode_plan, backing: runner.memory_backing(), selection: Current(
-        0u64), listen: Tcp(std.net.localhost(0u16)))
+        repo: 1u64, compiler: compiler, backing: runner.memory_backing(), selection: Current(0u64),
+        listen: Tcp(std.net.localhost(0u16)))
     let child = match runner.fixture.start(repo.settings(take child_start, clock, random, tasks,
         net), 5000u64) {
         Ok(take f) => take f,
@@ -295,10 +293,8 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     list.fill(mut closure, 32, 2u8)
     let mut w = work.open(tasks, net, clock, random, signer(random, SIGNING_KEY), unhex(VERIFY_KEY),
         home, "127.0.0.1", plan.Digest(sha256: take closure))?
-    let mut source: Bytes = list.new()
-    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[plan.Plan]), mut source, boat_plan())
     let mut world = World(reach: "127.0.0.1:\(there.port)", fetched: iface.Fetched(sha: commit(),
-        head_src: Some(take source), base_src: None, changed: list.new(), oids: list.new(),
+        head_src: Some(boat_pipeline()), base_src: None, changed: list.new(), oids: list.new(),
         author_email: string.from("ada@example.com")), ensured: list.new(), removed: list.new(),
         registered: list.new(), read: list.new(), created: list.new())
     // The child is ensured, given its settings and reported.
@@ -372,7 +368,7 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
         return Error("the run was planned without a read of its remote")
     }
     for r in world.read {
-        if r.0 != "https://git.example/fank.git" || !plan.forge_eq(r.1, "refs/heads/main") {
+        if r.0 != "https://git.example/fank.git" || !iface.forge_eq(r.1, "refs/heads/main") {
             return Error(
                 "the pipeline was not read from the repository's remote at its default branch")
         }

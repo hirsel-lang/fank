@@ -1,0 +1,29 @@
+/// bug: a ref glob that matches as a prefix or lets `*` stop at `/`, so `refs/heads/main-evil`
+/// is classed with `refs/heads/main`, or a tag under a directory misses `refs/tags/*`.
+/// oracle: the definition on `glob` (`*` is any run of bytes, the whole text must match),
+/// applied by hand.
+@test
+fn glob_matches_whole_text() -> Result[(), ()] {
+    let mut cases: List[(String, String, bool)] = list.new()
+    list.push(mut cases, (string.from("refs/heads/main"), string.from("refs/heads/main"), true))
+    list.push(mut cases, (string.from("refs/heads/main-evil"), string.from("refs/heads/main"),
+        false))
+    list.push(mut cases, (string.from("refs/heads/mai"), string.from("refs/heads/main"), false))
+    list.push(mut cases, (string.from("refs/tags/v1"), string.from("refs/tags/*"), true))
+    list.push(mut cases, (string.from("refs/tags/release/v1"), string.from("refs/tags/*"), true))
+    list.push(mut cases, (string.from("refs/tags/"), string.from("refs/tags/*"), true))
+    list.push(mut cases, (string.from("refs/heads/tags/v1"), string.from("refs/tags/*"), false))
+    list.push(mut cases, (string.from("docs/a/b.md"), string.from("docs/*.md"), true))
+    list.push(mut cases, (string.from("docs/a.md.orig"), string.from("docs/*.md"), false))
+    list.push(mut cases, (string.from("a.md.md"), string.from("*.md"), true))
+    list.push(mut cases, (string.from("abcbd"), string.from("a*b*d"), true))
+    list.push(mut cases, (string.from("abcb"), string.from("a*b*d"), false))
+    list.push(mut cases, (string.from(""), string.from("*"), true))
+    list.push(mut cases, (string.from("x"), string.from(""), false))
+    for (text, pattern, want) in cases {
+        if forge_matches_glob(forge(string.from(text)), pattern) != want {
+            fail(string.from(pattern))
+        }
+    }
+    Ok(())
+}

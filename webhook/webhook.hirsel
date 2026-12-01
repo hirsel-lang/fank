@@ -118,15 +118,15 @@ fn sha_at(j: std.json.Json, path: String) -> Option[plan.Sha] {
     plan.sha(s)
 }
 
-fn forge_at(j: std.json.Json, path: String) -> Option[plan.Forge] {
+fn forge_at(j: std.json.Json, path: String) -> Option[iface.Forge] {
     let Some(take s) = text_at(j, path) else {
         return None
     }
-    Some(plan.forge(take s))
+    Some(iface.forge(take s))
 }
 
 /// The first of several spellings of one field (GitHub `pusher.name`, Gitea `pusher.login`).
-fn forge_first(j: std.json.Json, a: String, b: String) -> Option[plan.Forge] {
+fn forge_first(j: std.json.Json, a: String, b: String) -> Option[iface.Forge] {
     if let Some(take f) = forge_at(j, a) {
         return Some(take f)
     }

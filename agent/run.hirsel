@@ -574,18 +574,12 @@ fn same_bytes(a: Bytes, b: Bytes) -> bool {
     true
 }
 
-/// The text of an environment value. A `Tainted` value is opaque to pipelines; the agent is the
-/// one place that must hand it to the process, so it reads it through its codec.
+/// The text of an environment value. Forge text reaches no pipeline; the agent hands it to the
+/// step's process.
 fn env_text(v: iface.EnvValue) -> String {
     match v {
         Lit(s) => string.from(s),
-        Tainted(f) => {
-            let sealed: std.codec.Codec[plan.Forge] = std.codec.of()
-            let open: std.codec.Codec[String] = std.codec.of()
-            let mut raw: Bytes = list.new()
-            result.unwrap(std.codec.encode(sealed, mut raw, f))
-            result.unwrap(std.codec.decode(open, raw))
-        },
+        Tainted(f) => string.from(iface.forge_text(f)),
     }
 }
 

@@ -32,9 +32,9 @@ pkg fn rank_of(tx: store.Tx, t: Tables, who: iface.Subject) -> Result[u8, Refusa
     }
 }
 
-fn trusted_ref(cfg: Config, name: plan.Forge) -> bool {
+fn trusted_ref(cfg: Config, name: iface.Forge) -> bool {
     for pattern in cfg.trusted_refs {
-        if plan.forge_matches_glob(name, pattern) {
+        if iface.forge_matches_glob(name, pattern) {
             return true
         }
     }
@@ -61,13 +61,13 @@ type Start {
     kind: EventKind,
     sha: Option[plan.Sha],
     base: Option[plan.Sha],
-    ref_name: plan.Forge,
-    base_ref: Option[plan.Forge],
+    ref_name: iface.Forge,
+    base_ref: Option[iface.Forge],
     pr: Option[u32],
     class: iface.Class,
     group: Option[plan.Group],
-    title: Option[plan.Forge],
-    author: plan.Forge
+    title: Option[iface.Forge],
+    author: iface.Forge
 }
 
 fn deleted(s: plan.Sha) -> bool {
@@ -134,11 +134,11 @@ pub fn ingest(mut tx: store.Tx, t: Tables, now: u64, ev: iface.ForgeEvent) -> Re
             }
             Some(Start(kind: ManualEvent, sha: clone(m.sha), base: None, ref_name: clone(
                 m.ref_name), base_ref: None, pr: None, class: class, group: None, title: None,
-                author: plan.forge(string.from(m.by.id))))
+                author: iface.forge(string.from(m.by.id))))
         },
-        Schedule(_) => Some(Start(kind: ScheduleEvent, sha: None, base: None, ref_name: plan.forge(
+        Schedule(_) => Some(Start(kind: ScheduleEvent, sha: None, base: None, ref_name: iface.forge(
             string.from(cfg.default_ref)), base_ref: None, pr: None, class: Trusted, group: None,
-            title: None, author: plan.forge(string.from("schedule")))),
+            title: None, author: iface.forge(string.from("schedule")))),
     }
     let kind: EventKind = match ev.body {
         Push(_) => PushEvent,
@@ -148,8 +148,8 @@ pub fn ingest(mut tx: store.Tx, t: Tables, now: u64, ev: iface.ForgeEvent) -> Re
     }
     match begin {
         None => {
-            let nobody: plan.Forge = plan.forge(string.new())
-            let nowhere: plan.Forge = plan.forge(string.new())
+            let nobody: iface.Forge = iface.forge(string.new())
+            let nowhere: iface.Forge = iface.forge(string.new())
             st(store.put(mut tx, t.events, key, EventRow(kind: kind, received_ms: ev.received_ms,
                 sha: None, run: None, ref_name: take nowhere, title: None, author: take nobody)))?
         },
@@ -459,6 +459,9 @@ pub fn fetched(mut tx: store.Tx, t: Tables, now: u64, run: u64, out: FetchOutcom
         Missing(why) => {
             end_run(mut tx, t, now, run, take r, Refused(NoPipeline(string.from(why))), mut fx)?
         },
+        Stopped(why) => {
+            end_run(mut tx, t, now, run, take r, Refused(Stopped(clone(why))), mut fx)?
+        },
         Planned(ev) => {
             let mut row = take r
             row.sha = Some(clone(ev.sha))
@@ -573,12 +576,8 @@ fn planned(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, ev: 
         Trusted => true,
         _ => false,
     }
-    if trusted && plan.forge_eq(row.ref_name, cfg.default_ref) {
-        let mut crons: List[iface.Cron] = list.new()
-        for c in ev.head.schedules {
-            list.push(mut crons, iface.Cron(schedule: c.schedule, cron: string.from(c.cron)))
-        }
-        list.push(mut fx, Schedules(take crons))
+    if trusted && iface.forge_eq(row.ref_name, cfg.default_ref) {
+        list.push(mut fx, Schedules(clone(ev.head.schedules)))
     }
     if ask {
         row.state = NeedsApproval(evaluator.diff_digest(frozen.diff))

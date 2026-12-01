@@ -1,0 +1,14 @@
+// The head package of the closure pipelines are evaluated in (docs/SPEC.md §2.2). A repository's
+// `.fank/pipeline.hirsel` takes the place of `pipeline.hirsel`, so a pipeline's imports resolve
+// inside this package's closure: `fank_plan` and the std it is built on.
+pkg_v1.Package(
+    name: "hirsel.ai/fank/pipeline",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    charge: ChargeV1,
+    sources: [("pipeline.hirsel", "pipeline")],
+    dependencies: [
+        ("fank_plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../plan",
+            authority: [])),
+    ],
+)

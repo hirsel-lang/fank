@@ -1338,7 +1338,7 @@ fn draw_runs(mut g: Rng, mut runs: List[RunPlan], count: u64, from_ms: u64) {
         let step_count: u64 = int.widen(steps)
         let cached: u32 = int.narrow(under(mut g, step_count + 1))
         // Few distinct durations, so that ranks fall on ties.
-        let last = iface.RunSummary(sha: clone(sha), ref_name: plan.forge("refs/heads/main"),
+        let last = iface.RunSummary(sha: clone(sha), ref_name: iface.forge("refs/heads/main"),
             outcome: outcome, waiting: 0, updated_ms: finished_ms, queue_ms: 100 * under(mut g, 30),
             boot_ms: under(mut g, 9000), exec_ms: 1000 * under(mut g, 40), steps: steps,
             cached_steps: cached, class: Member)
@@ -1748,8 +1748,8 @@ fn access_case(seed: u64) -> AccessFault waits {
     let mut w = Town(now_ms: 0, wake_ms: Some(0), mails: list.new(), mirror: map.new(),
         events: list.new(), posts: list.new(), ticks: list.new(), tick_posts: list.new())
     let mut fault = AccessFault(members: None, deliveries: None, schedules: None)
-    let mut hourly: List[iface.Cron] = list.new()
-    list.push(mut hourly, iface.Cron(schedule: 1, cron: "0 * * * *"))
+    let mut hourly: List[plan.Cron] = list.new()
+    list.push(mut hourly, plan.Cron(schedule: 1, cron: "0 * * * *"))
     let declared = dir_call(mut db, t, 0, DoEffect(directory_kernel.EffectItem(repo: 1,
         effect: Schedules(take hourly))))
     mail_out(mut w, mut g, declared)
@@ -1802,8 +1802,8 @@ fn access_case(seed: u64) -> AccessFault waits {
             let mut id: Bytes = list.new()
             list.push(mut id, int.narrow(d))
             let event = iface.ForgeEvent(key: Delivery(clone(id)), received_ms: w.now_ms,
-                body: Push(iface.PushBody(ref_name: plan.forge("refs/heads/main"), before: clone(
-                sha), after: clone(sha), pusher: plan.forge("p"))))
+                body: Push(iface.PushBody(ref_name: iface.forge("refs/heads/main"), before: clone(
+                sha), after: clone(sha), pusher: iface.forge("p"))))
             let acts = dir_call(mut db, t, w.now_ms, DoHook(directory_kernel.Hook(repo: repo,
                 id: take id, kind: "push", event: Some(take event))))
             mail_out(mut w, mut g, acts)

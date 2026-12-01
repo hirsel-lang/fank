@@ -1,0 +1,25 @@
+// accepted: build
+// Declared patterns whose branches are not taken: the event is on `refs/heads/topic`, and its
+// author matches `mallory*` but it changed nothing under `vendor/`, so no step behind a pattern
+// is in the plan.
+pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan {
+    let mut p = fank_plan.new()
+    fank_plan.declare(mut p, Of(Ref), "refs/heads/main")
+    fank_plan.declare(mut p, Changed, "vendor/*")
+    fank_plan.declare(mut p, Of(Author), "mallory*")
+    let image = fank_plan.image("2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae")
+    let mut build = fank_plan.step("build", Boat("small"), image, 1800)
+    fank_plan.cmd(mut build, "make build")
+    fank_plan.add(mut p, take build)
+    if fank_plan.holds(ev, Of(Ref), "refs/heads/main") {
+        let mut deploy = fank_plan.step("deploy", Boat("small"), image, 600)
+        fank_plan.cmd(mut deploy, "make deploy")
+        fank_plan.add(mut p, take deploy)
+    }
+    if fank_plan.holds(ev, Changed, "vendor/*") && fank_plan.holds(ev, Of(Author), "mallory*") {
+        let mut audit = fank_plan.step("audit", Boat("small"), image, 600)
+        fank_plan.cmd(mut audit, "make audit")
+        fank_plan.add(mut p, take audit)
+    }
+    take p
+}

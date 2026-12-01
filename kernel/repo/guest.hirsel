@@ -69,13 +69,13 @@ fn stale[R]() -> Result[Out[Result[R, iface.Refused]], Refusal] {
 }
 
 /// The text of an event field a step asked for in its environment (§2.3).
-fn event_text(e: EventRow, field: plan.EventText) -> plan.Forge {
+fn event_text(e: EventRow, field: plan.EventText) -> iface.Forge {
     match field {
         Ref => clone(e.ref_name),
         Author => clone(e.author),
         Title => match e.title {
             Some(text) => clone(text),
-            None => plan.forge(string.new()),
+            None => iface.forge(string.new()),
         },
     }
 }

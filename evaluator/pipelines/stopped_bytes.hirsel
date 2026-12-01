@@ -1,0 +1,7 @@
+// stopped: bytes
+// A pipeline that asks for more memory than the byte bound.
+pub fn plan(_ev: fank_plan.Event) -> fank_plan.Plan {
+    let mut hog: Bytes = list.new()
+    list.fill(mut hog, 33554432, 0u8)
+    fank_plan.new()
+}

@@ -2,21 +2,81 @@
 // §2.5): validation, the authority atoms, admission against the trust class, the base-to-head
 // authority diff, the canonical encoding and `plan_digest`. All of it is pure.
 //
-// Evaluation itself is one `compiler.evaluate` call in the `Repo` Place (§2.2 step 2); its
-// result and the base plan's enter here through `freeze`.
+// Evaluation itself is one `std.guest.evaluate` call in the `Repo` Place (§2.2 step 2); its
+// result and the base plan's enter here through `freeze`, and its refusal through `stop_of`.
 pub const MAX_STEPS: u64 = 1024
 
 pub const MAX_PLAN_BYTES: u64 = 1048576
 
-pub const MAX_CHANGED: u64 = 65536
-
 pub const MAX_HOLD_S: u32 = 3600
+
+/// How many patterns a pipeline may declare (§2.3). Each one is a boolean about outside text
+/// that the pipeline learns.
+pub const MAX_PATTERNS: u64 = 64
+
+pub const MAX_PATTERN_BYTES: u64 = 256
+
+// ---- Stops (§2.2 step 3) ---------------------------------------------------------------------
+/// One row of the checker's report on a pipeline. Lines and columns count from one.
+pub type Diagnostic: codec + send {
+    rule: String,
+    file: String,
+    line: u64,
+    column: u64,
+    message: String
+}
+
+/// Why an evaluation returned no plan. `Checker` holds the checker's rows and how many more it
+/// dropped; `OutOfSteps` and `OutOfBytes` hold the bound the pipeline ran over; `Failed` holds
+/// the kinds of the failure's causes, primary cause first; `OverLimit` is a source over the
+/// source bound or a request over the designation's evaluation limits; `Host` is a refusal by
+/// the compiler service.
+// Hirsel gap: `compiler.EvaluateError.Failed` names each cause's kind (`Fail`) and drops the
+// text given to `fail`, so a run cannot show why its pipeline failed.
+pub type Stop: codec + send = Checker(List[Diagnostic], u64) | OutOfSteps(u64) | OutOfBytes(u64)
+    | Failed(List[String]) | OverLimit | Host(String)
+
+fn limit_name(r: compiler.ResourceLimit) -> String {
+    match r {
+        Input => "input",
+        Cpu => "cpu",
+        Wall => "wall",
+        Memory => "memory",
+        Output => "output"
+    }
+}
+
+/// The stop a run shows for a refused evaluation.
+pub fn stop_of(e: compiler.EvaluateError) -> Stop {
+    match e {
+        Diagnostics(report) => {
+            let mut rows: List[Diagnostic] = list.new()
+            for row in report.rows {
+                list.push(mut rows, Diagnostic(rule: string.from(row.rule), file: string.from(
+                    row.at.file), line: row.at.line, column: row.at.column, message: string.from(
+                    row.message)))
+            }
+            Checker(take rows, report.dropped)
+        },
+        Compute(out) => OutOfSteps(out.steps),
+        Memory(limit) => OutOfBytes(limit),
+        Failed(causes) => Failed(clone(causes)),
+        Refused(Limit(Input)) => OverLimit,
+        Refused(Limit(other)) => Host("the compiler ran over its \(limit_name(other)) limit"),
+        Refused(Busy) => Host("the compiler is busy"),
+        Refused(Rejected(why)) => Host("rejected: \(why)"),
+        Refused(Unsupported(why)) => Host("unsupported: \(why)"),
+        Refused(Unavailable(why)) => Host("unavailable: \(why)"),
+        Refused(Internal(why)) => Host("internal: \(why)")
+    }
+}
 
 // ---- Validation (§2.4) -----------------------------------------------------------------------
 /// Why a plan is refused. A `String` is the step's name, a `u64` its position.
 pub type Invalid: codec + send = TooManySteps | TooLarge | BadName(u64) | DuplicateName(String)
     | UnknownStep(String, String) | Cycle(String) | BadTimeout(String) | RawOnBoat(String, String)
-    | HoldOnBoat(String) | HoldTooLong(String) | HostNotTrusted(String)
+    | HoldOnBoat(String) | HoldTooLong(String) | HostNotTrusted(String) | TooManyPatterns
+    | PatternTooLong(u64)
 
 fn name_ok(name: String) -> bool {
     let n = string.byte_len(name)
@@ -113,10 +173,27 @@ fn first_on_cycle(deps: List[List[u64]]) -> Option[u64] {
     None
 }
 
+/// Whether the host answers the plan's declared patterns: at most `MAX_PATTERNS` of them, each
+/// at most `MAX_PATTERN_BYTES` long. A `u64` is the pattern's position.
+pub fn patterns_fit(p: plan.Plan) -> Result[(), Invalid] {
+    if list.len(p.declared) > MAX_PATTERNS {
+        return Error(TooManyPatterns)
+    }
+    let mut i: u64 = 0
+    for g in p.declared {
+        if string.byte_len(g.pattern) > MAX_PATTERN_BYTES {
+            return Error(PatternTooLong(i))
+        }
+        i += 1
+    }
+    Ok(())
+}
+
 pub fn validate(p: plan.Plan, class: iface.Class) -> Result[(), Invalid] {
     if list.len(p.steps) > MAX_STEPS {
         return Error(TooManySteps)
     }
+    patterns_fit(p)?
     let mut i: u64 = 0
     for s in p.steps {
         if !name_ok(s.name) {
@@ -166,11 +243,6 @@ pub fn validate(p: plan.Plan, class: iface.Class) -> Result[(), Invalid] {
         return Error(Cycle(string.from(p.steps[at].name)))
     }
     Ok(())
-}
-
-/// An event whose changed-path list is over the bound is refused, never truncated (§2.3).
-pub fn event_fits(ev: plan.Event) -> bool {
-    list.len(ev.changed) <= MAX_CHANGED
 }
 
 // ---- Authority (§2.4) ------------------------------------------------------------------------

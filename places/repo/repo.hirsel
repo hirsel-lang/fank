@@ -584,10 +584,10 @@ pub type EvalJob: codec + send {
     kind: repo_kernel.EventKind,
     schedule: u32,
     base: Option[plan.Sha],
-    ref_name: plan.Forge,
+    ref_name: iface.Forge,
     pr: Option[u32],
-    title: Option[plan.Forge],
-    author: plan.Forge,
+    title: Option[iface.Forge],
+    author: iface.Forge,
     fetched: iface.Fetched
 }
 
@@ -609,21 +609,38 @@ fn eval_job(tx: store.Tx, h: Tables, run: u64, take got: iface.Fetched) -> Resul
         fetched: take got)))
 }
 
-/// Turns pipeline source into its plan for one event. The Place's designation supplies it:
-/// `compiler.evaluate` over the `fank_plan` closure (§2.2).
-pub type Evaluator = fn(Bytes, plan.Event) -> Result[plan.Plan, String]
-
-pub type PlanOut: codec + send = NoPipeline(String) | Plans(plan.Sha, String, List[iface.OidPath],
-    plan.Plan, Option[plan.Plan])
+pub type PlanOut: codec + send = NoPipeline(String) | Stopped(evaluator.Stop) | Plans(plan.Sha,
+    String, List[iface.OidPath], plan.Plan, Option[plan.Plan])
 
 pub type Planned: codec + send {
     run: u64,
     out: PlanOut
 }
 
-fn event_of(repo: u64, job: EvalJob) -> plan.Event {
+/// The bounds of one evaluation (§2.2 step 2). They are constants, so one pipeline has one
+/// plan or one stop on every host; a designation whose `host.compiler.evaluate_steps` or
+/// `evaluate_bytes` is lower refuses the request (`OverLimit`).
+pub const EVALUATE_STEPS: u64 = 50000000
+
+pub const EVALUATE_BYTES: u64 = 16777216
+
+pub const SOURCE_LIMIT: u64 = 262144
+
+/// Holds the closure pipelines are evaluated in: `fank_plan` under the `pipeline` head package,
+/// whose one member a repository's `.fank/pipeline.hirsel` replaces.
+pub fn pipeline_closure(c: Compiler) -> Result[compiler.Closure, evaluator.Stop] waits {
+    match compiler.closure(c, closure.archive()) {
+        Ok(take k) => Ok(take k),
+        Error(Diagnostics(report)) => Error(evaluator.stop_of(Diagnostics(clone(report)))),
+        Error(Refused(why)) => Error(evaluator.stop_of(Refused(clone(why)))),
+    }
+}
+
+/// What the pipeline is handed for one event: its facts and the host's `answers`. Nothing
+/// here is forge text; the ref name, title, author and changed paths stay in `job`.
+pub fn event_of(repo: u64, job: EvalJob, take answers: Option[List[plan.Answer]]) -> plan.Event {
     let kind: plan.EventKind = match job.kind {
-        PushEvent => if plan.forge_starts_with(job.ref_name, "refs/tags/") {
+        PushEvent => if iface.forge_starts_with(job.ref_name, "refs/tags/") {
             Tag
         } else {
             Push
@@ -632,34 +649,88 @@ fn event_of(repo: u64, job: EvalJob) -> plan.Event {
         ManualEvent => Manual,
         ScheduleEvent => Schedule(job.schedule),
     }
-    let mut changed: List[plan.Tainted] = list.new()
-    for path in job.fetched.changed {
-        list.push(mut changed, plan.taint(path))
-    }
-    let title = match job.title {
-        Some(text) => Some(plan.taint(text)),
-        None => None,
-    }
     plan.Event(kind: take kind, repo: repo, sha: clone(job.fetched.sha), base: clone(job.base),
-        ref_name: plan.taint(job.ref_name), pr: job.pr, title: take title, author: plan.taint(
-        job.author), changed: take changed)
+        pr: job.pr, answers: take answers)
 }
 
-fn plan_out(g: Grant, job: EvalJob) -> PlanOut {
-    let head_src: Bytes = match job.fetched.head_src {
-        Some(src) => clone(src),
+/// Whether a declared pattern holds for the event, matched against the text the host keeps.
+pub fn holds(job: EvalJob, g: plan.Glob) -> bool {
+    match g.field {
+        Of(Ref) => iface.forge_matches_glob(job.ref_name, g.pattern),
+        Of(Author) => iface.forge_matches_glob(job.author, g.pattern),
+        Of(Title) => match job.title {
+            Some(text) => iface.forge_matches_glob(text, g.pattern),
+            None => iface.forge_matches_glob(iface.forge(string.new()), g.pattern),
+        },
+        Changed => {
+            for path in job.fetched.changed {
+                if iface.forge_matches_glob(path, g.pattern) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// The guest call: one interpreted call of the pipeline's `plan` on `ev` (§2.2 step 2).
+fn run_pipeline(k: compiler.Closure, source: String, take ev: plan.Event) -> Result[plan.Plan,
+    evaluator.Stop] waits {
+    let mut sources: List[compiler.Source] = list.new()
+    list.push(mut sources, compiler.Source(path: "pipeline.hirsel", text: string.from(source)))
+    let request = compiler.Guest(sources: take sources, module: "pipeline", export: "plan",
+        source_limit: SOURCE_LIMIT)
+    let abi: compiler.ExportAbi[fn(plan.Event) -> plan.Plan] = compiler.export_abi()
+    match std.guest.evaluate(k, request, abi, ev, EVALUATE_STEPS, EVALUATE_BYTES) {
+        Ok(take p) => Ok(take p),
+        Error(why) => Error(evaluator.stop_of(why)),
+    }
+}
+
+/// Evaluates pipeline source for one event. A pipeline that declares no pattern is evaluated
+/// once. One that declares patterns is evaluated again with the host's answer to each; the
+/// first plan only carries the declarations. A plan whose declarations are over the bounds is
+/// returned unanswered, and `evaluator.validate` refuses it.
+pub fn pipeline_plan(k: compiler.Closure, source: String, repo: u64, job: EvalJob) -> Result[
+    plan.Plan, evaluator.Stop] waits {
+    let first = run_pipeline(k, source, event_of(repo, job, None))?
+    if list.len(first.declared) == 0 {
+        return Ok(take first)
+    }
+    if let Error(_) = evaluator.patterns_fit(first) {
+        return Ok(take first)
+    }
+    let mut answers: List[plan.Answer] = list.new()
+    for g in first.declared {
+        list.push(mut answers, plan.Answer(glob: clone(g), holds: holds(job, g)))
+    }
+    run_pipeline(k, source, event_of(repo, job, Some(take answers)))
+}
+
+fn plan_out(g: Grant, job: EvalJob) -> PlanOut waits {
+    let head_src: String = match job.fetched.head_src {
+        Some(src) => match string.view_utf8(src) {
+            Some(text) => string.from(text),
+            None => return NoPipeline(".fank/pipeline.hirsel is not UTF-8 text"),
+        },
         None => return NoPipeline(".fank/pipeline.hirsel is absent"),
     }
-    let run = g.evaluate
-    let head = match run(take head_src, event_of(g.repo, job)) {
+    let k = match pipeline_closure(g.compiler) {
+        Ok(take held) => take held,
+        Error(why) => return Stopped(take why),
+    }
+    let head = match pipeline_plan(k, head_src, g.repo, job) {
         Ok(take p) => take p,
-        Error(why) => return NoPipeline(string.from(why)),
+        Error(why) => return Stopped(take why),
     }
     // A base pipeline that does not evaluate is no base: everything the head asks for is new.
     let base = match job.fetched.base_src {
-        Some(src) => match run(clone(src), event_of(g.repo, job)) {
-            Ok(take p) => Some(take p),
-            Error(_) => None,
+        Some(src) => match string.view_utf8(src) {
+            Some(text) => match pipeline_plan(k, string.from(text), g.repo, job) {
+                Ok(take p) => Some(take p),
+                Error(_) => None,
+            },
+            None => None,
         },
         None => None,
     }
@@ -698,6 +769,7 @@ pub fn planned(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Plann
     let Planned(run: run, out: take out) = take a
     let outcome: repo_kernel.FetchOutcome = match take out {
         NoPipeline(why) => Missing(string.from(why)),
+        Stopped(take why) => Stopped(take why),
         Plans(take sha, take author_email, take oids, take head, take base) => Planned(
             repo_kernel.Evaluated(sha: take sha, author_email: take author_email, oids: take oids,
             head: take head, base: take base)),
@@ -736,7 +808,7 @@ pub fn submit(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Submit
     }
     let key: iface.EventKey = Manual(clone(a.nonce))
     let ev = iface.ForgeEvent(key: clone(key), received_ms: now, body: Manual(iface.ManualBody(
-        by: take by, ref_name: plan.forge(take ref_name), sha: take sha)))
+        by: take by, ref_name: iface.forge(take ref_name), sha: take sha)))
     let fx = repo_kernel.ingest(mut tx, h.k, now, ev) ?=> fault
     settle(mut tx, h, take fx)?
     let ek = repo_kernel.event_key(key) ?=> fault
@@ -962,19 +1034,20 @@ pub fn entry_keys() -> List[Bytes] {
 
 // ---- Binding and registration -----------------------------------------------------------------
 /// What a binding and a granted run hold: `FleetDirectory`'s Ed25519 public key, this Place's own
-/// key (the audience of every `Directory` and `Pack` token for it), and the evaluator.
+/// key (the audience of every `Directory` and `Pack` token for it), and the designation that
+/// evaluates pipelines.
 pub type Grant: send {
     directory_key: Bytes,
     audience: String,
     repo: u64,
     clock: Clock,
-    evaluate: Evaluator,
+    compiler: Compiler,
     attempt: Option[runner.TriggerContext]
 }
 
 fn grant_copy(g: Grant, take attempt: Option[runner.TriggerContext]) -> Grant {
     Grant(directory_key: clone(g.directory_key), audience: string.from(g.audience), repo: g.repo,
-        clock: g.clock, evaluate: g.evaluate, attempt: take attempt)
+        clock: g.clock, compiler: g.compiler, attempt: take attempt)
 }
 
 fn on_bind(g: Grant, _h: Tables, _unit: ()) -> Result[Grant, Capacity] {
@@ -1090,7 +1163,7 @@ pub type Start: send {
     directory_key: Bytes,
     audience: String,
     repo: u64,
-    evaluate: Evaluator,
+    compiler: Compiler,
     backing: runner.Backing,
     selection: runner.Selection,
     listen: runner.Listen
@@ -1099,10 +1172,10 @@ pub type Start: send {
 pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: Net) ->
     runner.PlaceConfig[Grant, Tables, Grant] {
     let Start(directory_key: take directory_key, audience: take audience, repo: repo,
-        evaluate: evaluator, backing: take backing, selection: take selection,
-        listen: take listen) = take s
+        compiler: compiler, backing: take backing, selection: take selection, listen: take listen) =
+        take s
     let seed = Grant(directory_key: take directory_key, audience: take audience, repo: repo,
-        clock: clock, evaluate: evaluator, attempt: None)
+        clock: clock, compiler: compiler, attempt: None)
     let grants = runner.Grants(attempt: Some(runner.Mint(seed: grant_copy(seed, None),
         mint: on_attempt, mint_bytes: 65536u64, mint_steps: 200000u64)), call: None, claim: None,
         bind: Some(runner.Mint(seed: take seed, mint: on_bind, mint_bytes: 65536u64,

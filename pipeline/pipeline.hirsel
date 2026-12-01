@@ -1,0 +1,5 @@
+// The member a repository's `.fank/pipeline.hirsel` replaces when it is evaluated: the pipeline
+// with no steps.
+pub fn plan(_ev: fank_plan.Event) -> fank_plan.Plan {
+    fank_plan.new()
+}

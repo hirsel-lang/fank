@@ -1,0 +1,25 @@
+// The program `evaluator/refused.sh` runs: every pipeline in `evaluator/pipelines/` goes through
+// the `Repo` Place's evaluation and must end as its first line says (SPEC §8.2).
+pkg_v1.Package(
+    name: "hirsel.ai/fank/pipeline_corpus",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    charge: ChargeV1,
+    sources: [("corpus.hirsel", "corpus")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../../iface",
+            authority: [])),
+        ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../../plan", authority: [])),
+        ("evaluator", Path(package: "hirsel.ai/fank/evaluator", major: 1, path: "..",
+            authority: [])),
+        ("repo_kernel", Path(package: "hirsel.ai/fank/repo_kernel", major: 1,
+            path: "../../kernel/repo", authority: [])),
+        ("repo", Path(package: "hirsel.ai/fank/repo", major: 1, path: "../../places/repo",
+            authority: [Clock, Compiler, Dir, Random, Secret, Tasks])),
+    ],
+    program: Some(Program(
+        module: Some("corpus"),
+        grants: Some([Compiler, Stdout, ReadOnlyDir("evaluator/pipelines")]),
+    )),
+)

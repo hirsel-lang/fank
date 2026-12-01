@@ -1,0 +1,181 @@
+// The pipeline corpus (docs/SPEC.md §8.2). Each `evaluator/pipelines/*.hirsel` is evaluated the
+// way the `Repo` Place evaluates a repository's `.fank/pipeline.hirsel`, against one event, and
+// must end as its first line says:
+//
+//   // accepted: NAME NAME ...   the plan's step names, in order
+//   // refused: RULE             the checker refuses it with exactly one row, under RULE
+//   // stopped: steps            it runs over the step bound
+//   // stopped: bytes            it runs over the byte bound
+//   // stopped: failed KIND      it fails, and KIND is the kind of its first cause
+//
+// The event every case is evaluated against, which each case's first line was derived from by
+// hand: a pull request, number 7, whose head is `refs/heads/topic`, titled `Fix the docs`, by
+// `mallory`, that changed `docs/guide.md` and `src/main.c`.
+fn job() -> repo.EvalJob {
+    let mut changed: List[iface.Forge] = list.new()
+    list.push(mut changed, iface.forge(string.from("docs/guide.md")))
+    list.push(mut changed, iface.forge(string.from("src/main.c")))
+    let sha = option.unwrap(plan.sha("1111111111111111111111111111111111111111"))
+    let base = option.unwrap(plan.sha("2222222222222222222222222222222222222222"))
+    let kind: repo_kernel.EventKind = PullRequestEvent
+    repo.EvalJob(run: 1, kind: kind, schedule: 0, base: Some(take base), ref_name: iface.forge(
+        string.from("refs/heads/topic")), pr: Some(7), title: Some(iface.forge(string.from(
+        "Fix the docs"))), author: iface.forge(string.from("mallory")), fetched: iface.Fetched(
+        sha: take sha, head_src: None, base_src: None, changed: take changed, oids: list.new(),
+        author_email: string.from("mallory@example.com")))
+}
+
+fn names(p: plan.Plan) -> String {
+    let mut out = string.new()
+    for s in p.steps {
+        if string.byte_len(out) != 0 {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, s.name)
+    }
+    take out
+}
+
+/// What an evaluation ended as, spelled the way a case's first line spells it.
+fn ended(got: Result[plan.Plan, evaluator.Stop]) -> String {
+    match got {
+        Ok(p) => "accepted: \(names(p))",
+        Error(Checker(rows, dropped)) => {
+            if list.len(rows) == 1 && dropped == 0 {
+                "refused: \(rows[0u64].rule)"
+            } else {
+                let mut out = string.from("refused with \(list.len(rows) + dropped) rows:")
+                for row in rows {
+                    string.push(mut out,
+                        " \(row.rule) at \(row.line):\(row.column) (\(row.message))")
+                }
+                take out
+            }
+        },
+        Error(OutOfSteps(_)) => "stopped: steps",
+        Error(OutOfBytes(_)) => "stopped: bytes",
+        Error(Failed(causes)) => if list.len(causes) == 0 {
+            "stopped: failed"
+        } else {
+            "stopped: failed \(causes[0u64])"
+        },
+        Error(OverLimit) => "over the evaluation limits",
+        Error(Host(why)) => "the compiler refused: \(why)",
+    }
+}
+
+fn first_line(text: String) -> String {
+    match string.find(text, 0, "\n") {
+        Some(at) => string.from(string.slice(text, 0, at)),
+        None => string.from(text),
+    }
+}
+
+/// Whether `text` occurs anywhere in `all`.
+fn within(all: Bytes, text: Bytes) -> bool {
+    let n = list.len(text)
+    if n > list.len(all) {
+        return false
+    }
+    for start in 0u64 ..= list.len(all) - n {
+        let mut same = true
+        for i in 0u64 .. n {
+            if all[start + i] != text[i] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return true
+        }
+    }
+    false
+}
+
+/// `forge_never_reaches_a_pipeline`, on the bytes: the event a pipeline is called with, before
+/// and after the host answers a pattern on every field, holds none of the forge's texts.
+fn event_holds_forge_text(on: repo.EvalJob) -> bool {
+    let mut answers: List[plan.Answer] = list.new()
+    let mut fields: List[plan.Field] = list.new()
+    list.push(mut fields, Of(Ref))
+    list.push(mut fields, Of(Title))
+    list.push(mut fields, Of(Author))
+    list.push(mut fields, Changed)
+    for f in fields {
+        let glob = plan.Glob(field: clone(f), pattern: string.from("*"))
+        let holds = repo.holds(on, glob)
+        list.push(mut answers, plan.Answer(glob: take glob, holds: holds))
+    }
+    let mut sent: Bytes = list.new()
+    let c: std.codec.Codec[plan.Event] = std.codec.of()
+    result.unwrap(std.codec.encode(c, mut sent, repo.event_of(7, on, None)))
+    result.unwrap(std.codec.encode(c, mut sent, repo.event_of(7, on, Some(take answers))))
+    let mut texts: List[Bytes] = list.new()
+    list.push(mut texts, b"refs/heads/topic")
+    list.push(mut texts, b"Fix the docs")
+    list.push(mut texts, b"mallory")
+    list.push(mut texts, b"docs/guide.md")
+    list.push(mut texts, b"src/main.c")
+    for t in texts {
+        if within(sent, t) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn main(c: Compiler, out: Stdout, d: Dir) -> Result[(), Exit] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    if let Error(_) = std.dir.list(d, mut entries, None) {
+        let _ = stdout.write(out, "FAIL the corpus directory cannot be listed\n")
+        return Error(Exit(status: 1))
+    }
+    let k = match repo.pipeline_closure(c) {
+        Ok(take held) => take held,
+        Error(why) => {
+            let _ = stdout.write(out, "FAIL no closure: \(ended(Error(take why)))\n")
+            return Error(Exit(status: 1))
+        },
+    }
+    let on = job()
+    let mut failed = false
+    let mut accepted: u64 = 0
+    for e in entries {
+        if !string.ends_with(e.name, ".hirsel") {
+            continue
+        }
+        let mut text = string.new()
+        if let Error(_) = std.file.read_string(d, mut text, e.name) {
+            let _ = stdout.write(out, "FAIL \(e.name): unreadable\n")
+            failed = true
+            continue
+        }
+        let want = first_line(text)
+        let got = "// \(ended(repo.pipeline_plan(k, text, 7, on)))"
+        if got == want {
+            if string.starts_with(want, "// accepted: ") {
+                accepted += 1
+            }
+            let _ = stdout.write(out,
+                "pass \(e.name) \(string.slice(got, 3, string.byte_len(got)))\n")
+        } else {
+            let _ = stdout.write(out, "FAIL \(e.name)\n  want \(want)\n  got  \(got)\n")
+            failed = true
+        }
+    }
+    if event_holds_forge_text(on) {
+        let _ = stdout.write(out, "FAIL the event sent to a pipeline holds forge text\n")
+        failed = true
+    } else {
+        let _ = stdout.write(out, "pass the event sent to a pipeline holds no forge text\n")
+    }
+    // A corpus that evaluates nothing must not pass as "everything was refused".
+    if accepted == 0 {
+        let _ = stdout.write(out, "FAIL no accepted control ran\n")
+        failed = true
+    }
+    if failed {
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

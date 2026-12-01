@@ -1,0 +1,12 @@
+// stopped: failed Fail
+// A pipeline that asks about a pattern it did not declare. The host answers only declarations,
+// so `holds` fails instead of reading an unanswered pattern as false.
+pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan {
+    let mut p = fank_plan.new()
+    fank_plan.declare(mut p, Of(Ref), "refs/heads/main")
+    if fank_plan.holds(ev, Of(Title), "*") {
+        fank_plan.add(mut p, fank_plan.step("build", Boat("small"), fank_plan.image(
+            "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"), 1800))
+    }
+    take p
+}

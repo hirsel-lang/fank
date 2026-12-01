@@ -1,7 +1,10 @@
-// accepted: the control. Event text is compared and handed to a step's environment by field
-// name; a commit id enters an argv.
+// accepted: build docs
+// The control. A commit id enters an argv, an event text is handed to a step's environment by
+// name, and the pipeline branches on a declared pattern the host answers: the event changed
+// `docs/guide.md`, so the `docs` step is in the plan.
 pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan {
     let mut p = fank_plan.new()
+    fank_plan.declare(mut p, Changed, "docs/*")
     let image = fank_plan.image("2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae")
     let mut build = fank_plan.step("build", Boat("small"), image, 1800)
     fank_plan.cmd(mut build, "make build")
@@ -12,8 +15,7 @@ pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan {
     fank_plan.argv(mut build, take checkout)
     fank_plan.env_from_event(mut build, "PR_TITLE", Title)
     fank_plan.add(mut p, take build)
-    if fank_plan.tainted_eq(ev.ref_name, "refs/heads/main") || fank_plan.changed_matches(ev,
-        "docs/*") {
+    if fank_plan.holds(ev, Changed, "docs/*") {
         let mut docs = fank_plan.step("docs", Boat("small"), image, 600)
         fank_plan.after(mut docs, "build")
         fank_plan.cmd(mut docs, "make docs")

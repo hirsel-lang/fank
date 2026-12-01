@@ -276,20 +276,11 @@ fn group_gate(tx: store.Tx, t: Tables, run: u64, r: RunRow) -> Result[Option[(St
     }
 }
 
-pkg fn forge_string(f: plan.Forge) -> Result[String, Refusal] {
-    let mut raw: Bytes = list.new()
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Forge]), mut raw, f) ?=> |_| Invalid(
-        "ref")
-    let out = std.codec.decode((std.codec.of() : std.codec.Codec[String]), raw) ?=> |_| Invalid(
-        "ref")
-    Ok(take out)
-}
-
-fn ref_scope(name: plan.Forge) -> Result[Bytes, Refusal] {
+fn ref_scope(name: iface.Forge) -> Result[Bytes, Refusal] {
     let mut out: Bytes = list.new()
     list.push(mut out, 0u8)
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Forge]), mut out, name) ?=> |_| Invalid(
-        "ref")
+    std.codec.encode((std.codec.of() : std.codec.Codec[iface.Forge]), mut out,
+        name) ?=> |_| Invalid("ref")
     Ok(take out)
 }
 
@@ -315,7 +306,7 @@ fn read_scopes(tx: store.Tx, t: Tables, r: RunRow) -> Result[List[Bytes], Refusa
     if let Some(b) = r.base_ref {
         list.push(mut out, ref_scope(b)?)
     }
-    list.push(mut out, ref_scope(plan.forge(clone(cfg.default_ref)))?)
+    list.push(mut out, ref_scope(iface.forge(clone(cfg.default_ref)))?)
     match r.class {
         Untrusted => {},
         _ => list.push(mut out, shared_scope()),
@@ -351,7 +342,7 @@ pkg fn policy_of(tx: store.Tx, t: Tables, r: RunRow, s: plan.Step) -> Result[ifa
             Raw(_) => list.push(mut raw, string.from(u.slot)),
         }
     }
-    let own = forge_string(r.ref_name)?
+    let own = string.from(iface.forge_text(r.ref_name))
     let mut read: List[iface.Scope] = list.new()
     let untrusted = match r.class {
         Untrusted => true,
@@ -367,7 +358,7 @@ pkg fn policy_of(tx: store.Tx, t: Tables, r: RunRow, s: plan.Step) -> Result[ifa
     }
     list.push(mut read, clone(mine))
     match r.base_ref {
-        Some(b) => list.push(mut read, OwnRef(forge_string(b)?)),
+        Some(b) => list.push(mut read, OwnRef(string.from(iface.forge_text(b)))),
         None => {},
     }
     list.push(mut read, OwnRef(string.from(cfg.default_ref)))

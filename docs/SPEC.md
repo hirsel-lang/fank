@@ -198,11 +198,11 @@ It imports only `hirsel.ai/fank_plan@1` and the pure std modules in that package
 
 ### 2.2 Evaluation
 
-In the `Repo` Place, with a `Compiler` grant. A completed `Fetch` writes a granted trigger (`evaluate`) that evaluates outside any transaction and commits the result through the Place's own `planned` entry, which only Caller issuer `0` may call. The Place takes its evaluator as a function `fn(source, Event) -> Result[Plan, String]` in its grant, because `compiler.evaluate` does not exist at the pinned toolchain (§7.2 `compile-evaluate`). The plan is a value, so evaluation is one pure interpreted call (`compile-module-design/DESIGN.md`): no code generation, no stored module, no `admit_module`, no `code.load`, no `Loader` pool.
+In the `Repo` Place, with a `Compiler` grant in the Place's `Grant`. A completed `Fetch` writes a granted trigger (`evaluate`) that evaluates outside any transaction and commits the result through the Place's own `planned` entry, which only Caller issuer `0` may call. The plan is a value, so evaluation is one pure interpreted call, `std.guest.evaluate`: no code generation, no stored module, no `admit_module`, no `code.load`, no `Loader` pool.
 
-1. The closure archive for `fank_plan@1` is built at release time with `hirsel prepare-closure` and shipped as an asset of the `Repo` image, pinned by digest. `compiler.closure(c, archive)` holds it once per designation.
-2. `compiler.evaluate(k, Guest{sources: [Source{path: ".fank/pipeline.hirsel", text: source}], module: "pipeline", export: "plan", source_limit: 262144}, compiler.export_abi[fn(Event) -> Plan](), event, 50_000_000, 64 MiB)` checks the guest, applies the hook admission rule to `plan` (no wait, grant or host operation reachable), runs it on the flat executor and returns the `Plan` value **[compile-module slice 2]**. The two limits may not exceed the designation's `host.compiler.evaluate_steps` and `host.compiler.evaluate_bytes`; fank's `Repo` designation sets those to exactly these values, and a larger request is `Refused(Limit(Input))`.
-3. `EvaluateError` maps to a `Refused(Plan, reason)` run with the message on the run page (§6.1): `Diagnostics` (file, line, column, message, from the checker's record), `Compute` (step limit), `Memory` (byte limit), `Failed` (a raise) or `Refused`.
+1. The closure is `fank_plan@1` under the head package `hirsel.ai/fank/pipeline` (`pipeline/`), which depends on `fank_plan` alone. A pipeline's imports resolve inside that closure: `fank_plan` and the std it is built on. Nothing there acts without a capability, and a pipeline is handed none. The `Repo` package declares it as a guest archive (`guest_archives`), so the archive is part of the Place's build, and `compiler.closure(c, archive)` holds it for each evaluation.
+2. `std.guest.evaluate(k, Guest{sources: [Source{path: "pipeline.hirsel", text: source}], module: "pipeline", export: "plan", source_limit: 262144}, compiler.export_abi[fn(Event) -> Plan](), event, 50_000_000, 16 MiB)` checks the guest, whose one source takes the place of the head package's `pipeline.hirsel`, applies the hook admission rule to `plan` (no wait, grant or host operation reachable), runs it on the flat executor and returns the `Plan` value. Encoding the `Event` and decoding the `Plan` count in the guest's steps. The two limits are the constants above on every host, which are Hirsel's defaults for `host.compiler.evaluate_steps` and `host.compiler.evaluate_bytes`; a designation that sets either lower refuses the request (`Refused(Limit(Input))`, the stop `OverLimit`) and never runs it at a lower bound. A pipeline that declares patterns (§2.3) is evaluated twice: once with `answers: None` to read its declarations, then with the host's answer to each. The steps of every evaluation are charged to the granted run.
+3. `EvaluateError` maps to `evaluator.Stop`, and the run ends `Refused(Stopped(stop))` with the stop on the run page (§6.1): `Diagnostics` → `Checker(rows, dropped)` (each row the checker's rule, file, line, column and message); `Compute` → `OutOfSteps(limit)`; `Memory` → `OutOfBytes(limit)`; `Failed` → `Failed(kinds)` (a `fail`; the kind of each cause, because Hirsel does not carry the text given to `fail`); `Refused(Limit(Input))` → `OverLimit` (a source over 262,144 bytes or a request over the designation's limits); any other `Refused` → `Host(reason)`. A commit with no `.fank/pipeline.hirsel`, or one that is not UTF-8, ends `Refused(NoPipeline(reason))`. A plan that is not valid or not admissible ends `Refused(BadPlan(invalid))` (§2.4). A base pipeline that does not evaluate is no base.
 4. The result is validated (§2.4), encoded with the canonical codec, and stored in `plans` under `plan_digest = SHA-256(encoded)`. A plan is frozen: a run names a digest and never re-evaluates. A replay redelivers the recorded value and needs no compiler.
 
 The evaluator's step count is canonical (CoreIR instructions, terminators and byte work under the hook cost schedule), so the same `(sha, Event, fank_plan closure digest, toolchain)` gives the same plan, the same digest and the same stop on Linux x86, Linux arm64 and macOS. A pipeline near its step bound cannot pass on one host and be refused on another.
@@ -210,12 +210,15 @@ The evaluator's step count is canonical (CoreIR instructions, terminators and by
 ### 2.3 Types (package `hirsel.ai/fank_plan@1`)
 
 ```
-type Event  { kind: EventKind, repo: RepoId, sha: Sha, base: Option[Sha],
-              ref_name: Tainted, pr: Option[u32], title: Option[Tainted],
-              author: Tainted, changed: List[Tainted] }   // exact tree diff (D13)
+type Event  { kind: EventKind, repo: RepoId, sha: Sha, base: Option[Sha], pr: Option[u32],
+              answers: Option[List[Answer]] }   // one per declared pattern; None while declaring
+type EventText = Ref | Title | Author           // the name of an event text; never the text
+type Field  = Of(EventText) | Changed           // Changed: some changed path (exact tree diff, D13)
+type Glob   { field: Field, pattern: String }   // `*` is any run of bytes; the whole text matches
+type Answer { glob: Glob, holds: bool }
 type EventKind = Push | Tag | PullRequest | Schedule(u32) | Manual
 
-type Plan   { steps: List[Step], schedules: List[Cron] }
+type Plan   { steps: List[Step], schedules: List[Cron], declared: List[Glob] }
 type Step   { name: String,               // unique, [a-z0-9_-]{1,40}
               run: List[List[String]],    // commands (argv), in order, one work directory
               image: Digest,
@@ -237,9 +240,9 @@ type Route  { host: String, methods: List[Method], paths: List[PathPrefix], inje
 type Inject = Bearer | Basic(user) | Header(name) | SigV4(region, service)
 ```
 
-**Event text is a distinct type.** `Tainted` is opaque, has no accessor and no `codec`: no function in any module turns it into a `String` or `Bytes`. It can be compared (`tainted_eq(t, "refs/heads/main")`, `tainted_starts_with`, `tainted_matches_glob`, `changed_matches(ev, glob)`), all returning `bool`. A step receives event text only in its environment, by naming the field (`env_from_event(step, "PR_TITLE", Title)`); the controller reads the text from the `events` row when it builds the step's `StepSpec`. So a `Plan` holds no outside text, its digest does not move when a title is edited, and event text cannot enter an argv. `Sha` is validated hex and is allowed in an argv. This makes the usual "pass untrusted text through an environment variable" advice a type rule.
+**No event text enters a pipeline** (Compiler ruling, 2026-12-01). A ref name, a title, an author and a changed path come from outside the repository's trust. A guest that held one could leak it through its output, a diagnostic or its step count, so the `Event` has no field for any of them and nothing in `fank_plan` holds one: only the data shape enforces this. A pipeline names a text by `EventText` and does two things with the name. It asks for the text in a step's environment (`env_from_event(step, "PR_TITLE", Title)`); the controller reads the text from the `events` row when it builds the step's `StepSpec`. And it branches on a pattern: `declare(mut p, Of(Ref), "refs/heads/main")` puts a `Glob` in `Plan.declared`, the host matches each declared pattern against the text it keeps and evaluates the pipeline again with `Event.answers`, and `holds(ev, Of(Ref), "refs/heads/main")` reads the boolean. During the first evaluation `holds` is `false` and that plan is discarded, so a pipeline declares every pattern before its first branch; `holds` on a pattern that was not declared fails the evaluation. A plan declares at most 64 patterns of at most 256 bytes each (`TooManyPatterns`, `PatternTooLong`): each one is a bit about outside text that the pipeline learns. So a `Plan` holds no outside text, its digest does not move when a title is edited, and event text cannot enter an argv. `Sha` is validated hex and is allowed in an argv. This makes the usual "pass untrusted text through an environment variable" advice a rule of the data.
 
-`Forge` is the same text in its stored and wire form (`iface`, the `events` row): it is `codec`, so any module can encode it and read the bytes, and a pipeline is never handed one. The controller builds the pipeline's `Event` from the row with `taint`. (Until 2026-12-01 `Event` carried `Forge`; a pipeline could then recover the text through `std.codec`, which `forge_cannot_reach_argv` now refuses.)
+`Forge` is that text in its stored and wire form. It lives in `iface`, which a pipeline's closure does not contain, and host code reads it with `iface.forge_text`: the kernel to scope a lease, the Place to answer a pattern, the agent to set a step's environment.
 
 Matrices are list expressions. A `Plan` has at most 1,024 steps and 1 MiB encoded; more is `Refused(Plan, TooLarge)`. An `Event` whose `changed` list exceeds 65,536 paths is `Refused(Event, TooLarge)`, never truncated.
 
@@ -1002,8 +1005,9 @@ One Hirsel workspace (`hirsel.hcfg` lists every member) plus one Rust crate.
 ```
 fank/
   HIRSEL-PIN  hirsel.hcfg  hirsel.lock
-  iface/               hirsel.ai/fank/iface: wire types ForgeEvent, Effect, SlotEvent, PackRef, StepRef, StepSpec, BrokerPolicy
-  plan/                hirsel.ai/fank_plan@1 (published): Event, Plan, Step, Tainted, Forge, builders (no grants)
+  iface/               hirsel.ai/fank/iface: wire types Forge, ForgeEvent, Effect, SlotEvent, PackRef, StepRef, StepSpec, BrokerPolicy
+  plan/                hirsel.ai/fank_plan@1 (published): Event, Plan, Step, Glob, builders (no grants)
+  pipeline/            hirsel.ai/fank/pipeline@1: the head package a pipeline is evaluated in (depends on fank_plan alone)
   kernel/repo/         pure Repo kernel: tables, transitions, effects, packing, cache keys, timings and step_daily
   kernel/directory/    pure Directory kernel: slots, quota windows, host capacity, catalog, members, fleet rollups
   token/               fank tokens: mint with FleetDirectory's Ed25519 key, verify with its public half (§1.3)
@@ -1011,7 +1015,7 @@ fank/
   places/repo/serve/   the Repo Place program: a class child started from its `places.Seed` (§1.1)
   places/directory/    the FleetDirectory Place: wire bind, entries over the Directory kernel, the `work` queue (§1.3, §3.7)
   places/directory/work/  the Directory's worker: claims `work` and each Repo Place's `directory` queue (§1.3)
-  evaluator/           compiler.evaluate, validate, authority, admit, diff
+  evaluator/           Stop, validate, authority, admit, diff (pure); corpus/ runs pipelines/ through the Repo Place's evaluation
   logs/                offset-addressed log table: append, resume read, cap, retention (§5.1)
   redact/              hirsel.ai/redact@1 (published): format-pattern log scrubber
   boat/                hirsel.ai/boat@1 (published): Fleet's harbour/boat_api lifted, plus the F1 fields
@@ -1046,7 +1050,7 @@ Publishing `fank_plan`, `boat` and `redact` under `hirsel.ai/` needs publish sub
 |---|---|---|
 | `laws/sim.hirsel` | the laws of §3.8 | fank |
 | `evaluator/laws.hirsel` | `admission_is_monotone` (adding an atom never turns `NeedsApproval` into `Admitted`, and a `Member` plan grown by one atom needs approval for that atom); `untrusted_ceiling` (no `Untrusted` admission contains an atom outside the ceiling, over generated plans; oracle: the plan's fields); `needs_form_a_dag` | fank |
-| `evaluator/refused.sh` over `evaluator/pipelines/` | `forge_cannot_reach_argv` (a pipeline that puts event text into an argv, by argument, concatenation, field read or codec round trip, is a compile diagnostic under the named rule; oracle: the type rule; one accepted control). Checked with `hirsel check` until `compiler.evaluate` is in the pin, then through it. | fank |
+| `evaluator/refused.sh` over `evaluator/pipelines/`, run by `evaluator/corpus` through the `Repo` Place's evaluation | `forge_never_reaches_a_pipeline` (a pipeline that reads event text or turns the name of one into a `String` is a checker diagnostic under the named rule, and the encoded `Event` holds none of the corpus event's texts, before or after the host answers; oracle: the data shape of §2.3). `declared_patterns_are_answered_by_the_host` (the accepted controls have exactly the steps their patterns select for the corpus event; oracle: by hand from that event). `an_over_limit_pipeline_is_stopped` (a pipeline that loops, over-allocates or fails ends with the canonical stop of §2.2 step 3 and no plan). | fank |
 | `logs/laws.hirsel` | `log_is_exact_prefix` at the table level, over arbitrary resend, overlap and gap sequences (oracle: the model byte string) | fank |
 | `broker/laws.hirsel` | `no_credential_off_route` (over generated requests and policies, an upstream model receives the credential only when host, method and path match, and an echoed credential reaches the guest as `***` however the body is cut; oracle: the policy evaluated by a separate naive matcher, and the credential's spelling built by hand); `connect_refuses_private` (including the bucket's own `host:port`); `cas_urls_end_with_their_authority_and_quota_bounds_writes` (oracle: the URL's own `X-Amz-Date` and `X-Amz-Expires` against the lease end) | fank |
 | `agent/laws.hirsel` `a_long_secret_is_hidden_whole` | §5.4 | fank |

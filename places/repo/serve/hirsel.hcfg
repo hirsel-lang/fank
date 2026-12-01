@@ -15,7 +15,7 @@ pkg_v1.Package(
         ("tenants", Toolchain(package: "tenants", major: 1, authority: [])),
         ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../../../iface",
             authority: [])),
-        ("repo", Path(package: "hirsel.ai/fank/repo", major: 1, path: "..", authority: [Clock, Dir,
-            Random, Secret, Tasks])),
+        ("repo", Path(package: "hirsel.ai/fank/repo", major: 1, path: "..", authority: [Clock,
+            Compiler, Dir, Random, Secret, Tasks])),
     ],
 )

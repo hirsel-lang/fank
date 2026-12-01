@@ -613,10 +613,10 @@ pub fn plan_of(shape: u64) -> plan.Plan {
 fn event_of(s: Sent, now: u64) -> iface.ForgeEvent {
     let mut raw: Bytes = list.new()
     list.put_word_be(mut raw, s.id)
-    let main = plan.forge(string.from("refs/heads/main"))
+    let main = iface.forge(string.from("refs/heads/main"))
     match s.kind {
         0 => iface.ForgeEvent(key: Delivery(take raw), received_ms: now, body: Push(iface.PushBody(
-            ref_name: take main, before: sha_n(0), after: sha_n(s.id), pusher: plan.forge(
+            ref_name: take main, before: sha_n(0), after: sha_n(s.id), pusher: iface.forge(
             string.from("pusher"))))),
         4 => iface.ForgeEvent(key: Manual(take raw), received_ms: now, body: Manual(
             iface.ManualBody(by: maintainer(), ref_name: take main, sha: None))),
@@ -630,9 +630,9 @@ fn event_of(s: Sent, now: u64) -> iface.ForgeEvent {
             // Pull request 1 comes from the repository itself, pull request 2 from a fork.
             iface.ForgeEvent(key: Delivery(take raw), received_ms: now, body: PullRequest(
                 iface.PrBody(action: take action, number: s.pr, head: sha_n(s.id), base: sha_n(30),
-                base_ref: take main, head_ref: plan.forge(string.from("refs/heads/topic")),
-                same_repo: s.pr == 1, title: plan.forge(string.from("a title")), author: plan.forge(
-                string.from("author")))))
+                base_ref: take main, head_ref: iface.forge(string.from("refs/heads/topic")),
+                same_repo: s.pr == 1, title: iface.forge(string.from("a title")),
+                author: iface.forge(string.from("author")))))
         },
     }
 }

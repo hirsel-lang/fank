@@ -1,92 +1,6 @@
 // hirsel.ai/fank_plan: the pipeline SDK (docs/SPEC.md §2.3). A pipeline is one pure function
-// `pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan`; everything it can name is here.
-/// Text that came from outside (a ref name, a title, a login), in its stored and wire form.
-/// Host code holds it in rows and messages. A pipeline never receives one: its `Event` carries
-/// the same text as `Tainted`.
-pub opaque type Forge: codec + send via String(to: forge_text, from: forge_admit) {
-    text: String
-}
-
-fn forge_text(f: Forge) -> View[String] in f {
-    view f.text
-}
-
-fn forge_admit(take s: String) -> Result[Forge, String] {
-    Ok(Forge(text: s))
-}
-
-pub fn forge(take s: String) -> Forge {
-    Forge(text: s)
-}
-
-pub fn forge_eq(f: Forge, s: String) -> bool {
-    f.text == s
-}
-
-pub fn forge_starts_with(f: Forge, prefix: String) -> bool {
-    string.starts_with(f.text, prefix)
-}
-
-pub fn forge_matches_glob(f: Forge, pattern: String) -> bool {
-    glob(string.as_bytes(f.text), string.as_bytes(pattern))
-}
-
-/// Outside text as a pipeline sees it. It has no codec and no accessor, so no function in any
-/// module turns it into a `String` or `Bytes`: it can be compared, and a step can ask for it in
-/// its environment by naming the event field (`EnvValue.FromEvent`). It cannot enter an argv.
-pub opaque type Tainted: send {
-    text: String
-}
-
-pub fn taint(f: Forge) -> Tainted {
-    Tainted(text: string.from(f.text))
-}
-
-pub fn tainted_eq(t: Tainted, s: String) -> bool {
-    t.text == s
-}
-
-pub fn tainted_starts_with(t: Tainted, prefix: String) -> bool {
-    string.starts_with(t.text, prefix)
-}
-
-pub fn tainted_matches_glob(t: Tainted, pattern: String) -> bool {
-    glob(string.as_bytes(t.text), string.as_bytes(pattern))
-}
-
-/// `*` matches any run of bytes, `/` included; every other byte matches itself. The whole text
-/// must match.
-fn glob(text: Bytes, pattern: Bytes) -> bool {
-    let n = list.len(text)
-    let m = list.len(pattern)
-    let mut t: u64 = 0
-    let mut p: u64 = 0
-    let mut starred = false
-    let mut star_at: u64 = 0
-    let mut mark: u64 = 0
-    while t < n {
-        if p < m && pattern[p] == b'*' {
-            starred = true
-            star_at = p
-            mark = t
-            p += 1
-        } else if p < m && pattern[p] == text[t] {
-            p += 1
-            t += 1
-        } else if starred {
-            p = star_at + 1
-            mark += 1
-            t = mark
-        } else {
-            return false
-        }
-    }
-    while p < m && pattern[p] == b'*' {
-        p += 1
-    }
-    p == m
-}
-
+// `pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan`; everything it can name is here. No type
+// here holds text from outside the repository's trust, so none can reach a pipeline.
 /// A git object id: 40 or 64 lowercase hex digits. Allowed in argv.
 pub opaque type Sha: codec + send via String(to: sha_text, from: sha_admit) {
     hex: String
@@ -172,37 +86,68 @@ pub type Route: codec + send {
 }
 
 // ---- Event -----------------------------------------------------------------------------------
-pub type EventKind: send = Push | Tag | PullRequest | Schedule(u32) | Manual
+pub type EventKind: codec + send = Push | Tag | PullRequest | Schedule(u32) | Manual
 
-/// What a pipeline is evaluated against. `changed` is the exact tree diff against `base`.
-pub type Event: send {
+/// Names one text of the event: its ref name, its pull request title or its author. The text
+/// came from outside the repository's trust (a webhook, a commit), so it stays on the host. A
+/// pipeline holds only the name: it can ask for the text in a step's environment
+/// (`env_from_event`) and it can declare a pattern over it (`declare`).
+pub type EventText: codec + send + key = Ref | Title | Author
+
+/// What a pattern is matched against: one event text, or the paths the event changed. Over
+/// `Changed` a pattern holds when some changed path matches it.
+pub type Field: codec + send + key = Of(EventText) | Changed
+
+/// A pattern over one field. `*` matches any run of bytes, `/` included; every other byte
+/// matches itself; the whole text must match. A title the event does not have is the empty text.
+pub type Glob: codec + send + key {
+    field: Field,
+    pattern: String
+}
+
+/// The host's verdict on one declared pattern.
+pub type Answer: codec + send {
+    glob: Glob,
+    holds: bool
+}
+
+/// What a pipeline is evaluated against. It holds no text from outside: `sha` and `base` are
+/// validated object ids, and `answers` holds one boolean for each pattern the pipeline declared.
+/// `answers` is `None` while the host is still reading the declarations (`holds`).
+pub type Event: codec + send {
     kind: EventKind,
     repo: u64,
     sha: Sha,
     base: Option[Sha],
-    ref_name: Tainted,
     pr: Option[u32],
-    title: Option[Tainted],
-    author: Tainted,
-    changed: List[Tainted]
+    answers: Option[List[Answer]]
 }
 
-/// True when some changed path matches the glob.
-pub fn changed_matches(ev: Event, pattern: String) -> bool {
-    for path in ev.changed {
-        if tainted_matches_glob(path, pattern) {
-            return true
+/// Whether the declared pattern holds for this event. The host matches the pattern against the
+/// text it keeps and hands the pipeline the boolean, so the text itself never enters a plan.
+///
+/// A pipeline that declares patterns is evaluated twice: first with no answers, to read its
+/// declarations, where this is `false` and the plan is discarded; then with one answer for each
+/// declaration. So declare every pattern before the first branch. Asking about a pattern the
+/// pipeline did not declare fails the evaluation.
+pub fn holds(ev: Event, field: Field, pattern: String) -> bool {
+    match ev.answers {
+        None => false,
+        Some(answers) => {
+            for a in answers {
+                if a.glob.field == field && a.glob.pattern == pattern {
+                    return a.holds
+                }
+            }
+            fail("holds: the pattern was not declared")
         }
     }
-    false
 }
 
 // ---- Plan ------------------------------------------------------------------------------------
-/// An event text a step may receive in its environment. The plan names the field; the
-/// controller reads the text from the event row when it starts the step, so a plan holds no
-/// outside text and its digest does not move with a title.
-pub type EventText: codec + send = Ref | Title | Author
-
+/// `FromEvent` names an event text a step receives in its environment. The controller reads the
+/// text from the event row when it starts the step, so a plan holds no outside text and its
+/// digest does not move with a title.
 pub type EnvValue: codec + send = Lit(String) | FromEvent(EventText)
 
 pub type EnvVar: codec + send {
@@ -273,14 +218,25 @@ pub type Step: codec + send {
     on_failure: OnFailure
 }
 
+/// `declared` holds the patterns the pipeline branches on (`declare`), which the host answers in
+/// `Event.answers`.
 pub type Plan: codec + send {
     steps: List[Step],
-    schedules: List[Cron]
+    schedules: List[Cron],
+    declared: List[Glob]
 }
 
 // ---- Builders --------------------------------------------------------------------------------
 pub fn new() -> Plan {
-    Plan(steps: list.new(), schedules: list.new())
+    Plan(steps: list.new(), schedules: list.new(), declared: list.new())
+}
+
+/// Declares a pattern the pipeline branches on with `holds`. Declaring one twice is harmless.
+pub fn declare(mut p: Plan, field: Field, pattern: String) {
+    let g = Glob(field, pattern: string.from(pattern))
+    if !list.contains(p.declared, g) {
+        list.push(mut p.declared, take g)
+    }
 }
 
 /// A step with no commands and no authority beyond its driver and image. `queue_s` is 3600.
