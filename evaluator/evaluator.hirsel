@@ -66,6 +66,8 @@ pub fn stop_of(e: compiler.EvaluateError) -> Stop {
         Refused(Busy) => Host("the compiler is busy"),
         Refused(Rejected(why)) => Host("rejected: \(why)"),
         Refused(Unsupported(why)) => Host("unsupported: \(why)"),
+        Refused(Minimum(wanted, have)) => Host(
+            "the pipeline needs Hirsel \(wanted) and the compiler is \(have)"),
         Refused(Unavailable(why)) => Host("unavailable: \(why)"),
         Refused(Internal(why)) => Host("internal: \(why)")
     }

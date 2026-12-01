@@ -36,7 +36,7 @@ pkg_v1.Package(
             Compiler, Dir, Net, Random, Tasks])),
     ],
     tests: Some(Tests(sources: [("laws.hirsel", "wire")], root_limit: Some(4294967296), grants: [
-        Clock, Random, Tasks, Compiler, Net(Listen(cidr: "127.0.0.0/8", first_port: 0,
+        Clock, Random, Tasks, Compiler, Telemetry, Net(Listen(cidr: "127.0.0.0/8", first_port: 0,
         last_port: 65535)), Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))],
         runs: [])),
 )

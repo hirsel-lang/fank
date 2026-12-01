@@ -6,6 +6,9 @@
 set -uo pipefail
 
 hirsel=${HIRSEL:-hirsel}
+# Hirsel gap: compiling the `laws` member's tests peaks at 5.4G resident at the pinned Hirsel,
+# past the compiler's default 4G limit.
+export HIRSEL_MEMORY_LIMIT=${HIRSEL_MEMORY_LIMIT:-8G}
 cd "$(dirname "$0")/.."
 red=()
 step() {

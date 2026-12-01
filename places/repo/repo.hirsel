@@ -1066,10 +1066,11 @@ fn bytes_of(text: String) -> Bytes {
 
 /// Admits a connection as its Caller (§1.3). No credential is the anonymous reader. A token must
 /// be signed by `FleetDirectory`, be unexpired, and, for `Directory` and `Pack`, name this Place.
-pub fn bind(g: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
+pub fn bind(g: Grant, credential: Bytes) -> Result[runner.BindAnswer[runner.BoundCaller],
+    runner.BindRefusal] {
     if list.len(credential) == 0 {
-        return Ok(runner.BoundCaller(caller: store.Caller(issuer: GUEST, subject: bytes_of(
-            ANONYMOUS)), expires_at_ms: None))
+        return Ok(Named(runner.BoundCaller(caller: store.Caller(issuer: GUEST, subject: bytes_of(
+            ANONYMOUS)), expires_at_ms: None)))
     }
     let Ok(take text) = string.from_utf8(clone(credential)) else {
         return Error(Rejected)
@@ -1097,8 +1098,8 @@ pub fn bind(g: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.Bi
         Host => return Error(Rejected),
     }
     runner.check_subject_length(list.len(t.subject))?
-    Ok(runner.BoundCaller(caller: store.Caller(issuer: issuer, subject: clone(t.subject)),
-        expires_at_ms: Some(t.expires_ms)))
+    Ok(Named(runner.BoundCaller(caller: store.Caller(issuer: issuer, subject: clone(t.subject)),
+        expires_at_ms: Some(t.expires_ms))))
 }
 
 /// Room and steps for one Ed25519 token verification at bind, as `jwtbind` sizes its own.
@@ -1169,8 +1170,8 @@ pub type Start: send {
     listen: runner.Listen
 }
 
-pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: Net) ->
-    runner.PlaceConfig[Grant, Tables, Grant] {
+pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> runner.PlaceConfig[Grant, Tables, Grant] {
     let Start(directory_key: take directory_key, audience: take audience, repo: repo,
         compiler: compiler, backing: take backing, selection: take selection, listen: take listen) =
         take s
@@ -1186,8 +1187,9 @@ pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: 
         selection: take selection, place: code.describe(place), n_place: 16777216u64,
         schema: code.describe(schema), session: session, max_sessions: 64u64, proxies: list.new(),
         publisher_bytes: Some(1048576u64), listen: take listen, net: net, tasks: tasks,
-        clock: clock, random: random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
-        wire: Some(runner.wire(code.describe(bind), BIND_BYTES, BIND_STEPS)), grants: Some(
-        take grants), triggers: Some(runner.TriggerConfig(entries: entries(), author: store.Caller(
-        issuer: SELF, subject: list.new()))), idle: None, http: None, members: None)
+        clock: clock, random: random, telemetry: telemetry, stop: runner.Stop(lag_ms: 0u64,
+        grace_ms: 1000u64), wire: Some(runner.wire(code.describe(bind), BIND_BYTES, BIND_STEPS)),
+        grants: Some(take grants), triggers: Some(runner.TriggerConfig(entries: entries(),
+        author: store.Caller(issuer: SELF, subject: list.new()))), idle: None, http: None,
+        members: None)
 }

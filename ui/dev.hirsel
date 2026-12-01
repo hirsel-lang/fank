@@ -3,10 +3,11 @@
 const PORT: u16 = 8788u16
 
 /// Serves the observatory until the process is stopped.
-pub fn main(n: Net, c: Clock, r: Random, tasks: Tasks, report: Stderr) -> Result[(), Exit] waits {
+pub fn main(n: Net, c: Clock, r: Random, tasks: Tasks, telemetry: Telemetry, report: Stderr) ->
+    Result[(), Exit] waits {
     let (_stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
     let status = runner.status_root() ?=> |_| Exit(status: 2u8)
-    let config = ui.config(n, c, r, tasks, std.net.localhost(PORT), report, true)
+    let config = ui.config(n, c, r, tasks, telemetry, std.net.localhost(PORT), report, true)
     let Error(take why) = runner.operate_report(take config, take stopping, status, None,
         report) else {
         return Ok(())

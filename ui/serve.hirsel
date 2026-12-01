@@ -456,12 +456,13 @@ pub fn routes(dev: bool) -> List[runner.HttpHandlerRoute] {
 // ---------------------------------------------------------------- identity
 /// Development credentials until the session cookie lands (§6.5): `Bearer <name>` is the
 /// signed-in person `<name>` (issuer 3). Permission still comes only from `members`.
-pub fn bind(_seed: (), credential: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
+pub fn bind(_seed: (), credential: Bytes) -> Result[runner.BindAnswer[runner.BoundCaller],
+    runner.BindRefusal] {
     let n = list.len(credential)
     if n == 0u64 {
         // No credential: an anonymous reader, who may read and never act.
-        return Ok(runner.BoundCaller(caller: store.Caller(issuer: ANONYMOUS,
-            subject: std.http.copy_bytes(b"anonymous")), expires_at_ms: None))
+        return Ok(Named(runner.BoundCaller(caller: store.Caller(issuer: ANONYMOUS,
+            subject: std.http.copy_bytes(b"anonymous")), expires_at_ms: None)))
     }
     if n <= 7u64 || list.slice(credential, 0u64, 7u64) != b"Bearer " {
         return Error(Rejected)
@@ -475,8 +476,8 @@ pub fn bind(_seed: (), credential: Bytes) -> Result[runner.BoundCaller, runner.B
             return Error(Rejected)
         }
     }
-    Ok(runner.BoundCaller(caller: store.Caller(issuer: PERSON, subject: std.http.copy_bytes(name)),
-        expires_at_ms: None))
+    Ok(Named(runner.BoundCaller(caller: store.Caller(issuer: PERSON, subject: std.http.copy_bytes(
+        name)), expires_at_ms: None)))
 }
 
 const ANONYMOUS: u8 = 2u8
@@ -507,8 +508,8 @@ const SUBSCRIPTION_READ_BYTES: u64 = 8u64 * MIB
 
 /// The observatory as one Runner Place serving its app HTTP on `listen`, kept in memory. `dev`
 /// registers the fixture generator and its route.
-pub fn config(n: Net, c: Clock, r: Random, tasks: Tasks, listen: Addr, err: Stderr, dev: bool) ->
-    runner.PlaceConfig[(), Tables, ()] {
+pub fn config(n: Net, c: Clock, r: Random, tasks: Tasks, telemetry: Telemetry, listen: Addr,
+    err: Stderr, dev: bool) -> runner.PlaceConfig[(), Tables, ()] {
     let mut raw: std.router.Builder[runner.HttpConnection[(), Tables]] = std.router.builder()
     pages(mut raw)
     let registered = if dev {
@@ -528,10 +529,10 @@ pub fn config(n: Net, c: Clock, r: Random, tasks: Tasks, listen: Addr, err: Stde
         schema: code.describe(schema), session: runner.wire_defaults(262144u64,
         std.http_origin.native_origin()), max_sessions: 4u64, proxies: list.new(),
         publisher_bytes: Some(160u64 * MIB), listen: Tcp(listen), net: n, tasks, clock: c,
-        random: r, stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64), wire: Some(runner.wire(
-        code.describe(bind), 8192u64, runner.DEFAULT_STEPS)), grants: Some(runner.Grants(
-        attempt: None, call: None, claim: None, bind: Some(take minting))), triggers: None,
-        idle: None, http: Some(take app), members: None)
+        random: r, telemetry: telemetry, stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
+        wire: Some(runner.wire(code.describe(bind), 8192u64, runner.DEFAULT_STEPS)), grants: Some(
+        runner.Grants(attempt: None, call: None, claim: None, bind: Some(take minting))),
+        triggers: None, idle: None, http: Some(take app), members: None)
 }
 
 // ---------------------------------------------------------------- page shells (§6.1)

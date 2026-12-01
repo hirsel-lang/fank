@@ -6,10 +6,10 @@
 /// oracle: the fixture's run numbers, 1 through 44 (`seed` writes those runs and returns 44),
 /// written here by hand.
 @test
-fn run_links_reach_their_runs(clock: Clock, random: Random, tasks: Tasks, net: Net, err: Stderr) ->
-    Result[(), String] waits {
-    let served = match runner.fixture.start(config(net, clock, random, tasks, std.net.localhost(
-        0u16), err, true), 5000u64) {
+fn run_links_reach_their_runs(clock: Clock, random: Random, tasks: Tasks, net: Net, err: Stderr,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    let served = match runner.fixture.start(config(net, clock, random, tasks, telemetry,
+        std.net.localhost(0u16), err, true), 5000u64) {
         Ok(take served) => take served,
         Error(Start(why)) => return Error(runner.start_text(why)),
         Error(_) => return Error("the observatory did not start"),
