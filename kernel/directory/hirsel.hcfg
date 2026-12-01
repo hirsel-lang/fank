@@ -7,9 +7,13 @@ pkg_v1.Package(
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
+        // Hirsel gap: the registry's cron@1 is still content encoding 3, which this pin refuses
+        // (`unknown version 3`), so cron is bound by Git until it is republished.
         ("cron", Published(package: "hirsel.ai/cron", major: 1,
-            root: "sha256:d6b87a038731e565dcb55119dd1b50dae23cb4e573d8784340f4e830371168f7",
-            locator: Registry("https://pkg.hirsel.ai"), authority: [])),
+            root: "sha256:037dfd5dfce52a192d284376a7c6426c44dd7575db8860bff97154f8f3e3870a",
+            locator: Git(url: "https://github.com/hirsel-lang/cron",
+            rev: "7ab48f1f71dee5afeaa43ae0d3488c6555bc79ca", reference: Some("refs/heads/main"),
+            dir: None), authority: [])),
         ("tenants", Toolchain(package: "tenants", major: 1, authority: [])),
         ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../../iface",
             authority: [])),

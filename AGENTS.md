@@ -6,14 +6,12 @@ The design is [docs/SPEC.md](docs/SPEC.md). Its section numbers (§) are the ref
 
 fank builds against the Hirsel toolchain at the commit in `HIRSEL-PIN`.
 
-Toolchain on the lane host (Kiln RE), from a Hirsel checkout at that commit. `//:hirsel-toolchain` runs out of its 2G compile memory building the `platform_main` helper (Hirsel Compiler 6305), so build the base bundle plus every toolchain package `//:hirsel-toolchain` ships (the `//:toolchain-package-*` targets listed in `//:toolchain-packages`):
+Toolchain on the lane host (Kiln RE), from a Hirsel checkout at that commit:
 
 ```sh
 python3 tools/buck2/project_config.py && python3 tools/buck2/prepare.py
-PKGS=$(grep -o 'name = "toolchain-package-[a-z_]*"' BUCK | sed 's/name = "\(.*\)"/\/\/:\1/')
-.buck2/bin/buck2 build --keep-going --target-platforms //tools/buck2:release //:hirsel-toolchain-base \
-    $PKGS --show-full-output
-mkdir -p <dir> && tar -xf <base.tar> -C <dir> && cp <every *-1.hpkg from the output> <dir>/core-packages/
+.buck2/bin/buck2 build --target-platforms //tools/buck2:release //:hirsel-toolchain --show-full-output
+cp -rL <the hirsel-toolchain directory from the output> <dir>
 export HIRSEL=<dir>/hirsel
 ```
 
