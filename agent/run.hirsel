@@ -18,7 +18,8 @@ const REPLY_MAX: u64 = 65_536
 
 const BAD_BROKER: String = "fank-agent: the broker URL is not an http(s) origin"
 
-const NO_BROKER: String = "fank-agent: cannot reach the broker"
+/// The header a CAS `PUT` to the broker declares its length in (SPEC §4.5 row 4).
+pub const UPLOAD_LENGTH: String = "Upload-Length"
 
 const POLL_NS: u64 = 100_000_000
 
@@ -27,6 +28,8 @@ const HTTP_MS: u64 = 600_000
 pub type Offer: send {
     place: String,
     broker: String,
+    /// The CAS bucket's origin: the broker's CAS routes redirect here (SPEC §4.5 rows 3–4).
+    bucket: String,
     pack: iface.PackRef,
     token: String
 }
@@ -124,6 +127,7 @@ fn read_offer(work: Dir) -> Result[Offer, String] waits {
         let doc = std.json.parse(r, text) ?=> |_| "offer: not JSON"
         let place = json_text(doc, "place")?
         let broker = json_text(doc, "broker")?
+        let bucket = json_text(doc, "bucket")?
         let token = json_text(doc, "token")?
         let pack = json_field(doc, "pack")?
         let run = json_u64(pack, "run")?
@@ -132,8 +136,8 @@ fn read_offer(work: Dir) -> Result[Offer, String] waits {
         if number > 4_294_967_295 || gen > 4_294_967_295 {
             return Error("offer: pack out of range")
         }
-        Ok(Offer(place: take place, broker: take broker, pack: iface.PackRef(run: run,
-            pack: int.narrow(number), gen: int.narrow(gen)), token: take token))
+        Ok(Offer(place: take place, broker: take broker, bucket: take bucket, pack: iface.PackRef(
+            run: run, pack: int.narrow(number), gen: int.narrow(gen)), token: take token))
     }
 }
 
@@ -410,6 +414,7 @@ type Fetch: send {
     clock: Clock,
     http: std.http_client.Client,
     broker: String,
+    bucket: String,
     token: String,
     dir: String,
     inputs: List[iface.Artifact],
@@ -431,8 +436,9 @@ fn prepare(mut d: Driver, step: iface.StepRef) {
         return
     }
     let job = Fetch(work: d.caps.work, clock: d.caps.clock, http: std.http_client.handle(
-        d.caps.pool), broker: clone(d.offer.broker), token: clone(d.offer.token), dir: clone(d.dir),
-        inputs: clone(a.spec.inputs), slots: clone(a.spec.slots), inbox: channel.sender(d.inbox))
+        d.caps.pool), broker: clone(d.offer.broker), bucket: clone(d.offer.bucket), token: clone(
+        d.offer.token), dir: clone(d.dir), inputs: clone(a.spec.inputs), slots: clone(a.spec.slots),
+        inbox: channel.sender(d.inbox))
     let helper = task.spawn(d.caps.tasks, bytes 1_048_576, take job, fetch_task)
     keep(mut d.helpers, take helper)
 }
@@ -451,9 +457,28 @@ fn bearer(token: String) -> List[std.http_client.Header] {
     hs
 }
 
-fn cas_url(broker: String, sha256: Bytes) -> String {
+/// Whether `url` is on `origin` (scheme and authority, no path): equal to it, or continuing with
+/// a path or query. A redirect anywhere else is refused, so step bytes go only to the bucket.
+fn on_origin(url: String, origin: String) -> bool {
+    if !string.starts_with(url, origin) {
+        return false
+    }
+    let rest = string.slice(url, string.byte_len(origin), string.byte_len(url))
+    rest == "" || string.starts_with(rest, "/") || string.starts_with(rest, "?")
+}
+
+/// A broker route: the offer's broker URL without its trailing slashes, then `path`.
+fn route(broker: String, path: String) -> String {
     let mut u = string.from(broker)
-    string.push(mut u, "/cas/sha256/")
+    while string.ends_with(u, "/") {
+        string.truncate(mut u, string.byte_len(u) - 1)
+    }
+    string.push(mut u, path)
+    u
+}
+
+fn cas_url(broker: String, sha256: Bytes) -> String {
+    let mut u = route(broker, "/cas/sha256/")
     std.hex.encode(mut u, sha256)
     u
 }
@@ -464,8 +489,7 @@ fn fetch_all(job: Fetch) -> Result[List[String], String] waits {
     host.mkdir(job.work, job.dir) ?=> |_| "fank-agent: cannot create the step directory"
     let mut secrets: List[String] = list.new()
     for name in job.slots {
-        let mut url = string.from(job.broker)
-        string.push(mut url, "/raw/")
+        let mut url = route(job.broker, "/raw/")
         string.push(mut url, name)
         let mut body: Bytes = list.new()
         let until_ns = std.clock.deadline_after_ms(host.mono_ns(job.clock), HTTP_MS)
@@ -497,6 +521,9 @@ fn fetch_input(job: Fetch, input: iface.Artifact) -> Result[(), String] waits {
         until_ns) ?=> |_| "fank-agent: input fetch failed"
     if std.http_client.status(std.http_client.fetch_head(resp)) != 200 {
         return Error("fank-agent: input fetch refused")
+    }
+    if !on_origin(std.http_client.fetch_url(resp), job.bucket) {
+        return Error("fank-agent: the broker redirected an input off the bucket")
     }
     let mut h = std.sha256.start()
     let mut at: u64 = 0
@@ -664,8 +691,9 @@ fn process_task(take x: (Proc, Receiver[Signal], Clock, Sender[In])) waits {
 type Outputs: send {
     work: Dir,
     clock: Clock,
-    net: Net,
+    http: std.http_client.Client,
     broker: String,
+    bucket: String,
     token: String,
     dir: String,
     outputs: List[iface.ArtifactOut],
@@ -676,9 +704,10 @@ fn upload(mut d: Driver) {
     let Some(a) = attempt(d.m) else {
         return
     }
-    let job = Outputs(work: d.caps.work, clock: d.caps.clock, net: d.caps.net, broker: clone(
-        d.offer.broker), token: clone(d.offer.token), dir: clone(d.dir), outputs: clone(
-        a.spec.outputs), inbox: channel.sender(d.inbox))
+    let job = Outputs(work: d.caps.work, clock: d.caps.clock, http: std.http_client.handle(
+        d.caps.pool), broker: clone(d.offer.broker), bucket: clone(d.offer.bucket), token: clone(
+        d.offer.token), dir: clone(d.dir), outputs: clone(a.spec.outputs), inbox: channel.sender(
+        d.inbox))
     let helper = task.spawn(d.caps.tasks, bytes 1_048_576, take job, store_task)
     keep(mut d.helpers, take helper)
 }
@@ -731,19 +760,16 @@ fn hash_file(work: Dir, path: String) -> Result[(Bytes, u64), String] waits {
     Ok((digest(h), size))
 }
 
-/// PUTs `size` bytes of `path` with a fixed length, one read buffer per `write`. The bytes
-/// sent are hashed again; an output that changed since `hash_file` is abandoned before the
-/// request completes, so the broker never stores it under `sum`.
+/// Stores `size` bytes of `path` under `sum` in two requests on the pooled client. The broker's
+/// CAS route takes the declared length and answers `307` with a presigned bucket `PUT` (SPEC
+/// §4.5 row 4); the bytes go straight to that URL, one read buffer per write. The bytes sent are
+/// hashed again; an output that changed since `hash_file` is abandoned before its request
+/// completes, so the bucket never stores it under `sum`.
 fn put_file(job: Outputs, path: String, sum: Bytes, size: u64) -> Result[(), String] waits {
-    let site = broker_site(job.broker)?
     let until_ns = std.clock.deadline_after_ms(host.mono_ns(job.clock), HTTP_MS)
-    let mut c = connect(job.net, job.clock, site, until_ns)?
-    let mut target: String = clone(site.base)
-    string.push(mut target, "/cas/sha256/")
-    std.hex.encode(mut target, sum)
-    let req = std.http_client.Request(method: "PUT", target: take target, headers: bearer(
-        job.token), body: Fixed(size))
-    std.http_client.start(mut c, take req, until_ns) ?=> |_| "fank-agent: output upload failed"
+    let to = presigned_put(job, sum, size, until_ns)?
+    let mut up = std.http_client.upload(job.http, "PUT", to, list.new(), Some(size),
+        until_ns) ?=> |_| "fank-agent: output upload failed"
     let mut f = host.open(job.work, path, Read) ?=> |_| "fank-agent: an output is missing"
     let mut h = std.sha256.start()
     let mut sent: u64 = 0
@@ -758,20 +784,55 @@ fn put_file(job: Outputs, path: String, sum: Bytes, size: u64) -> Result[(), Str
             return Error("fank-agent: an output changed during its upload")
         }
         std.sha256.add(mut h, buf, 0, n)
-        std.http_client.write(mut c, buf) ?=> |_| "fank-agent: output upload failed"
+        std.http_client.upload_write(mut up, buf) ?=> |_| "fank-agent: output upload failed"
         sent += n
     }
     let _ = host.close(take f)
     if sent != size || !same_bytes(digest(h), sum) {
         return Error("fank-agent: an output changed during its upload")
     }
-    std.http_client.finish_request(mut c, REPLY_MAX) ?=> |_| "fank-agent: output upload failed"
-    let status = std.http_client.status(std.http_client.head(c))
-    std.http_client.close(take c)
+    let reply = std.http_client.upload_finish(take up) ?=> |_| "fank-agent: output upload failed"
+    let status = std.http_client.status(std.http_client.fetch_head(reply))
     if status != 200 && status != 201 {
         return Error("fank-agent: output upload refused")
     }
     Ok(())
+}
+
+/// Asks the broker where to put `size` bytes under `sum`: a bodiless `PUT` declaring the length
+/// in `Upload-Length`, whose `307` names the presigned bucket URL. The pooled upload returns a
+/// redirect rather than following it.
+// Hirsel gap: `http_client.upload` sends no `Expect: 100-continue`, so the broker's 307 to a
+// `PUT` carrying the body could only come after the whole body; the length rides a header on a
+// bodiless request instead.
+fn presigned_put(job: Outputs, sum: Bytes, size: u64, until_ns: u64) -> Result[String,
+    String] waits {
+    let mut hs = bearer(job.token)
+    let mut n = string.new()
+    string.push_u64(mut n, size)
+    list.push(mut hs, std.http_client.Header(name: UPLOAD_LENGTH, value: Public(string.into_bytes(
+        take n))))
+    let ask = std.http_client.upload(job.http, "PUT", cas_url(job.broker, sum), hs, Some(0),
+        until_ns) ?=> |_| "fank-agent: output upload failed"
+    let reply = std.http_client.upload_finish(take ask) ?=> |_| "fank-agent: output upload failed"
+    let head = std.http_client.fetch_head(reply)
+    if std.http_client.status(head) != 307 {
+        return Error("fank-agent: output upload refused")
+    }
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let Some((name, value)) = std.http_client.field_at(head, i) else {
+            continue
+        }
+        if std.http1.equal_ascii(name, b"location") {
+            let to = string.from_utf8(std.http.copy_bytes(
+                value)) ?=> |_| "fank-agent: output upload refused"
+            if !on_origin(to, job.bucket) {
+                return Error("fank-agent: the broker redirected an upload off the bucket")
+            }
+            return Ok(take to)
+        }
+    }
+    Error("fank-agent: output upload refused")
 }
 
 /// The broker origin from its URL: scheme, host, port, the Host authority and the path the
@@ -831,29 +892,6 @@ fn broker_site(url: String) -> Result[Site, String] {
     string.push_lower(mut host, string.slice(url, span.start, span.end))
     Ok(Site(tls: tls, host: take host, port: port, authority: string.from(string.slice(url, from,
         u.path.start)), base: take base))
-}
-
-fn connect(net: Net, clock: Clock, site: Site, until_ns: u64) -> Result[std.http_client.Connection,
-    String] waits {
-    let ip = match std.net.parse_ip(site.host) {
-        Ok(ip) => ip,
-        Error(_) => {
-            let mut found: List[Ip] = list.with_capacity(16)
-            let n = host.resolve(net, site.host, mut found, At(clock, until_ns)) ?=> |_| NO_BROKER
-            if n == 0 {
-                return Error(NO_BROKER)
-            }
-            found[0]
-        },
-    }
-    let address = Addr(ip: ip, port: site.port)
-    let c = if site.tls {
-        std.http_client.open_tls(net, address, site.authority, site.host, System, clock,
-            until_ns) ?=> |_| NO_BROKER
-    } else {
-        std.http_client.open(net, address, site.authority, clock, until_ns) ?=> |_| NO_BROKER
-    }
-    Ok(take c)
 }
 
 fn digest(h: std.sha256.Sha256) -> Bytes {

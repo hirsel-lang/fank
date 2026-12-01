@@ -16,7 +16,10 @@ pub const PERSON: u8 = 3u8
 /// The Directory process's worker (Runner reserves issuer 1).
 pub const WORKER: u8 = 4u8
 
-/// The audience of the worker's own token.
+/// An enrolled host's hostd or broker. The subject is the host id.
+pub const HOST: u8 = 5u8
+
+/// The audience of the worker's own token, and of a host's.
 pub const AUDIENCE: String = "fleet"
 
 const ANONYMOUS: String = "anonymous"
@@ -50,6 +53,13 @@ fn worker(caller: runner.Caller) -> Result[(), Fault] {
         return Ok(())
     }
     Error(Denied("only the Directory's worker calls this"))
+}
+
+fn host_of(caller: runner.Caller) -> Result[Bytes, Fault] {
+    if caller.issuer == HOST {
+        return Ok(clone(caller.subject))
+    }
+    Error(Denied("only an enrolled host calls this"))
 }
 
 fn person(caller: runner.Caller) -> Result[iface.Subject, Fault] {
@@ -294,6 +304,44 @@ pub fn job_claim(mut tx: store.Tx, h: Tables, caller: runner.Caller, take _key: 
     Ok(take handed)
 }
 
+/// The ready view of the calling host's queue: its provision orders (§4.4). Any other caller
+/// sees a queue nothing is written to.
+pub fn host_ready(tx: store.Tx, h: Tables, caller: runner.Caller, take _key: Bytes) -> Result[
+    runner.Answer[()], Capacity] {
+    let name = if caller.issuer == HOST {
+        host_queue(caller.subject)
+    } else {
+        list.new()
+    }
+    runner.triggers.ready_answer(h.q, jobs(), name)
+}
+
+/// hostd claims its next provision order. Claiming is how the host is heard (§4.4 Host loss), so
+/// the claim first tells the kernel the host is alive.
+pub fn host_claim(mut tx: store.Tx, h: Tables, caller: runner.Caller, take _key: Bytes) -> Result[
+    Option[runner.triggers.Claimed[directory_kernel.Act]], Fault] {
+    let id = host_of(caller)?
+    let now = store.info(mut tx).at
+    let acts = directory_kernel.host_alive(mut tx, h.k, now, id) ?=> fault
+    settle(mut tx, h, take acts)?
+    let handed = runner.triggers.claim(mut tx, h.q, jobs(), host_queue(id), caller) ?=> queue
+    Ok(take handed)
+}
+
+/// Who may complete `job`: the host it is for completes its provision orders, the worker the
+/// rest.
+fn performer(caller: runner.Caller, job: directory_kernel.Act) -> Result[(), Fault] {
+    let host = match job {
+        HostCreate(host, _, _, _) => host,
+        HostDestroy(host, _, _) => host,
+        _ => return worker(caller),
+    }
+    if caller.issuer == HOST && caller.subject == host {
+        return Ok(())
+    }
+    Error(Denied("only the host an order is for completes it"))
+}
+
 /// The completion of a claimed job: the job itself, and what the outside call returned. An act
 /// whose call timed out or failed reports no outcome: the kernel repeats it, and a child job is
 /// queued again while it is still wanted. A child job's outcome is the platform's answer, a
@@ -307,9 +355,9 @@ pub type Done: codec + send {
 
 pub fn job_done(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Done) -> Result[(),
     Fault] {
-    worker(caller)?
     let now = store.info(mut tx).at
     let Done(id: id, fence: fence, job: take job, outcome: take outcome) = take a
+    performer(caller, job)?
     runner.triggers.complete(mut tx, h.q, id, fence, caller) ?=> queue
     forget(mut tx, h, job, id)?
     let Some(take seen) = take outcome else {
@@ -600,6 +648,10 @@ pub fn jobs_view() -> runner.client.ViewEntry[Bytes, ()] {
     runner.client.query_as_entry(code.describe(jobs_ready), result.unwrap(ready_slots()))
 }
 
+pub fn host_view() -> runner.client.ViewEntry[Bytes, ()] {
+    runner.client.query_as_entry(code.describe(host_ready), result.unwrap(ready_slots()))
+}
+
 pub fn repos_view() -> runner.client.ViewEntry[(), List[RepoAt]] {
     runner.client.query_as_entry(code.describe(repos), result.unwrap(repos_slots()))
 }
@@ -662,6 +714,11 @@ pub fn bind(g: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.Bi
         Pack => return Error(Rejected),
         User => PERSON,
         Cli => PERSON,
+        Host => if t.audience == AUDIENCE {
+            HOST
+        } else {
+            return Error(Rejected)
+        },
     }
     runner.check_subject_length(list.len(t.subject))?
     Ok(runner.BoundCaller(caller: store.Caller(issuer: issuer, subject: clone(t.subject)),
@@ -692,6 +749,9 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
         runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(job_claim), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(job_done), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(host_ready), ready_slots()?, ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(host_claim), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(census), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(effect), WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(hook), WIDE_BYTES, runner.DEFAULT_STEPS)?

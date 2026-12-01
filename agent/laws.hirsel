@@ -492,10 +492,15 @@ const UPLOAD_BYTES: u64 = 3 * 1_048_576 + 17
 
 const UPLOAD_BUDGET: u64 = 1_048_576
 
-/// What the fake broker saw: method, target, body length and body SHA-256.
+/// What the fake broker saw: method, target, declared length, whether it was authorized, body
+/// length and body SHA-256.
 type Received: send {
     method: String,
     target: String,
+    /// The `Upload-Length` the request declared, if any.
+    declared: Option[u64],
+    /// Whether the request carried an `Authorization` field.
+    authorized: bool,
     len: u64,
     sum: Bytes
 }
@@ -555,12 +560,24 @@ fn find_end(b: Bytes) -> Option[u64] {
     None
 }
 
-/// One request: the head up to CRLF CRLF, then exactly Content-Length body bytes (RFC 9112
-/// §6.3), hashed as they arrive; replies 201 and closes.
-fn fake_broker(take job: (Listener, Clock)) -> Result[Received, String] waits {
-    let (take l, clock) = take job
+/// Two connections, one request each: the head up to CRLF CRLF, then exactly Content-Length
+/// body bytes (RFC 9112 §6.3), hashed as they arrive. The first is answered `307` to `bucket`,
+/// as the broker's CAS route answers (SPEC §4.5 row 4); the second `201`. Each reply closes.
+fn fake_broker(take job: (Listener, Clock, String)) -> Result[(Received, Received), String] waits {
+    let (take l, clock, bucket) = take job
     let mut listener = take l
     let until = At(clock, host.mono_ns(clock) + 60_000_000_000)
+    let mut redirect = string.from("HTTP/1.1 307 Temporary Redirect\r\nLocation: ")
+    string.push(mut redirect, bucket)
+    string.push(mut redirect, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    let ask = one_request(mut listener, until, string.as_bytes(redirect))?
+    let stored = one_request(mut listener, until, string.as_bytes(
+        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
+    Ok((take ask, take stored))
+}
+
+fn one_request(mut listener: Listener, until: Until, reply: Bytes) -> Result[Received,
+    String] waits {
     let (socket, _) = host.accept(mut listener, until) ?=> |_| "fake broker: no connection"
     let (take r, take w) = net.split(take socket)
     let mut rd = take r
@@ -579,12 +596,21 @@ fn fake_broker(take job: (Listener, Clock)) -> Result[Received, String] waits {
     let method = nth_word(lines[0], 0)
     let target = nth_word(lines[0], 1)
     let mut len: Option[u64] = None
+    let mut declared: Option[u64] = None
+    let mut authorized = false
     for line in lines {
         let mut lower = string.new()
         string.push_lower(mut lower, line)
         if string.starts_with(lower, "content-length:") {
             let v = nth_word(string.from(string.slice(lower, 15, string.byte_len(lower))), 0)
             len = Some(std.int.parse_uint(v, 10) ?=> |_| "fake broker: bad Content-Length")
+        }
+        if string.starts_with(lower, "upload-length:") {
+            let v = nth_word(string.from(string.slice(lower, 14, string.byte_len(lower))), 0)
+            declared = Some(std.int.parse_uint(v, 10) ?=> |_| "fake broker: bad Upload-Length")
+        }
+        if string.starts_with(lower, "authorization:") {
+            authorized = true
         }
         if string.starts_with(lower, "transfer-encoding:") {
             return Error("fake broker: expected a fixed-length body")
@@ -607,10 +633,9 @@ fn fake_broker(take job: (Listener, Clock)) -> Result[Received, String] waits {
         std.sha256.add(mut h, buf, 0, n)
         got += n
     }
-    let reply = string.as_bytes(
-        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     let _ = host.send_pair(mut wr, reply, string.as_bytes(""), until) ?=> |_| "fake broker: write"
-    Ok(Received(method: take method, target: take target, len: got, sum: digest(h)))
+    Ok(Received(method: take method, target: take target, declared, authorized, len: got,
+        sum: digest(h)))
 }
 
 @test
@@ -637,20 +662,30 @@ fn upload_streams_from_the_file(work: Dir, clock: Clock, tasks: Tasks, net: Net)
     let _ = host.close(take f)
     let want = digest(oracle)
     let (listener, addr) = host.listen(net, std.net.localhost(0), 8) ?=> |_| "cannot listen"
-    let broker = task.spawn(tasks, bytes 4_194_304, (take listener, clock), fake_broker)
-    let mut url = string.from("http://127.0.0.1:")
-    string.push_u64(mut url, int.widen(addr.port))
+    let mut origin = string.from("http://127.0.0.1:")
+    string.push_u64(mut origin, int.widen(addr.port))
+    let mut bucket: String = clone(origin)
+    string.push(mut bucket, "/bucket/k?X-Amz-Signature=s")
+    let broker = task.spawn(tasks, bytes 4_194_304, (take listener, clock, take bucket),
+        fake_broker)
+    let mut url: String = clone(origin)
     string.push(mut url, "/v1/")
+    let pool = match std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
+        65_536)) {
+        Ok(take p) => take p,
+        Error(_) => return Error("no HTTP pool"),
+    }
     let (inbox, rx): (Sender[In], Receiver[In]) = channel.new(4)
     let mut outs: List[iface.ArtifactOut] = list.new()
     list.push(mut outs, iface.ArtifactOut(name: "out", path: "out.bin"))
-    let job = Outputs(work: work, clock: clock, net: net, broker: take url, token: "t0k",
-        dir: "s1-a1", outputs: take outs, inbox: inbox)
+    let job = Outputs(work: work, clock: clock, http: std.http_client.handle(pool),
+        broker: take url, bucket: clone(origin), token: "t0k", dir: "s1-a1", outputs: take outs,
+        inbox: inbox)
     let uploader = task.spawn(tasks, bytes UPLOAD_BUDGET, take job, store_task)
     if let Error(_) = task.join(take uploader) {
         return Error("the upload task exceeded its memory budget or failed")
     }
-    let seen = match task.join(take broker) {
+    let (ask, stored) = match task.join(take broker) {
         Ok(Ok(take r)) => take r,
         Ok(Error(take why)) => return Error(take why),
         Error(_) => return Error("the fake broker failed"),
@@ -660,11 +695,21 @@ fn upload_streams_from_the_file(work: Dir, clock: Clock, tasks: Tasks, net: Net)
     }
     let mut target = string.from("/v1/cas/sha256/")
     std.hex.encode(mut target, want)
-    if seen.method != "PUT" || seen.target != target {
-        return Error("the upload went to the wrong route")
+    if ask.method != "PUT" || ask.target != target || !ask.authorized || ask.len != 0 {
+        return Error("the agent did not ask the broker's CAS route, bodiless and authorized")
     }
-    if seen.len != UPLOAD_BYTES || !same_bytes(seen.sum, want) {
-        return Error("the broker received bytes other than the file's")
+    let Some(declared) = ask.declared else {
+        return Error("the ask declared no length")
+    }
+    if declared != UPLOAD_BYTES {
+        return Error("the ask declared the wrong length")
+    }
+    if stored.method != "PUT" || stored.target != "/bucket/k?X-Amz-Signature=s" ||
+        stored.authorized {
+        return Error("the bytes did not go to the presigned URL, or carried the pack token")
+    }
+    if stored.len != UPLOAD_BYTES || !same_bytes(stored.sum, want) {
+        return Error("the bucket received bytes other than the file's")
     }
     if list.len(arts) != 1 || arts[0].size != UPLOAD_BYTES || !same_bytes(arts[0].digest.sha256,
         want) {

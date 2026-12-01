@@ -113,7 +113,8 @@ fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Ne
     // The agent's link, started from the offer a VM is created with.
     let (inbox, events): (Sender[agent.In], Receiver[agent.In]) = channel.new(64)
     let offer = agent.Offer(place: "http://127.0.0.1:\(address.port)", broker: string.new(),
-        pack: clone(pack), token: mint_text(ours, PLACE, Pack, iface.pack_subject(pack), until))
+        bucket: string.new(), pack: clone(pack), token: mint_text(ours, PLACE, Pack,
+        iface.pack_subject(pack), until))
     let link = agent.dial(offer, net, clock, random, tasks, take inbox)?
     let mut rows: List[agent.Control] = list.new()
     let ClaimDone(Claimed(step: at)) = order(link, events, clock, 1u64, Claim(within_ms: 5000u64),

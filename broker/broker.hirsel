@@ -89,8 +89,9 @@ fn same_method(a: plan.Method, b: plan.Method) -> bool {
 }
 
 /// Decides one guest request. `bucket` is the CAS bucket's host and port, which every pack may
-/// tunnel to so it can follow a presigned URL; `length` is the request's `Content-Length`,
-/// `None` when chunked; `cas_used` is the bytes this pack has already stored.
+/// tunnel to so it can follow a presigned URL; `length` is the request's `Content-Length` (for a
+/// CAS `PUT`, its `Upload-Length`: SPEC §4.5 row 4), `None` when absent or chunked; `cas_used`
+/// is the bytes this pack has already stored.
 pub fn decide(p: iface.BrokerPolicy, bucket: plan.Dest, verb: String, target: String,
     length: Option[u64], cas_used: u64) -> Decision {
     if verb == "CONNECT" {

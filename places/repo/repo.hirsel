@@ -1021,6 +1021,7 @@ pub fn bind(g: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.Bi
         },
         User => PERSON,
         Cli => PERSON,
+        Host => return Error(Rejected),
     }
     runner.check_subject_length(list.len(t.subject))?
     Ok(runner.BoundCaller(caller: store.Caller(issuer: issuer, subject: clone(t.subject)),

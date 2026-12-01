@@ -1552,7 +1552,11 @@ type Town {
     /// The `events` rows: (repo, delivery).
     events: List[(u64, u64)],
     /// The outbox messages that carried a delivery: (repo, delivery, outbox id).
-    posts: List[(u64, u64, u64)]
+    posts: List[(u64, u64, u64)],
+    /// The schedule ticks a repository took: (repo, due_ms).
+    ticks: List[(u64, u64)],
+    /// The outbox messages that carried a schedule tick: (repo, due_ms, outbox id).
+    tick_posts: List[(u64, u64, u64)]
 }
 
 fn tag(repo: u64, subject: String) -> String {
@@ -1601,6 +1605,17 @@ fn mail_out(mut w: Town, mut g: Rng, acts: List[directory_kernel.Act]) {
                 w.wake_ms = Some(at)
             },
             Send(id, out) => {
+                if let Tick(_, due) = out.item {
+                    let mut known = false
+                    for p in w.tick_posts {
+                        if p.0 == out.repo && p.1 == due && p.2 == id {
+                            known = true
+                        }
+                    }
+                    if !known {
+                        list.push(mut w.tick_posts, (out.repo, due, id))
+                    }
+                }
                 if let Ingest(ev) = out.item {
                     if let Delivery(hook) = ev.key {
                         let d: u64 = int.widen(hook[0])
@@ -1635,6 +1650,17 @@ fn mail_in(mut db: store.Db, t: directory_kernel.Tables, mut w: Town, mut g: Rng
             }
             if newer {
                 map.insert(mut w.mirror, take name, (rank_of(grant), version))
+            }
+        },
+        Tick(_, due) => {
+            let mut known = false
+            for e in w.ticks {
+                if e.0 == m.out.repo && e.1 == due {
+                    known = true
+                }
+            }
+            if !known {
+                list.push(mut w.ticks, (m.out.repo, due))
             }
         },
         Ingest(ev) => {
@@ -1704,13 +1730,15 @@ fn drain(mut db: store.Db, t: directory_kernel.Tables, mut w: Town, mut g: Rng,
 
 type AccessFault {
     members: Option[String],
-    deliveries: Option[String]
+    deliveries: Option[String],
+    schedules: Option[String]
 }
 
 /// Two repositories, six people and ten delivery ids. The fleet admin, an `Admin` of both
 /// repositories, grants, changes and removes members by email; people sign in at some point;
 /// people who are not `Admin` try to make someone one; forges deliver and redeliver. Days
-/// pass now and then, fewer than the 14 a delivery id is remembered.
+/// pass now and then, fewer than the 14 a delivery id is remembered. Repository one's plan
+/// declares an hourly schedule at the start.
 fn access_case(seed: u64) -> AccessFault waits {
     let mut g = Rng(s: seed)
     let mut db = open_store()
@@ -1718,8 +1746,13 @@ fn access_case(seed: u64) -> AccessFault waits {
     let _ = add_repo(mut db, t, "one")
     let _ = add_repo(mut db, t, "two")
     let mut w = Town(now_ms: 0, wake_ms: Some(0), mails: list.new(), mirror: map.new(),
-        events: list.new(), posts: list.new())
-    let mut fault = AccessFault(members: None, deliveries: None)
+        events: list.new(), posts: list.new(), ticks: list.new(), tick_posts: list.new())
+    let mut fault = AccessFault(members: None, deliveries: None, schedules: None)
+    let mut hourly: List[iface.Cron] = list.new()
+    list.push(mut hourly, iface.Cron(schedule: 1, cron: "0 * * * *"))
+    let declared = dir_call(mut db, t, 0, DoEffect(directory_kernel.EffectItem(repo: 1,
+        effect: Schedules(take hourly))))
+    mail_out(mut w, mut g, declared)
     let mut signed: List[bool] = list.new()
     // The last grant the admin made to each person in each repository.
     let mut want: List[u64] = list.new()
@@ -1828,6 +1861,34 @@ fn access_case(seed: u64) -> AccessFault waits {
             fault.deliveries = Some("a repeated delivery was forwarded again")
         }
     }
+    // Every hour on the hour that the run passed, with the 20 minutes the last drain leaves to
+    // deliver it, reached repository one once, and no other instant did.
+    let mut hour = SIM_HOUR
+    while hour + 20 * SIM_MINUTE <= w.now_ms {
+        let mut reached = false
+        let mut posts: u64 = 0
+        for e in w.ticks {
+            if e.0 == 1 && e.1 == hour {
+                reached = true
+            }
+        }
+        for p in w.tick_posts {
+            if p.0 == 1 && p.1 == hour {
+                posts += 1
+            }
+        }
+        if !reached {
+            fault.schedules = Some("a schedule's occurrence never reached its repository")
+        } else if posts != 1 {
+            fault.schedules = Some("a schedule fired more than once for one occurrence")
+        }
+        hour += SIM_HOUR
+    }
+    for e in w.ticks {
+        if e.0 != 1 || e.1 % SIM_HOUR != 0 {
+            fault.schedules = Some("a schedule fired off its occurrences or for another repository")
+        }
+    }
     take fault
 }
 
@@ -1856,6 +1917,21 @@ fn member_change_takes_effect() -> Result[(), String] waits {
 fn delivery_forwarded_once() -> Result[(), String] waits {
     for seed in 400u64 .. 416 {
         if let Some(what) = access_case(seed).deliveries {
+            return Error(seeded(seed, what))
+        }
+    }
+    Ok(())
+}
+
+/// bug: a plan's schedule never fires, fires twice for one occurrence, or fires at another
+/// instant. The cron trigger is not armed when the schedule is declared, is not re-armed past
+/// the occurrence it fired, or a resent tick is posted as a new occurrence.
+/// oracle: the hours on the hour, by hand, for the expression `0 * * * *` declared at time 0,
+/// against a `Repo` model that keeps one `events` row per key.
+@test
+fn schedule_fires_once_per_occurrence() -> Result[(), String] waits {
+    for seed in 400u64 .. 416 {
+        if let Some(what) = access_case(seed).schedules {
             return Error(seeded(seed, what))
         }
     }

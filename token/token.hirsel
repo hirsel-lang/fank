@@ -1,8 +1,9 @@
 // fank tokens (docs/SPEC.md §1.3, §4.1, §6.5): what `FleetDirectory` signs with its Ed25519 key
 // and every `Repo` Place and broker verifies with the public half.
 /// What a fank token lets its bearer do: `Directory` is `FleetDirectory` calling a `Repo` Place,
-/// `Pack` a guest agent, `User` a browser session and `Cli` the command line.
-pub type Action: codec + send = Directory | Pack | User | Cli
+/// `Pack` a guest agent, `User` a browser session, `Cli` the command line and `Host` the hostd
+/// and broker of one enrolled host (subject the host id).
+pub type Action: codec + send = Directory | Pack | User | Cli | Host
 
 /// The payload of a fank token, signed with `FleetDirectory`'s Ed25519 key. `audience` is the
 /// `Repo` Place the token is for (empty for a `User` or `Cli` token, which every Place takes),
