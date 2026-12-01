@@ -120,6 +120,13 @@ pub fn sha_hex(s: Sha) -> View[String] in s {
     view s.hex
 }
 
+/// `s` in full Unicode lowercase: host names, e-mail addresses and header names compare this way.
+pub fn lowered(s: String) -> String {
+    let mut out = string.new()
+    string.push_lower(mut out, s)
+    out
+}
+
 /// SHA-256 digest of canonical bytes.
 pub type Digest: codec + send + key {
     sha256: Bytes

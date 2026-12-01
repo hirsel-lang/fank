@@ -491,6 +491,14 @@ pub fn http() -> std.http.Config {
         heartbeat_ms: 5000u64, lease: std.stream.DEFAULT_LEASE)
 }
 
+/// What one live view may hold in the publisher: its read set, CoverSet and last value
+/// (`place.subscription_read_bytes`, docs/SPEC.md §6.4). Measured on the fixture: the 2,000-line
+/// log window holds under 4 KiB whatever the log's length, a run under 4 KiB, the runs list
+/// under 3 KiB; fleet and stats hold about 2.9 KiB per run of history (127 KiB at 44 runs), so
+/// 8 MiB keeps about 2,800 runs live before stats is refused. It must stay at or below
+/// `publisher_bytes / (reads_max + streams_max + 1)` = 160 MiB / 17.
+const SUBSCRIPTION_READ_BYTES: u64 = 8u64 * MIB
+
 pub fn funding() -> runner.FrontFunding {
     runner.FrontFunding(frame_limit: 16384u64, row_bytes: 16356u64, group_bytes: 4194304u64,
         reader_bytes: 262144u64, writer_bytes: 131072u64, service_bytes: 262144u64)
@@ -518,7 +526,8 @@ pub fn config(c: Clock, r: Random, tasks: Tasks, take front: std.http_front.Fron
         triggers: None, clock: c, tasks, random: r, n_place: 4194304u64,
         allowances: runner.HttpAllowances(publisher_bytes: Some(160u64 * MIB), server_bytes: Some(
         256u64 * MIB), state_bytes: Some(4194304u64), request_bytes: Some(2097152u64),
-        subscription_read_bytes: None, frame_bytes: Some(524288u64), stream_queue: Some(4u64)))
+        subscription_read_bytes: Some(SUBSCRIPTION_READ_BYTES), frame_bytes: Some(524288u64),
+        stream_queue: Some(4u64)))
 }
 
 // ---------------------------------------------------------------- page shells (§6.1)

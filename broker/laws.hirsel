@@ -42,7 +42,11 @@ type Probe {
     policy: iface.BrokerPolicy,
     verb: String,
     target: String,
-    length: Option[u64]
+    length: Option[u64],
+    // An upstream echo of the credential: filler bytes on each side, and where the response
+    // body is cut in two inside the echo.
+    pad: u64,
+    cut: u64
 }
 
 fn draw_policy(mut s: std.prop.Source) -> iface.BrokerPolicy {
@@ -91,7 +95,9 @@ fn draw_probe(mut s: std.prop.Source) -> Probe {
         1 => Some(SLOT_BODY_MAX + 1),
         _ => Some(std.prop.below(mut s, 1000)),
     }
-    Probe(policy: take policy, verb: take verb, target: take target, length)
+    let pad = std.prop.below(mut s, 40)
+    let cut = std.prop.below(mut s, 64)
+    Probe(policy: take policy, verb: take verb, target: take target, length, pad, cut)
 }
 
 fn probe_gen() -> std.prop.Gen[Probe] {
@@ -144,7 +150,7 @@ fn split_path(path: String) -> List[String] {
 }
 
 fn naive_segment_ok(seg: String) -> bool {
-    let low = lowered(seg)
+    let low = plan.lowered(seg)
     !(seg == "." || seg == ".." || std.string.contains(seg, "\\") || std.string.contains(low,
         "%2e") || std.string.contains(low, "%2f") || std.string.contains(low, "%5c"))
 }
@@ -211,13 +217,75 @@ fn naive(p: Probe) -> Option[(String, String)] {
     None
 }
 
+const CREDENTIAL: String = "s3cr3t-value"
+
 fn seal_for(host: String) -> Secret {
     let mut b: Bytes = list.new()
-    list.append(mut b, string.as_bytes("s3cr3t-value"))
-    match secret.seal(take b, "tls_send(\(host))") {
+    list.append(mut b, string.as_bytes(CREDENTIAL))
+    match secret.seal(take b, credential_uses(host)) {
         Ok(take s) => take s,
         Error(_) => fail("seal refused a tls_send key"),
     }
+}
+
+/// What an upstream sees of the credential, spelled out by hand: the secret itself, or for
+/// Basic RFC 7617's `base64(user ":" password)`. None for SigV4, which sends no secret.
+fn sent_spelling(inject: plan.Inject) -> Option[Bytes] {
+    match inject {
+        Bearer => Some(string.into_bytes(CREDENTIAL)),
+        Header(_) => Some(string.into_bytes(CREDENTIAL)),
+        Basic(user) => {
+            let mut pair: Bytes = list.new()
+            list.append(mut pair, string.as_bytes(user))
+            list.push(mut pair, b':')
+            list.append(mut pair, string.as_bytes(CREDENTIAL))
+            let mut out: Bytes = list.new()
+            std.base64.encode_bytes(mut out, pair)
+            Some(take out)
+        },
+        SigV4(_, _) => None,
+    }
+}
+
+/// `n` filler bytes from an alphabet no spelling of the credential uses.
+fn filler(mut out: Bytes, n: u64) {
+    for i in 0u64 .. n {
+        list.push(mut out, if i % 2 == 0 {
+            b'~'
+        } else {
+            b' '
+        })
+    }
+}
+
+fn cas_bucket() -> plan.Dest {
+    plan.Dest(host: "CAS.example", port: 443)
+}
+
+// An upstream that echoes what it was sent, in a response body cut in two inside the echo,
+// reaches the guest as the same bytes with the echo written `***` once.
+fn echo_scrubbed(f: Forward, p: Probe, mut a: Armed) -> Result[(), String] {
+    let Some(echo) = sent_spelling(f.inject) else {
+        return Ok(())
+    }
+    let mut body: Bytes = list.new()
+    filler(mut body, p.pad)
+    list.append(mut body, echo)
+    filler(mut body, 40 - p.pad)
+    let at = p.pad + p.cut % (list.len(echo) + 1)
+    let mut out: Bytes = list.new()
+    scrub(mut a, list.slice(body, 0, at), mut out) ?=> |_| "the redactor refused a chunk"
+    scrub(mut a, list.slice(body, at, list.len(body)),
+        mut out) ?=> |_| "the redactor refused a chunk"
+    scrub_end(mut a, mut out) ?=> |_| "the redactor refused to finish"
+    let mut want: Bytes = list.new()
+    filler(mut want, p.pad)
+    list.append(mut want, string.as_bytes("***"))
+    filler(mut want, 40 - p.pad)
+    if out != want {
+        return Error("the credential an upstream echoed reached the guest")
+    }
+    Ok(())
 }
 
 fn guest_fields() -> List[(String, Bytes)] {
@@ -232,16 +300,19 @@ fn guest_fields() -> List[(String, Bytes)] {
 // Over generated policies and guest requests, the upstream model (the request `upstream`
 // builds) carries the credential exactly when the separate matcher allows the route's host,
 // method and path, and then to that host and path only; the guest's own credential fields
-// never pass. Catches a prefix match off a segment boundary, a dot segment or encoded slash
-// that escapes a prefix, a method check skipped, and a guest `Authorization` forwarded.
+// never pass; and an upstream that echoes what it was sent (the secret, or for Basic its
+// hand-encoded RFC 7617 spelling) has it redacted from the response however the body is cut.
+// Catches a prefix match off a segment boundary, a dot segment or encoded slash that escapes a
+// prefix, a method check skipped, a guest `Authorization` forwarded, a credential split across
+// two response chunks surviving, and a Basic credential redacted by its password alone.
 @test
 fn no_credential_off_route() -> Result[(), ()] {
     std.prop.check(std.prop.Config(seed: 1, cases: 3000, max_choices: 4096, max_rejects: 1000,
-        max_shrinks: 1000, gen_steps: 1000000, case_steps: 10000000, case_bytes: 262144,
+        max_shrinks: 1000, gen_steps: 1000000, case_steps: 10000000, case_bytes: 8388608,
         edge_cases: 4, sim_seed: None, replay: None), probe_gen(), fn(p: Probe) -> Result[(),
         String] {
         let expect = naive(p)
-        match decide(p.policy, p.verb, p.target, p.length, 0) {
+        match decide(p.policy, cas_bucket(), p.verb, p.target, p.length, 0) {
             Inject(f) => {
                 let Some((host, path)) = expect else {
                     return Error("injected a route the policy does not allow")
@@ -249,7 +320,11 @@ fn no_credential_off_route() -> Result[(), ()] {
                 if f.host != host || f.target != path {
                     return Error("injected to another host or path")
                 }
-                let req = upstream(f, guest_fields(), seal_for(f.host), Fixed(0))
+                let Ok(take fresh) = arm(f, seal_for(f.host)) else {
+                    return Error("refused to arm a credential it can redact")
+                }
+                let mut a = take fresh
+                let req = upstream(f, guest_fields(), a, Fixed(0))
                 if req.target != path || req.method != p.verb {
                     return Error("upstream target or method differs from the request")
                 }
@@ -260,7 +335,7 @@ fn no_credential_off_route() -> Result[(), ()] {
                             protected += 1
                         },
                         Public(_) => {
-                            let low = lowered(h.name)
+                            let low = plan.lowered(h.name)
                             if low == "authorization" || low == "cookie" {
                                 return Error("forwarded a guest credential field")
                             }
@@ -279,7 +354,7 @@ fn no_credential_off_route() -> Result[(), ()] {
                 if protected != want {
                     return Error("credential attached a wrong number of times")
                 }
-                Ok(())
+                echo_scrubbed(f, p, mut a)
             },
             _ => match expect {
                 Some(_) => Error("refused a request the policy allows"),
@@ -348,8 +423,8 @@ fn connect_refuses_private() -> Result[(), ()] {
     for (t, ok) in[("a.example.com:443", true), ("A.Example.COM:443", true), ("example.com:443",
         false), ("evilexample.com:443", false), ("a.example.com:80", false), (
         "registry.npmjs.org:443", true), ("registry.npmjs.org.evil.io:443", false), ("[::1]:443",
-        false)] {
-        let tunnel = match decide(policy, "CONNECT", t, None, 0) {
+        false), ("cas.example:443", true), ("cas.example:80", false)] {
+        let tunnel = match decide(policy, cas_bucket(), "CONNECT", t, None, 0) {
             Tunnel(_, _) => true,
             _ => false,
         }
@@ -361,21 +436,83 @@ fn connect_refuses_private() -> Result[(), ()] {
 }
 
 // ---- content-addressed store ------------------------------------------------------------------
-// Oracle: FIPS 180-4's SHA-256("abc"), and the quota arithmetic by hand. Catches a CAS read
-// that serves a blob whose bytes are not its name, and an off-by-one or overflow in the quota.
-@test
-fn cas_verifies_reads_and_bounds_writes() -> Result[(), ()] {
-    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    let mut good = cas_check(abc)
-    cas_add(mut good, string.into_bytes("a"))
-    cas_add(mut good, string.into_bytes("bc"))
-    if !cas_ok(good) {
-        fail("refused a blob whose bytes hash to its name")
+fn query_value(url: String, name: String) -> Option[String] {
+    let Some((_, query)) = string.split_once(url, "?") else {
+        return None
     }
-    let mut bad = cas_check(abc)
-    cas_add(mut bad, string.into_bytes("abd"))
-    if cas_ok(bad) {
-        fail("served a blob whose bytes do not hash to its name")
+    let mut rest = query
+    loop {
+        let (pair, tail) = match string.split_once(rest, "&") {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        }
+        if let Some((k, v)) = string.split_once(pair, "=") {
+            if k == name {
+                return Some(string.from(v))
+            }
+        }
+        let Some(t) = tail else {
+            return None
+        }
+        rest = t
+    }
+}
+
+// Oracle: the URL's own `X-Amz-Date` (checked against `std.sigv4.write_date` of the signing
+// time) and `X-Amz-Expires`, read back from the query; the quota arithmetic by hand. Catches a
+// presigned URL that outlives the lease or session it was handed out under, one cut short of
+// it or of `URL_MAX_S`, one for another object, and an off-by-one or overflow in the quota.
+@test
+fn cas_urls_end_with_their_authority_and_quota_bounds_writes(clock: Clock) -> Result[(), String] {
+    let mut root: Bytes = list.new()
+    list.append(mut root, string.as_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let sealed = secret.seal(take root, "kdf") ?=> |_| "seal refused a kdf key"
+    let signer = std.sigv4.open(clock, take sealed, "auto", "s3") ?=> |_| "no signer"
+    let keys = std.sigv4.share_keys(signer)
+    let b = Bucket(origin: "https://acct.r2.example", dest: cas_bucket(), path: "/fank",
+        access_key: "AKIAIOSFODNN7EXAMPLE", token: "")
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let key = cas_key("r7", OwnRef("main"), abc)
+    let now = host.wall_ms(clock)
+    let from = now / 1000 * 1000
+    for left in[0u64, 999u64, 1000u64, 1500u64, 60000u64, 899999u64, 900000u64, 900001u64,
+        3600000u64] {
+        let until = from + left
+        let url = match presigned(keys, b, Get, key, now, until) {
+            Ok(take u) => take u,
+            Error(Expired) => {
+                if left >= 1000 {
+                    return Error("refused a URL with \(left) ms of authority left")
+                }
+                continue
+            },
+            Error(_) => return Error("could not presign"),
+        }
+        if left < 1000 {
+            return Error("handed out a URL with under a second of authority left")
+        }
+        if !string.starts_with(url, "https://acct.r2.example/fank/\(key)?") {
+            return Error("presigned another object")
+        }
+        let mut date: Bytes = list.with_capacity(16)
+        std.sigv4.write_date(mut date, now) ?=> |_| "no date"
+        let Some(signed) = query_value(url, "X-Amz-Date") else {
+            return Error("no X-Amz-Date")
+        }
+        if string.as_bytes(signed) != date {
+            return Error("signed at another time")
+        }
+        let Some(text) = query_value(url, "X-Amz-Expires") else {
+            return Error("no X-Amz-Expires")
+        }
+        let expires_s = std.int.parse_uint(text, 10) ?=> |_| "X-Amz-Expires is not a number"
+        let ends = from + expires_s * 1000
+        if ends > until {
+            return Error("a URL outlives its authority by \(ends - until) ms")
+        }
+        if expires_s < URL_MAX_S && ends + 1000 <= until {
+            return Error("a URL ends a whole second before its authority does")
+        }
     }
     let mut reads: List[iface.Scope] = list.new()
     let own: iface.Scope = OwnRef("main")
@@ -383,20 +520,21 @@ fn cas_verifies_reads_and_bounds_writes() -> Result[(), ()] {
     let policy = iface.BrokerPolicy(routes: list.new(), raw: list.new(), egress: list.new(),
         cas_read: take reads, cas_write: OwnRef("main"), cas_quota_bytes: 100, oidc: None)
     let put = "/cas/sha256/\(abc)"
-    if let CasWrite(_, _) = decide(policy, "PUT", put, Some(40), 60) {} else {
-        fail("refused an upload that exactly fills the quota")
+    if let CasWrite(_, _) = decide(policy, cas_bucket(), "PUT", put, Some(40), 60) {} else {
+        return Error("refused an upload that exactly fills the quota")
     }
-    if let Refuse(Quota) = decide(policy, "PUT", put, Some(41), 60) {} else {
-        fail("admitted an upload one byte over the quota")
+    if let Refuse(Quota) = decide(policy, cas_bucket(), "PUT", put, Some(41), 60) {} else {
+        return Error("admitted an upload one byte over the quota")
     }
-    if let Refuse(Quota) = decide(policy, "PUT", put, Some(18446744073709551615), 0) {} else {
-        if let Refuse(TooLarge) = decide(policy, "PUT", put, Some(18446744073709551615),
-            0) {} else {
-            fail("admitted an upload of 2^64 - 1 bytes")
+    if let Refuse(Quota) = decide(policy, cas_bucket(), "PUT", put, Some(18446744073709551615),
+        0) {} else {
+        if let Refuse(TooLarge) = decide(policy, cas_bucket(), "PUT", put, Some(
+            18446744073709551615), 0) {} else {
+            return Error("admitted an upload of 2^64 - 1 bytes")
         }
     }
-    if let Refuse(LengthRequired) = decide(policy, "PUT", put, None, 0) {} else {
-        fail("admitted an upload without Content-Length")
+    if let Refuse(LengthRequired) = decide(policy, cas_bucket(), "PUT", put, None, 0) {} else {
+        return Error("admitted an upload without Content-Length")
     }
     Ok(())
 }

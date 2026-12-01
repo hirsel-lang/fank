@@ -672,3 +672,69 @@ fn upload_streams_from_the_file(work: Dir, clock: Clock, tasks: Tasks, net: Net)
     }
     Ok(())
 }
+
+// ---- Redaction of long secrets --------------------------------------------------------------
+fn long_text(n: u64, seed: u64) -> Bytes {
+    let alphabet = string.as_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+    let mut b: Bytes = list.with_capacity(n)
+    let mut x = seed
+    for _ in 0u64 .. n {
+        x = int.wrapping_add(int.wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+        list.push(mut b, alphabet[(x >> 33) % 62])
+    }
+    b
+}
+
+// The runtime redactor takes secrets of at most `PIECE` bytes, so `hide` feeds a longer secret
+// in pieces. Oracle, by hand from TLS-5's line rule: a step that prints the whole secret, cut
+// into frames at an arbitrary byte, logs `[` ‖ the secret with each line written `***` ‖ `]`,
+// for a one-line secret of every length class around the cap and the window step (a token)
+// and a many-line secret over the cap (a PEM key). Catches a window step that leaves a gap, a
+// last window that stops short of the line's end, lines packed past the cap, and a refused
+// piece skipped.
+@test
+fn a_secret_over_the_cap_is_hidden_whole() -> Result[(), String] {
+    let mut pem: Bytes = list.new()
+    list.append(mut pem, string.as_bytes("-----BEGIN PRIVATE KEY-----\n"))
+    for k in 0u64 .. 160 {
+        list.append(mut pem, long_text(64, k + 1))
+        list.push(mut pem, b'\n')
+    }
+    list.append(mut pem, string.as_bytes("-----END PRIVATE KEY-----"))
+    let mut cases: List[(Bytes, Bytes)] = list.new()
+    for n in[4096u64, 4097u64, 6144u64, 6145u64, 8192u64, 10000u64] {
+        list.push(mut cases, (long_text(n, n), string.into_bytes("[***]")))
+    }
+    let mut lines = string.from("[")
+    for _ in 0u64 .. 161 {
+        string.push(mut lines, "***\n")
+    }
+    string.push(mut lines, "***]")
+    list.push(mut cases, (take pem, string.into_bytes(take lines)))
+    for (value, want) in cases {
+        let mut r: Option[secret.Redactor] = None
+        if !hide(mut r, value) {
+            return Error("the runtime refused a piece of a \(list.len(value))-byte secret")
+        }
+        let mut stream: Bytes = list.new()
+        list.push(mut stream, b'[')
+        list.append(mut stream, value)
+        list.push(mut stream, b']')
+        let cut = list.len(stream) / 3
+        let mut out: Bytes = list.new()
+        if !redacted(mut r, list.slice(stream, 0, cut), mut out) || !redacted(mut r, list.slice(
+            stream, cut, list.len(stream)), mut out) {
+            return Error("redact refused a frame")
+        }
+        let Some(take held) = replace(mut r, None) else {
+            return Error("no redactor")
+        }
+        let mut last = take held
+        list.reserve(mut out, list.len(out) + 24575)
+        let _ = secret.redact_finish(mut last, mut out)
+        if out != want {
+            return Error("a \(list.len(value))-byte secret logged as \(list.len(out)) bytes")
+        }
+    }
+    Ok(())
+}

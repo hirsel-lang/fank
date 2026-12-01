@@ -2,8 +2,8 @@
 //
 // This module is the broker's decision core: a pure function from a pack's `BrokerPolicy` and
 // one guest request to what the broker does with it, the upstream request it sends for an
-// injected route, the CONNECT address check, the content-addressed store's keys, and the
-// digest check every CAS read passes through. The serving entry verifies the pack token,
+// injected route and the redaction of what comes back, the CONNECT address check, and the
+// content-addressed store's keys and presigned URLs. The serving entry verifies the pack token,
 // looks the policy up in its `leases` subscription, and performs the decision.
 // ---- Decisions ------------------------------------------------------------------------------
 /// An injected route's upstream call: always to the route's own host, with the guest's
@@ -16,8 +16,9 @@ pub type Forward {
     inject: plan.Inject
 }
 
-/// Why a request is refused, as the `refused` field of the `403`/`4xx` JSON body.
-pub type Refusal = NoRoute | BadTarget | TooLarge | LengthRequired | Quota
+/// Why a request is refused, as the `refused` field of the JSON body.
+pub type Refusal = NoRoute | BadTarget | TooLarge | LengthRequired | Quota | Credential | Expired
+    | Unsigned
 
 pub type Decision = Tunnel(String, u16) | Inject(Forward) | CasRead(String) | CasWrite(String, u64)
     | Raw(String) | Oidc(String) | Refuse(Refusal)
@@ -35,6 +36,9 @@ pub fn status(r: Refusal) -> u16 {
         TooLarge => 413,
         LengthRequired => 411,
         Quota => 413,
+        Credential => 502,
+        Expired => 403,
+        Unsigned => 503,
     }
 }
 
@@ -45,6 +49,9 @@ pub fn refusal_name(r: Refusal) -> String {
         TooLarge => "too_large",
         LengthRequired => "length_required",
         Quota => "quota",
+        Credential => "credential",
+        Expired => "expired",
+        Unsigned => "unsigned",
     }
 }
 
@@ -81,13 +88,15 @@ fn same_method(a: plan.Method, b: plan.Method) -> bool {
     method_name(a) == method_name(b)
 }
 
-/// Decides one guest request. `length` is its `Content-Length`, `None` when chunked;
-/// `cas_used` is the bytes this pack has already stored.
-pub fn decide(p: iface.BrokerPolicy, verb: String, target: String, length: Option[u64],
-    cas_used: u64) -> Decision {
+/// Decides one guest request. `bucket` is the CAS bucket's host and port, which every pack may
+/// tunnel to so it can follow a presigned URL; `length` is the request's `Content-Length`,
+/// `None` when chunked; `cas_used` is the bytes this pack has already stored.
+pub fn decide(p: iface.BrokerPolicy, bucket: plan.Dest, verb: String, target: String,
+    length: Option[u64], cas_used: u64) -> Decision {
     if verb == "CONNECT" {
         return match connect_target(target) {
-            Some((host, port)) => if egress_allows(p.egress, host, port) {
+            Some((host, port)) => if egress_allows(p.egress, host, port) || bucket.port == port &&
+                plan.lowered(bucket.host) == host {
                 Tunnel(take host, port)
             } else {
                 Refuse(NoRoute)
@@ -292,7 +301,7 @@ pub fn connect_target(target: String) -> Option[(String, u16)] {
     if p == 0 {
         return None
     }
-    Some((lowered(host), p))
+    Some((plan.lowered(host), p))
 }
 
 /// An `egress` entry admits `host` when its port matches and its host is the same name, or is
@@ -302,7 +311,7 @@ pub fn egress_allows(egress: List[plan.Dest], host: String, port: u16) -> bool {
         if d.port != port {
             continue
         }
-        let pattern = lowered(d.host)
+        let pattern = plan.lowered(d.host)
         if let Some(suffix) = string.strip_prefix(pattern, "*.") {
             let dotted = ".\(suffix)"
             if string.ends_with(host, dotted) && string.byte_len(host) > string.byte_len(dotted) {
@@ -346,22 +355,15 @@ fn embedded(hi: u16, lo: u16) -> Ip {
     V4(int.narrow(hi >> 8), int.narrow(hi & 0xff), int.narrow(lo >> 8), int.narrow(lo & 0xff))
 }
 
-// ---- Upstream request -----------------------------------------------------------------------
+// ---- Upstream request and response ---------------------------------------------------------
 fn header_is(name: String, other: String) -> bool {
     string.eq_ignore_case(name, other)
-}
-
-/// s in full Unicode lowercase.
-fn lowered(s: String) -> String {
-    let mut out = string.new()
-    string.push_lower(mut out, s)
-    out
 }
 
 /// Inbound fields the broker never forwards: the guest's own credentials and proxy fields,
 /// hop-by-hop fields, and the field an injection writes.
 fn dropped(name: String, inject: plan.Inject) -> bool {
-    let field = lowered(name)
+    let field = plan.lowered(name)
     if string.starts_with(field, "proxy-") {
         return true
     }
@@ -377,12 +379,64 @@ fn dropped(name: String, inject: plan.Inject) -> bool {
     false
 }
 
-/// The upstream request of an injected route. `credential` is the slot's secret, unwrapped
-/// with `uses = "tls_send(<route host>)"`, so the runtime sends it on TLS to that host only.
-/// A `Basic(user)` secret is stored sealed as `base64(user ":" password)` by the set-secret
-/// handler, the only place that sees the plaintext. `SigV4` requests leave here unsigned; the
+/// The policy the broker unwraps a slot's secret with for an injected route to `host`: sent on
+/// TLS to that host only, and redacted from what comes back. The set-secret handler wraps every
+/// slot secret with a policy that holds both.
+pub fn credential_uses(host: String) -> String {
+    "tls_send(\(host)) redact"
+}
+
+/// The credential of one injected request: the value it attaches (none for `SigV4`, which signs
+/// and never sends its key), and the redactor over every spelling of what it sends.
+pub type Armed {
+    value: Option[Secret],
+    scrub: Option[secret.Redactor]
+}
+
+/// Readies the slot's secret, unwrapped with `credential_uses(f.host)`, for one request. A
+/// `Basic(user)` route sends `derive_base64(secret, "<user>:", "")`, RFC 7617's credentials,
+/// and redacts that and the bare password. Refused `Credential` when the secret cannot be
+/// attached or cannot be redacted: a Basic password over 2048 bytes, or a sent value over 4096
+/// bytes or with no line of 6 bytes, which the runtime's redactor refuses (TLS-5 "Redaction").
+/// An upstream that echoed such a value would pass it to the guest, so the broker does not send
+/// it.
+pub fn arm(f: Forward, credential: Secret) -> Result[Armed, Refusal] {
+    match f.inject {
+        Bearer => armed(secret.share(credential)),
+        Header(_) => armed(secret.share(credential)),
+        Basic(user) => {
+            let mut prefix: Bytes = list.new()
+            list.append(mut prefix, string.as_bytes(user))
+            list.push(mut prefix, b':')
+            let Ok(take child) = secret.derive_base64(credential, prefix, list.new(),
+                credential_uses(f.host)) else {
+                return Error(Credential)
+            }
+            let mut a = armed(take child)?
+            if let Some(take held) = replace(mut a.scrub, None) {
+                let mut r = take held
+                // A password with no 6-byte line has no needle of its own; its Base64 spelling
+                // inside the child is still hidden.
+                let _ = secret.redactor_add(mut r, credential)
+                a.scrub = Some(take r)
+            }
+            Ok(take a)
+        },
+        SigV4(_, _) => Ok(Armed(value: None, scrub: None)),
+    }
+}
+
+fn armed(take value: Secret) -> Result[Armed, Refusal] {
+    let Ok(take r) = secret.redactor(value) else {
+        return Error(Credential)
+    }
+    Ok(Armed(value: Some(take value), scrub: Some(take r)))
+}
+
+/// The upstream request of an injected route, carrying `a.value` as a `Protected` field. The
+/// runtime sends it on TLS to the route's host only. `SigV4` requests leave here unsigned; the
 /// entry signs them with `std.sigv4` over the sealed key.
-pub fn upstream(f: Forward, inbound: List[(String, Bytes)], credential: Secret,
+pub fn upstream(f: Forward, inbound: List[(String, Bytes)], a: Armed,
     take body: std.http_client.RequestBody) -> std.http_client.Request {
     let mut headers: List[std.http_client.Header] = list.new()
     for (name, value) in inbound {
@@ -394,17 +448,66 @@ pub fn upstream(f: Forward, inbound: List[(String, Bytes)], credential: Secret,
         list.push(mut headers, std.http_client.Header(name: string.from(name), value: Public(
             take v)))
     }
-    match f.inject {
-        Bearer => list.push(mut headers, std.http_client.Header(name: "Authorization",
-            value: Protected(string.into_bytes("Bearer "), secret.share(credential)))),
-        Basic(_) => list.push(mut headers, std.http_client.Header(name: "Authorization",
-            value: Protected(string.into_bytes("Basic "), secret.share(credential)))),
-        Header(field) => list.push(mut headers, std.http_client.Header(name: string.from(field),
-            value: Protected(list.new(), secret.share(credential)))),
-        SigV4(_, _) => {},
+    if let Some(value) = a.value {
+        let (name, prefix) = match f.inject {
+            Bearer => (string.from("Authorization"), string.into_bytes("Bearer ")),
+            Basic(_) => (string.from("Authorization"), string.into_bytes("Basic ")),
+            Header(field) => (string.from(field), list.new()),
+            SigV4(_, _) => fail("a SigV4 route attaches no value"),
+        }
+        list.push(mut headers, std.http_client.Header(name: take name, value: Protected(take prefix,
+            secret.share(value))))
     }
     std.http_client.Request(method: method_name(f.method), target: string.from(f.target),
         headers: take headers, body: take body)
+}
+
+/// Bytes the redactor holds back and releases at the end of a stream (TLS-5 "Redaction").
+pub const HOLD_BACK: u64 = 24575
+
+fn spare(mut out: Bytes, n: u64) {
+    if list.capacity(out) - list.len(out) < n {
+        list.reserve(mut out, list.len(out) + n)
+    }
+}
+
+/// Appends the next `chunk` of an injected route's response body to `out` with every spelling
+/// of the credential written `***`. The redactor holds back the last `HOLD_BACK` bytes until
+/// `scrub_end`, so a credential split across chunks is still found. An `Error` ends the
+/// response by resetting the connection: the guest sees a short body, never the credential.
+pub fn scrub(mut a: Armed, chunk: Bytes, mut out: Bytes) -> Result[(), KeyError] {
+    match replace(mut a.scrub, None) {
+        Some(take held) => {
+            let mut r = take held
+            spare(mut out, list.len(chunk))
+            let got = secret.redact(mut r, chunk, mut out)
+            a.scrub = Some(take r)
+            let _ = got?
+        },
+        None => list.append(mut out, chunk),
+    }
+    Ok(())
+}
+
+/// Ends the response body: appends what `scrub` still holds.
+pub fn scrub_end(mut a: Armed, mut out: Bytes) -> Result[(), KeyError] {
+    if let Some(take held) = replace(mut a.scrub, None) {
+        let mut r = take held
+        spare(mut out, HOLD_BACK)
+        let got = secret.redact_finish(mut r, mut out)
+        a.scrub = Some(take r)
+        let _ = got?
+    }
+    Ok(())
+}
+
+/// One whole value as its own stream: a response header field, or upstream text the broker
+/// writes to the attempt's diagnostics stream. Call it between bodies, not inside one.
+pub fn scrub_text(mut a: Armed, text: Bytes) -> Result[Bytes, KeyError] {
+    let mut out: Bytes = list.new()
+    scrub(mut a, text, mut out)?
+    scrub_end(mut a, mut out)?
+    Ok(take out)
 }
 
 // ---- Pack token -----------------------------------------------------------------------------
@@ -460,31 +563,53 @@ pub fn cas_key(repo: String, scope: iface.Scope, hex: String) -> String {
     }
 }
 
-/// Hashes a CAS body as it streams. A read sends every chunk through `cas_add` and ends the
-/// response only when `cas_ok` holds; otherwise it resets the connection, so the guest sees
-/// a short body, never a complete wrong one.
-pub type CasCheck {
-    want: String,
-    state: std.sha256.Sha256,
-    seen: u64
+/// The CAS bucket as the broker presigns for it. `origin` is `https://<host>[:port]`, a name
+/// that serves this bucket only (an account- or bucket-scoped endpoint), because every guest may
+/// tunnel to it; `dest` is that host and port for the CONNECT rule. `path` is the bucket's path
+/// on the origin, `""` when virtual-hosted. `access_key` and `token` belong to the SigV4 keys.
+pub type Bucket {
+    origin: String,
+    dest: plan.Dest,
+    path: String,
+    access_key: String,
+    token: String
 }
 
-pub fn cas_check(hex: String) -> CasCheck {
-    CasCheck(want: string.from(hex), state: std.sha256.start(), seen: 0)
-}
+/// The longest a presigned URL is valid for.
+pub const URL_MAX_S: u64 = 900
 
-pub fn cas_add(mut c: CasCheck, chunk: Bytes) {
-    std.sha256.add(mut c.state, chunk, 0, list.len(chunk))
-    c.seen += list.len(chunk)
-}
-
-pub fn cas_ok(c: CasCheck) -> bool {
-    let sum = std.sha256.finish(c.state)
-    let mut raw: Bytes = list.new()
-    for i in 0u64 .. 32 {
-        list.push(mut raw, sum[i])
+/// The presigned URL for the object at `key`, which the broker answers a CAS request with as a
+/// `307` (and `/blob` as a `302`) in place of relaying the bytes. Signed at `now_ms`, it is valid
+/// for at most `URL_MAX_S` and never past `until_ms`: the end of the pack's lease for a CAS
+/// route, the end of the session for `/blob`. So a URL never outlives the authority it was
+/// handed out under. Refused `Expired` with less than one second of it left, `Unsigned` when
+/// the keys cannot sign for `now_ms` (the day rolled over and the key cache has not).
+pub fn presigned(keys: std.sigv4.SigningKeys, b: Bucket, verb: std.sigv4.UrlMethod, key: String,
+    now_ms: u64, until_ms: u64) -> Result[String, Refusal] {
+    // X-Amz-Date is whole seconds, so the URL is valid from the second `now_ms` falls in.
+    let from_ms = now_ms / 1000 * 1000
+    if until_ms < from_ms + 1000 {
+        return Error(Expired)
     }
-    let mut got = string.new()
-    std.hex.encode(mut got, raw)
-    got == c.want
+    let left = (until_ms - from_ms) / 1000
+    let expires = if left < URL_MAX_S {
+        left
+    } else {
+        URL_MAX_S
+    }
+    let mut uri = string.from(b.path)
+    string.push(mut uri, "/")
+    string.push(mut uri, key)
+    let mut scratch: Bytes = list.with_capacity(4096)
+    let mut out: Bytes = list.with_capacity(4096)
+    let p = std.sigv4.Presign(method: verb, origin: string.from(b.origin), uri: take uri, query: "",
+        expires, token: string.from(b.token))
+    if let Error(_) = std.sigv4.presign(keys, now_ms, now_ms, b.access_key, p, mut scratch,
+        mut out) {
+        return Error(Unsigned)
+    }
+    let Ok(take url) = string.from_utf8(take out) else {
+        return Error(Unsigned)
+    }
+    Ok(take url)
 }

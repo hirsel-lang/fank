@@ -43,7 +43,7 @@ Each names the `/wholehog` option. All are reversible until M1 ships unless mark
 | D3 | The unit a VM serves is a **pack**: an ordered set of steps of one run with identical authority. A pack is the 3953 queue. | End state: 3953's claim, lease and fenced completion are used as built, and packing (needed to live inside 200 starts a day) is not a second mechanism. |
 | D4 | Logs live in a table keyed `(run, step, attempt, stream, offset)`, not in a `store.Log`. | A `store.Log` is one declared collection with one dense sequence. Attempts need independent offset spaces, key-span subscriptions and independent trims. One table gives all three and no second format. |
 | D5 | No compaction of finished logs into separate objects. The rows are the log for its whole retention. | One format, one reader. At the measured volume (§5.1) the bytes do not justify a second store. |
-| D6 | Secret redaction runs where the plaintext is: in the broker (responses on injected routes) and in the agent (`raw` secrets and its own token). The `Repo` Place runs only the format-pattern scrubber. | Follows from D1: a `Repo` Place holds no secret, so it cannot hold needles. PROSPECT's "authoritative controller pass" would need the secrets in every `Repo` Place. A compromised guest that holds a `raw` secret can leak it in any encoding; brokering (§4.5) is the fix, redaction is for accidents. |
+| D6 | Secret redaction runs where the secret is: in the broker (responses on injected routes, with the runtime's `secret.Redactor` over the sealed credential) and in the agent (`raw` secrets and its own token). The `Repo` Place runs only the format-pattern scrubber. | Follows from D1: a `Repo` Place holds no secret, so it cannot hold needles. PROSPECT's "authoritative controller pass" would need the secrets in every `Repo` Place. A compromised guest that holds a `raw` secret can leak it in any encoding; brokering (§4.5) is the fix, redaction is for accidents. |
 | D7 | `native` is not a v1 driver. `Driver = Boat(size) \| Firecracker(cpu, mem) \| Host(label)`. | A driver that runs Hirsel code with grants inside the controller is a second execution model. Releases use a `Trusted` step with brokered credentials. Add it only as a full design. |
 | D8 | Pipelines are one file, `.fank/pipeline.hirsel`. | `compiler.evaluate` takes the guest as source members over a verified closure (`compile-module-design/DESIGN.md`, Operations); fank passes exactly one. One file is also the smallest review surface for authority. |
 | D9 | Step-result cache keys are computed by the controller from git object ids, never by the guest. | A guest-computed key lets a guest poison the cache. A controller-computed key also lets a hit skip the VM, which is what the Boat budget needs. |
@@ -529,7 +529,7 @@ The **offer** is the only thing placed in a guest:
 
 The agent is a pure Hirsel static image run by the runtime-only launcher of Compiler 6236 (`5fa90e91`, on `origin/main`): `hirsel-run /opt/fank/agent.image`, with grants `Exec=/etc/fank/exec.policy step`, `Net` (Resolve; Connect 443 and Tls to the two origins in the offer; listen on `127.0.0.1:3128`), `Clock`, `Tasks`, `Random`, `Dir=/work`. It verifies both origins with ordinary WebPKI trust.
 
-The offer is the file `/work/.fank/offer.json`; the agent's log spools are `/work/.fank/spool-<stream>`. `agent/build.sh` writes the image and the policy. Profile `step` is the guest's own `/usr/bin/env` (pinned) with the one form `[Lit("-i"), Rest]` and cwd label `work` = `/work`, so a command runs as `env -i NAME=VALUE… argv…` and sees exactly the `StepSpec` environment. Each `raw` slot in `StepSpec.slots` is fetched once per attempt from `GET <broker>/raw/<name>` and passed as `<name>=<value>`; those values and the pack token are the agent's redaction needles (§5.4).
+The offer is the file `/work/.fank/offer.json`; the agent's log spools are `/work/.fank/spool-<stream>`. `agent/build.sh` writes the image and the policy. Profile `step` is the guest's own `/usr/bin/env` (pinned) with the one form `[Lit("-i"), Rest]` and cwd label `work` = `/work`, so a command runs as `env -i NAME=VALUE… argv…` and sees exactly the `StepSpec` environment. Each `raw` slot in `StepSpec.slots` is fetched once per attempt from `GET <broker>/raw/<name>` and passed as `<name>=<value>`; those values and the pack token are what the agent's redactor hides (§5.4).
 
 ### 4.2 Guest wire protocol
 
@@ -650,21 +650,23 @@ type BrokerPolicy { routes: List[(SlotName, Route)], raw: List[SlotName], egress
 
 | # | Request | Decision | Action |
 |---|---|---|---|
-| 1 | `CONNECT host:port` | `(host, port)` matches an `egress` entry (exact or `*.suffix`, which needs at least one label before the suffix); the name resolves to at least one address and **every** resolved address is `net.class` `Public` (an IPv4-mapped or NAT64 `64:ff9b::/96` address is classified by its embedded IPv4), so no loopback, link-local, private or metadata address; the broker's own `Connect` grant carries the `public` reach (NET-18) as well | Tunnel bytes. No credential, no inspection. |
-| 2 | any method `/slot/<name>/<path>` | Route exists; method in `methods`; path matches a `paths` prefix at a segment boundary (`/a/b` admits `/a/b` and `/a/b/c`, not `/a/bc`; a prefix ending in `/` admits everything below it); a path with a `.` or `..` segment, a backslash, or a percent-encoded `.`, `/` or `\` is refused first, so the upstream cannot read it as another path; body ≤ 1 GiB | Forward to `https://<route.host>/<path>`. Drop inbound `Authorization`, `Cookie`, `Proxy-*`. Attach the credential. Do not follow redirects; return them. Stream the response through the scrubber for that secret. |
-| 3 | `GET\|HEAD /cas/sha256/<hex>` | digest's scope in `cas_read` | Ranged read from the bucket. |
-| 4 | `PUT /cas/sha256/<hex>` (`Content-Length` required, ≤ 5 GiB) | within `cas_quota_bytes` | Stream to the bucket by multipart, hashing; `201`, or `200` if present, `422 digest_mismatch`, `413 quota`. |
+| 1 | `CONNECT host:port` | `(host, port)` matches an `egress` entry (exact or `*.suffix`, which needs at least one label before the suffix); or is the CAS bucket's own `host:port` (rows 3–4 hand out URLs on it); the name resolves to at least one address and **every** resolved address is `net.class` `Public` (an IPv4-mapped or NAT64 `64:ff9b::/96` address is classified by its embedded IPv4), so no loopback, link-local, private or metadata address; the broker's own `Connect` grant carries the `public` reach (NET-18) as well | Tunnel bytes. No credential, no inspection. |
+| 2 | any method `/slot/<name>/<path>` | Route exists; method in `methods`; path matches a `paths` prefix at a segment boundary (`/a/b` admits `/a/b` and `/a/b/c`, not `/a/bc`; a prefix ending in `/` admits everything below it); a path with a `.` or `..` segment, a backslash, or a percent-encoded `.`, `/` or `\` is refused first, so the upstream cannot read it as another path; body ≤ 1 GiB | Forward to `https://<route.host>/<path>`. Drop inbound `Authorization`, `Cookie`, `Proxy-*`. Attach the credential. Do not follow redirects; return them. Stream the response body, and each response header value and any upstream text written to diagnostics, through the runtime redactor for that credential (§5.4); a credential that cannot be redacted is not sent (`502 {"refused":"credential"}`), and a redactor error ends the response by reset, never with the credential. |
+| 3 | `GET\|HEAD /cas/sha256/<hex>` | digest's scope in `cas_read` | `307` to a presigned bucket `GET` (`std.sigv4.presign`, query-string SigV4). The reader verifies the digest; the agent does for every input. |
+| 4 | `PUT /cas/sha256/<hex>` (`Content-Length` required, ≤ 5 GiB) | within `cas_quota_bytes`, charged the declared length when the URL is handed out | `307` to a presigned bucket `PUT`. |
 | 5 | `GET /raw/<name>` | `name` in `raw` | Return the secret value. Only `Trusted` packs on `Firecracker` or `Host` (ruled, Sam 2026-12-01); a Boat pack's policy never has a `raw` entry. |
 | 6 | `POST /oidc/token` | `oidc` set (M3) | Ask `FleetDirectory` to mint a workload token for the audience. |
 
+**Presigned URLs.** A URL is signed at the request's time for at most `URL_MAX_S` (900 s) and never past the authority it was handed out under: the pack's lease (`leases.exp_ms`) for rows 3–4, the viewer's session for `/blob` (§6.1). Under 1 s of authority left is `403 {"refused":"expired"}`; a bucket that cannot sign is `503 {"refused":"unsigned"}`. A presigned `PUT` binds the method, key and expiry but not the length or digest (presigning signs no body), so a pack can put at most 5 GiB per URL under its own key until the URL expires, and the quota counts the declared length; readers verify digests, so a wrong body under a key is a failed read, never a wrong artifact. The bucket origin is account- or bucket-scoped so the CONNECT rule above admits it and nothing else on that host.
+
 Everything else is `403 {"refused":"no_route"}` and is logged to the attempt's diagnostics stream with the method, host and path, so a missing grant is visible in the run.
 
-**How injection is bound to its destination.** A stored secret is `secret.wrap`ped under a key-encryption key that is a host `Secret` on Enrolled Hosts. The broker `secret.unwrap`s it with `uses = "tls_send(<route.host>)"` and attaches it as a `Protected(prefix, secret)` header value **[main]** (`core/std/http_client.hirsel:1`, the mechanism `exchange_oidc` uses for the authorization code). The Hirsel runtime refuses to send a `Secret` narrowed to `tls_send(H)` on any connection but TLS to `H`. So "credentials only on allowed hosts" is enforced below the broker's own code; the broker's code adds the method and path rule.
+**How injection is bound to its destination.** A stored secret is `secret.wrap`ped under a key-encryption key that is a host `Secret` on Enrolled Hosts. The broker `secret.unwrap`s it with `uses = "tls_send(<route.host>) redact"` and attaches it as a `Protected(prefix, secret)` header value **[main]** (`core/std/http_client.hirsel:1`, the mechanism `exchange_oidc` uses for the authorization code). The Hirsel runtime refuses to send a `Secret` narrowed to `tls_send(H)` on any connection but TLS to `H`. So "credentials only on allowed hosts" is enforced below the broker's own code; the broker's code adds the method and path rule.
 
 | `Inject` | Attached as |
 |---|---|
 | `Bearer` | `Authorization: Bearer <secret>` |
-| `Basic(user)` | `Authorization: Basic <secret>`, where the set-secret handler (the only code that sees the plaintext) seals `base64(user ":" password)` as the stored value; Hirsel has no sealed Base64 derivation, and none is needed |
+| `Basic(user)` | `Authorization: Basic <derive_base64(secret, "<user>:", "")>`: the stored value is the password, and the runtime derives RFC 7617's `base64(user ":" password)` as a child `Secret` with the same `tls_send` and `redact` uses (TLS-5); the redactor holds the child and the password. A password over 2,048 bytes is refused `credential` |
 | `Header(name)` | `<name>: <secret>` |
 | `SigV4(region, service)` | `std.sigv4` header signing with the sealed key |
 
@@ -705,21 +707,20 @@ Built only if the measured p95 from byte written to byte on screen exceeds 3 s a
 
 ### 5.4 Redaction
 
-Package `hirsel.ai/redact`: a streaming multi-pattern replacer.
+Secrets are redacted by the runtime's `secret.Redactor` (Hirsel TLS-5 "Redaction"); fank keeps no needle code. A redactor is built from sealed secrets that permit `redact`, never from plaintext, so the broker redacts a credential it can only send.
 
-- **Algorithm.** An Aho-Corasick automaton built once per attempt. Its state carries across frames, so a needle split at any chunk boundary is matched. Output is held back only while the automaton is in a state that is a proper prefix of some needle, so the hold-back is bounded by the longest needle. Overlapping matches become one `***`.
-- **Needles.** Each secret value, split per line; a line shorter than 6 bytes is skipped. Each line goes in the encoder set GitHub Actions uses: raw, Base64 at three alignments (the digits made only of the line's bits, so a 6-byte line can give a 5-digit needle), JSON-escaped (`std.json`, without the quotes), URI-escaped (`std.uri` query part), XML-escaped (`& < > " '`), shell-quoted (POSIX `'\''`), and quote-trimmed (only if it is still 6 bytes or more). The minimum applies to the line, not to its encodings.
+- **Semantics** (TLS-5). Each secret is split into lines; a line shorter than 6 bytes is dropped. Each line gives the encoder set GitHub Actions uses: raw, quote-trimmed, Base64 at three alignments, JSON-, URI-, XML- and shell-escaped. Every byte inside an occurrence becomes part of one `***` per run of overlapping occurrences. The redactor holds back exactly the last 24,575 bytes, so a secret split at any chunk boundary is found and the hold-back reveals nothing about a needle's length.
+- **Limits.** A secret is at most 4,096 bytes with a line of at least 6 bytes; anything else is `Invalid`. Each secret is charged 1,740,800 bytes, plus 24,576 bytes once per redactor, so a broker request or agent attempt holding a credential pays about 1.77 MB. The agent feeds a longer `raw` secret in pieces with the same needles: its lines packed up to 4,096 bytes, and a longer line as 4,096-byte windows every 2,048 bytes, whose occurrences overlap into one `***`.
 - **Where** (D6):
 
 | Place | Needles | Covers |
 |---|---|---|
-| Broker, response path of every injected route | the injected credential | an upstream that echoes the credential back |
+| Broker, response path of every injected route | the credential as sent: the secret, or for `Basic` the derived `base64(user ":" password)` and the password | an upstream that echoes the credential back |
 | Agent, before the spool | every `raw` secret it fetched; its own token | accidents in `Trusted` steps |
 | `Repo` Place, in `append` | format patterns only (`redact.scrub`): `ghp_`, `ghs_`, `ghu_` with 36–255 body characters, `github_pat_` with 22–255, AWS access key ids (`AKIA`/`ASIA` + 16), PEM private-key headers with up to 8 KiB of body. The body is masked in place with `*` (its `-` bytes kept) and the prefix or header stays, so lengths and offsets do not change. The scrub runs over the stream's last `SCRUB_REACH` (8,320) committed bytes plus the new ones, and rewrites an earlier row a straddling token reaches | a known token shape from any source; needs no secret |
 
-- **Gap (Hirsel upstream, lane 10006).** The broker holds the injected credential only as a sealed `Secret`: no call returns its bytes (`secret.render` is the fixed `[secret]` marker), so `redact.needles` cannot be built from it in user space, and sealing the needles is no help because they are the plaintext in other encodings. The broker row needs a runtime primitive that builds the encoder-set automaton from a `Secret` inside the runtime and scrubs response frames with it (`secret.redactor(s) -> SealedRedactor`, fed and finished like `redact.Redactor`). Until it exists the broker's response path runs `redact.scrub` (format patterns) only.
 - **Stated limit.** A value a program transforms outside the encoder set, or interleaves with terminal escapes, is not caught. Brokering is the real protection.
-- **Laws** (harness `redact/laws.hirsel`, property cases; oracle = a naive search over the whole unsplit buffer): `split_equals_whole` (for any needle set, input and split into frames, output equals the oracle's); `no_early_release` (no byte is emitted while it can still be part of a match). Bugs caught: a secret straddling two chunks; a suffix of one needle that is a prefix of another. `every_base64_alignment_is_caught` (oracle: `std.base64` of the secret between 0–2 arbitrary bytes on each side, and the digits made only of secret bits, found by bit arithmetic): a Base64 needle trimmed or shifted wrongly.
+- **Laws.** The redactor's own laws are Hirsel's. fank's: `broker/laws.hirsel` `no_credential_off_route` (an upstream that echoes the credential, cut anywhere across two chunks, reaches the guest as `***`), and `agent/laws.hirsel` `a_secret_over_the_cap_is_hidden_whole` (oracle: TLS-5's line rule by hand).
 
 **Terminal bytes.** Rows hold raw bytes. The log view renders SGR colour to spans on the server and drops other escapes.
 
@@ -769,7 +770,7 @@ Pages are built on `hirsel.ai/html@1` and `hirsel.ai/datastar@2`; every live reg
 | | `/r/<host>/<owner>/<repo>[/…]` | `302` to `/place/<PlaceKey>/…` (slug → current epoch's `PlaceKey` from `repos.by_slug`); the readable slug URL is the one people share |
 | | `/repos/new`, `/settings/<repo id>/members`, `/settings/<repo id>/secrets`, `/settings/<repo id>/webhook` | Repository admin (§6.5) |
 | | `/login`, `/auth/google/callback`, `/logout`, `/boat/connect`, `/auth/boat/callback`, `/boat/disconnect` | Sessions (§6.5) and the Boat link (§4.3) |
-| | `/blob/<repo id>/<digest>` | Artifact download, streamed from the bucket |
+| | `/blob/<repo id>/<digest>` | Artifact download: `302` to a presigned bucket `GET` that ends with the viewer's session, at most 900 s (§4.5) |
 | | `POST /hooks/<repo id>` | §3.3 |
 | `Repo` | `/place/<PlaceKey>/` | Runs, newest first, each with state, trigger, duration and a duration sparkline of its pipeline |
 | | `…/runs/<n>` | Live DAG and waterfall (§6.2); cancel and rerun |
@@ -818,7 +819,9 @@ Percentiles are nearest-rank: the smallest value with at least p % of the values
 
 ### 6.4 Live streams
 
-Each live region is an `HttpRenderer` on a managed route **[main]** over a `query_as` view, sent as Datastar SSE patches. The first image is the whole region; later batches patch elements by stable id; `reset` repaints; `expired` ends the stream when the session does.
+Each live region is an `HttpRenderer` on a managed route **[main]** over a `query_as` view, sent as Datastar SSE patches. The first image is the whole region; later batches patch elements by stable id; `expired` ends the stream when the session does. After a reset the Runner sends the route's withdrawal event and closes; the page reconnects on any end of a stream and gets a fresh whole image.
+
+**Subscription budget.** `place.subscription_read_bytes` is 8 MiB (`ui/serve.hirsel` `SUBSCRIPTION_READ_BYTES`): the read set, CoverSet and last value one live view holds in the publisher, at or below `publisher_bytes / (reads_max + streams_max + 1)` = 160 MiB / 17. Measured on the dev fixture (44 runs): the 2,000-line log window holds under 4 KiB whatever the log's length (a reverse range and two fetches), a run under 4 KiB, the runs list under 3 KiB; the fleet and stats views hold about 2.9 KiB per run of history (122 and 127 KiB), so about 2,800 runs stay live before stats is refused. A view over the budget is refused with a typed `503 {"refused":"subscription_read_bytes","limit":L,"actual":N}` before headers, or by a reset after headers, whose reconnect then gets the 503. The page shows the region as "Too large to keep live" with both sizes and the setting's name, and does not retry it.
 
 | Region | Query (cover) | Patch |
 |---|---|---|
@@ -929,7 +932,6 @@ Not opened: a PKCS#1 key reader (converted once at provisioning); KVM, TAP or ne
 | Publish `html@1`; datastar cutover and publish | **M1-blocker** | Opus | Already queued; run as soon as 5133 lands. | — |
 | Tag and publish `hirsel-lang/archive` | **M1-blocker** | Opus | Release tag, publication, publish-subject request to Verification. | tar and zip for any program. |
 | TypeScript and Hirsel client at the `Spoke` cutover | **M2-Shell** | Opus | Network slices 1–3 of `room-grants-spec/DESIGN.md`. | Every Room user. |
-| `sigv4` query-string presigning | polish | Opus | Presigned GET and PUT next to `sigv4.authorize`; lets `/blob` redirect instead of streaming. | Any direct-to-bucket download. |
 | zstd streaming encoder | polish | Fable | Encoder with the `Step` shape 4134 gave the decoder. | Caches and archives. |
 
 New packages are built by fank lanes inside the fank workspace, not by Hirsel lanes: `hirsel.ai/fank_plan`, `hirsel.ai/boat`, `hirsel.ai/redact`, and (M2) a VT parser.
@@ -992,7 +994,7 @@ fank/
   kernel/directory/    pure Directory kernel: slots, quota windows, host capacity, catalog, members, fleet rollups
   evaluator/           compiler.evaluate, validate, authority, admit, diff
   logs/                offset-addressed log table: append, resume read, cap, retention (§5.1)
-  redact/              hirsel.ai/redact@1 (published): streaming multi-pattern replacer, encoder set
+  redact/              hirsel.ai/redact@1 (published): format-pattern log scrubber
   boat/                hirsel.ai/boat@1 (published): Fleet's harbour/boat_api lifted, plus the F1 fields
   gitread/             git smart-HTTP v2 fetch, pack parse, tree diff (D13)
   broker/              fank-broker (native entry)
@@ -1013,7 +1015,7 @@ Reusable packages:
 |---|---|---|---|
 | `hirsel.ai/fank_plan` | `fank/plan` | The pipeline SDK | every repository with a pipeline |
 | `hirsel.ai/boat` | `fank/boat` | Fleet's `harbour/boat_api` lifted: OAuth, create with idempotency, find by label, delete with confirmation, deletion operations, limits; plus the F1 fields | Fleet |
-| `hirsel.ai/redact` | `fank/redact` | Streaming multi-pattern replacer and the encoder set | any log pipeline |
+| `hirsel.ai/redact` | `fank/redact` | Format-pattern scrubber for known token shapes | any log pipeline |
 | `hirsel.ai/archive` | `hirsel-lang/archive` | exists; its release and publication are a Network lane | — |
 
 Publishing `fank_plan`, `boat` and `redact` under `hirsel.ai/` needs publish subjects for `hirsel-lang/fank` from Verification (§7.2).
@@ -1025,9 +1027,9 @@ Publishing `fank_plan`, `boat` and `redact` under `hirsel.ai/` needs publish sub
 | `laws/sim.hirsel` | the laws of §3.8 | fank |
 | `evaluator/laws.hirsel` | `admission_is_monotone` (adding an atom never turns `NeedsApproval` into `Admitted`, and a `Member` plan grown by one atom needs approval for that atom); `untrusted_ceiling` (no `Untrusted` admission contains an atom outside the ceiling, over generated plans; oracle: the plan's fields); `needs_form_a_dag` | fank |
 | `evaluator/refused.sh` over `evaluator/pipelines/` | `forge_cannot_reach_argv` (a pipeline that puts event text into an argv, by argument, concatenation, field read or codec round trip, is a compile diagnostic under the named rule; oracle: the type rule; one accepted control). Checked with `hirsel check` until `compiler.evaluate` is in the pin, then through it. | fank |
-| `redact/laws.hirsel` | §5.4 | fank |
 | `logs/laws.hirsel` | `log_is_exact_prefix` at the table level, over arbitrary resend, overlap and gap sequences (oracle: the model byte string) | fank |
-| `broker/laws.hirsel` | `no_credential_off_route` (over generated requests and policies, an upstream model receives the credential only when host, method and path match; oracle: the policy evaluated by a separate naive matcher); `connect_refuses_private` | fank |
+| `broker/laws.hirsel` | `no_credential_off_route` (over generated requests and policies, an upstream model receives the credential only when host, method and path match, and an echoed credential reaches the guest as `***` however the body is cut; oracle: the policy evaluated by a separate naive matcher, and the credential's spelling built by hand); `connect_refuses_private` (including the bucket's own `host:port`); `cas_urls_end_with_their_authority_and_quota_bounds_writes` (oracle: the URL's own `X-Amz-Date` and `X-Amz-Expires` against the lease end) | fank |
+| `agent/laws.hirsel` `a_secret_over_the_cap_is_hidden_whole` | §5.4 | fank |
 | `webhook/laws.hirsel` | `bad_signature_writes_nothing`; signature cases against GitHub's and Gitea's published HMAC examples | fank |
 | `gitread/laws.hirsel` | pack parse and tree diff against packs and diffs produced by `git` itself (recorded fixtures; oracle: `git diff-tree` output recorded beside them) | fank |
 | `boat/laws.hirsel` | request bodies and deletion receipts against the F1 captures | fank |

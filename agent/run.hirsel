@@ -68,7 +68,8 @@ type Driver {
     held: Option[Termination],
     dir: String,
     secrets: List[String],
-    redactor: redact.Redactor,
+    // None until the secrets arrive; output before then passes as written.
+    redactor: Option[secret.Redactor],
     off: bool
 }
 
@@ -97,7 +98,7 @@ pub fn main(args: Args, work: Dir, exec: Exec, net: Net, clock: Clock, tasks: Ta
     let m = new(offer.pack, SPOOL_BYTES)
     let mut d = Driver(m: take m, offer: take offer, caps: take caps, link: take link, inbox: inbox,
         spools: take spools, readers: list.new(), signals: None, held: None, dir: string.new(),
-        secrets: list.new(), redactor: redact.redactor(redact.automaton(list.new())), off: false)
+        secrets: list.new(), redactor: None, off: false)
     drive(mut d, rx)
     Ok(())
 }
@@ -186,7 +187,10 @@ fn inbound(mut d: Driver, take i: In) waits {
         Ev(take ev) => apply(mut d, take ev),
         Frame(r, take data) => {
             let mut out: Bytes = list.new()
-            redact.feed(mut d.redactor, data, mut out)
+            if !redacted(mut d.redactor, data, mut out) {
+                // A refused chunk is dropped, not spooled raw: the log shows a gap.
+                list.clear(mut out)
+            }
             spool_output(mut d, take out)
             d.readers[int.widen(r)].waiting = true
             grant(mut d)
@@ -203,14 +207,20 @@ fn inbound(mut d: Driver, take i: In) waits {
             match take r {
                 Ok(take secrets) => {
                     d.secrets = take secrets
-                    let mut set = redact.needles(d.secrets)
-                    let mut own: List[String] = list.new()
-                    list.push(mut own, clone(d.offer.token))
-                    for n in redact.needles(own) {
-                        list.push(mut set, clone(n))
+                    let mut set: Option[secret.Redactor] = None
+                    let mut ok = true
+                    for value in d.secrets {
+                        ok = ok && hide(mut set, string.as_bytes(value))
                     }
-                    d.redactor = redact.redactor(redact.automaton(set))
-                    apply(mut d, Prepared(Ok(())))
+                    ok = ok && hide(mut set, string.as_bytes(d.offer.token))
+                    d.redactor = take set
+                    // A secret the runtime cannot redact would reach the log in clear, so the
+                    // step does not start.
+                    apply(mut d, Prepared(if ok {
+                        Ok(())
+                    } else {
+                        Error("fank-agent: the runtime refused to redact a secret")
+                    }))
                 },
                 Error(take why) => apply(mut d, Prepared(Error(take why))),
             }
@@ -233,9 +243,116 @@ fn reaped(mut d: Driver) waits {
     d.signals = None
     d.readers = list.new()
     let mut out: Bytes = list.new()
-    redact.finish(mut d.redactor, mut out)
+    if let Some(take held) = replace(mut d.redactor, None) {
+        let mut r = take held
+        list.reserve(mut out, REDACT_HOLD)
+        if let Error(_) = secret.redact_finish(mut r, mut out) {
+            list.clear(mut out)
+        }
+        d.redactor = Some(take r)
+    }
     spool_output(mut d, take out)
     apply(mut d, Exited(t))
+}
+
+// ---- Redaction ------------------------------------------------------------------------------
+// The runtime's redactor (TLS-5 "Redaction") writes `***` over every spelling of a secret: raw,
+// quote-trimmed, Base64 at each alignment, JSON, URI, XML and shell. It holds back the last
+// `REDACT_HOLD` bytes read until `redact_finish`, so a secret split across frames is caught.
+const REDACT_HOLD: u64 = 24575
+
+/// The runtime takes a secret of at most this many bytes, and builds its needles line by line.
+const PIECE: u64 = 4096
+
+/// Lines shorter than this give no needle (TLS-5), so they are not sealed.
+const LINE_MIN: u64 = 6
+
+/// Adds `value` to `r`, sealed for `redact` only. A value over `PIECE` bytes goes in as pieces
+/// with the same needles: its lines packed up to `PIECE` bytes, and a line over `PIECE` as
+/// `PIECE`-byte windows every `PIECE / 2` bytes, whose occurrences inside an occurrence of the
+/// line overlap into one `***`. False when the runtime refused a piece.
+fn hide(mut r: Option[secret.Redactor], value: Bytes) -> bool {
+    let n = list.len(value)
+    let mut piece: Bytes = list.new()
+    let mut start: u64 = 0
+    while start < n {
+        let mut end = start
+        while end < n && value[end] != b'\n' && value[end] != b'\r' {
+            end += 1
+        }
+        let len = end - start
+        if len > PIECE {
+            let mut at = start
+            loop {
+                let mut w: Bytes = list.new()
+                list.append(mut w, list.slice(value, at, at + PIECE))
+                if !hide_piece(mut r, take w) {
+                    return false
+                }
+                if at + PIECE >= end {
+                    break
+                }
+                at = if end - at - PIECE > PIECE / 2 {
+                    at + PIECE / 2
+                } else {
+                    end - PIECE
+                }
+            }
+        } else if len >= LINE_MIN {
+            if list.len(piece) > 0 && list.len(piece) + 1 + len > PIECE {
+                if !hide_piece(mut r, take piece) {
+                    return false
+                }
+                piece = list.new()
+            }
+            if list.len(piece) > 0 {
+                list.push(mut piece, b'\n')
+            }
+            list.append(mut piece, list.slice(value, start, end))
+        }
+        start = end + 1
+    }
+    list.len(piece) == 0 || hide_piece(mut r, take piece)
+}
+
+fn hide_piece(mut r: Option[secret.Redactor], take piece: Bytes) -> bool {
+    let Ok(take sealed) = secret.seal(take piece, "redact") else {
+        return false
+    }
+    match replace(mut r, None) {
+        None => match secret.redactor(sealed) {
+            Ok(take made) => {
+                r = Some(take made)
+                true
+            },
+            Error(_) => false,
+        },
+        Some(take held) => {
+            let mut made = take held
+            let ok = match secret.redactor_add(mut made, sealed) {
+                Ok(_) => true,
+                Error(_) => false,
+            }
+            r = Some(take made)
+            ok
+        },
+    }
+}
+
+/// Appends `data` to `out` with every secret written `***`, or as is before any secret arrived.
+fn redacted(mut r: Option[secret.Redactor], data: Bytes, mut out: Bytes) -> bool {
+    let Some(take held) = replace(mut r, None) else {
+        list.append(mut out, data)
+        return true
+    }
+    let mut made = take held
+    list.reserve(mut out, list.len(data))
+    let ok = match secret.redact(mut made, data, mut out) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+    r = Some(take made)
+    ok
 }
 
 fn spool_output(mut d: Driver, take data: Bytes) waits {

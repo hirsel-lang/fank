@@ -7,5 +7,4 @@ pkg_v1.Package(
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
     ],
-    tests: Some(Tests(sources: [("laws.hirsel", "redact")], root_limit: None, grants: [], runs: [])),
 )

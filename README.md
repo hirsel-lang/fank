@@ -53,7 +53,7 @@ The full design is [docs/SPEC.md](docs/SPEC.md).
 | `kernel/directory/` | `hirsel.ai/fank/directory_kernel` | Pure Directory kernel and quota ledger |
 | `evaluator/` | `hirsel.ai/fank/evaluator` | Pipeline compile, validate, authority, admission |
 | `logs/` | `hirsel.ai/fank/logs` | Offset-addressed log table |
-| `redact/` | `hirsel.ai/redact` | Streaming secret redaction (published) |
+| `redact/` | `hirsel.ai/redact` | Format-pattern log scrubber (published) |
 | `boat/` | `hirsel.ai/boat` | boat.dev client (published) |
 | `gitread/` | `hirsel.ai/fank/gitread` | git smart-HTTP read and tree diff |
 | `broker/` | `hirsel.ai/fank/broker` | Egress secret broker |

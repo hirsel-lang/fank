@@ -1867,7 +1867,7 @@ pub fn member_set(mut tx: store.Tx, t: Tables, now_ms: u64, input: MemberSet) ->
     Refusal] {
     let _ = repo_row(tx, t, input.repo)?
     require(tx, t, input.repo, input.by, Admin)?
-    let email = lowered(input.email)
+    let email = plan.lowered(input.email)
     match store.fetch(tx, t.people, email) ?=> Store {
         Some(subject) => {
             let was_admin = match store.fetch(tx, t.members, (input.repo, clone(
@@ -1905,7 +1905,7 @@ pub type SignIn: codec + send {
 /// becomes a `members` row of the subject.
 pub fn signed_in(mut tx: store.Tx, t: Tables, now_ms: u64, input: SignIn) -> Result[List[Act],
     Refusal] {
-    let email = lowered(input.email)
+    let email = plan.lowered(input.email)
     store.put(mut tx, t.people, email, input.subject.id) ?=> Store
     let mut waiting: List[(u64, Pending)] = list.new()
     {
@@ -1928,18 +1928,11 @@ pub type AdminName: codec + send {
     email: String
 }
 
-/// s in full Unicode lowercase.
-fn lowered(s: String) -> String {
-    let mut out = string.new()
-    string.push_lower(mut out, s)
-    out
-}
-
 /// The operator names a fleet administrator from the Directory's own host. No caller is
 /// checked: this is how the first one comes to be.
 pub fn admin_seed(mut tx: store.Tx, t: Tables, now_ms: u64, input: AdminName) -> Result[(),
     Refusal] {
-    Ok(store.put(mut tx, t.admins, input.subject.id, AdminRow(email: lowered(input.email),
+    Ok(store.put(mut tx, t.admins, input.subject.id, AdminRow(email: plan.lowered(input.email),
         set_by: "operator", set_ms: now_ms)) ?=> Store)
 }
 
@@ -1953,7 +1946,7 @@ pub type AdminSet: codec + send {
 pub fn admin_set(mut tx: store.Tx, t: Tables, now_ms: u64, input: AdminSet) -> Result[(), Refusal] {
     require_admin(tx, t, input.by)?
     if input.on {
-        return Ok(store.put(mut tx, t.admins, input.who.subject.id, AdminRow(email: lowered(
+        return Ok(store.put(mut tx, t.admins, input.who.subject.id, AdminRow(email: plan.lowered(
             input.who.email), set_by: clone(input.by.id), set_ms: now_ms)) ?=> Store)
     }
     if is_admin(tx, t, input.who.subject)? {
