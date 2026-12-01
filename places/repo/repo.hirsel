@@ -718,8 +718,9 @@ pub fn planned(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Plann
 
 // ---- People (§3.3, §6.5) ----------------------------------------------------------------------
 
+/// `ref_name` is `None` for the repository's default ref.
 pub type Submit: codec + send {
-    ref_name: String,
+    ref_name: Option[String],
     sha: Option[String],
     nonce: Bytes
 }
@@ -737,9 +738,16 @@ pub fn submit(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Submit
         },
         None => None,
     }
+    let ref_name = match a.ref_name {
+        Some(text) => string.from(text),
+        None => match store.cell_fetch(tx, h.k.config) ?=> stored {
+            Some(cfg) => string.from(cfg.default_ref),
+            None => return Error(Unknown("config")),
+        },
+    }
     let key: iface.EventKey = Manual(clone(a.nonce))
     let ev = iface.ForgeEvent(key: clone(key), received_ms: now, body: Manual(iface.ManualBody(
-        by: take by, ref_name: plan.forge(string.from(a.ref_name)), sha: take sha)))
+        by: take by, ref_name: plan.forge(take ref_name), sha: take sha)))
     let fx = repo_kernel.ingest(mut tx, h.k, now, ev) ?=> fault
     settle(mut tx, h, take fx)?
     let ek = repo_kernel.event_key(key) ?=> fault
@@ -905,6 +913,40 @@ pub fn log(tx: store.Tx, h: Tables, caller: runner.Caller, take ask: LogAsk) -> 
     Ok(runner.Answer(value: LogPage(rows: take rows, ended: ended), covers: take covers))
 }
 
+pub type StepName: codec + send {
+    run: u64,
+    name: String
+}
+
+fn run_rows(h: Tables) -> store.Table[u64, repo_kernel.RunRow] {
+    clone(h.k.runs)
+}
+
+fn step_slots() -> Result[runner.Slots[Tables], runner.RegisterError] {
+    let mut s: runner.Slots[Tables] = runner.slots()
+    runner.slot(mut s, "runs", code.describe(run_rows))?
+    runner.slot(mut s, "steps", code.describe(step_rows))?
+    Ok(take s)
+}
+
+/// The current attempt of the step a run's plan names, for `fank logs <run> <step>`. `None` for
+/// a caller who may not read, a run with no plan yet, or a name the plan does not have.
+pub fn step(tx: store.Tx, h: Tables, caller: runner.Caller, take ask: StepName) -> Result[
+    runner.Answer[Option[iface.StepRef]], Capacity] {
+    let mut covers = runner.covers()
+    if !(reads(tx, h, caller) ?=> no_room) {
+        return Ok(runner.Answer(value: None, covers: take covers))
+    }
+    let found = match repo_kernel.step_named(tx, h.k, ask.run, ask.name) {
+        Ok(take at) => take at,
+        Error(_) => return Error(Capacity(requested: 1u64, available: 0u64)),
+    }
+    runner.cover(mut covers, "runs", h.k.runs, Included(ask.run), Included(ask.run)) ?=> no_room
+    runner.cover(mut covers, "steps", h.k.steps, Included((ask.run, 0u32)), Excluded((ask.run + 1u64,
+        0u32))) ?=> no_room
+    Ok(runner.Answer(value: take found, covers: take covers))
+}
+
 // ---- What a client names (§4.2, §6.5) ---------------------------------------------------------
 
 pub fn ready_view() -> runner.client.ViewEntry[Bytes, ()] {
@@ -921,6 +963,10 @@ pub fn control_view() -> runner.client.ViewEntry[(), repo_kernel.Control] {
 
 pub fn log_view() -> runner.client.ViewEntry[LogAsk, LogPage] {
     runner.client.query_as_entry(code.describe(log), result.unwrap(log_slots()))
+}
+
+pub fn step_view() -> runner.client.ViewEntry[StepName, Option[iface.StepRef]] {
+    runner.client.query_as_entry(code.describe(step), result.unwrap(step_slots()))
 }
 
 /// The Place's entry keys, as a client's Hello lists them.
@@ -1050,7 +1096,15 @@ pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.Registe
     runner.transact_recovered(mut r, code.describe(rerun_all), ENTRY_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(attach), ENTRY_BYTES, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(revoke), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(step), step_slots()?, WIDE_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(log), log_slots()?, WIDE_BYTES, runner.DEFAULT_STEPS)
+}
+
+/// What `FleetDirectory` seeds a `Repo` Place with at `places.ensure`: the repository it serves
+/// and the Ed25519 public key that verifies every token it admits.
+pub type Seed: codec + send {
+    repo: u64,
+    directory_key: Bytes
 }
 
 /// What the Place is started with: who signs its tokens, its own key, and where it listens.
@@ -1060,13 +1114,15 @@ pub type Start: send {
     repo: u64,
     evaluate: Evaluator,
     backing: runner.Backing,
+    selection: runner.Selection,
     listen: runner.Listen
 }
 
 pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: Net) ->
     runner.PlaceConfig[Grant, Tables, Grant] {
     let Start(directory_key: take directory_key, audience: take audience, repo: repo,
-        evaluate: evaluator, backing: take backing, listen: take listen) = take s
+        evaluate: evaluator, backing: take backing, selection: take selection,
+        listen: take listen) = take s
     let seed = Grant(directory_key: take directory_key, audience: take audience, repo: repo,
         clock: clock, evaluate: evaluator, attempt: None)
     let grants = runner.Grants(attempt: Some(runner.Mint(seed: grant_copy(seed, None),
@@ -1076,7 +1132,7 @@ pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: 
     let mut session = runner.wire_defaults(WIDE_BYTES, std.http_origin.native_origin())
     session.n_pool = 4194304u64
     runner.PlaceConfig(startup: None, backing: take backing, sizes: store.default_settings(),
-        selection: Current(0u64), place: code.describe(place), n_place: 16777216u64,
+        selection: take selection, place: code.describe(place), n_place: 16777216u64,
         on_migrate: None, schema: code.describe(schema), session: session, max_sessions: 64u64,
         proxies: list.new(), publisher_bytes: Some(1048576u64), listen: take listen, net: net,
         tasks: tasks, clock: clock, random: random, stop: runner.Stop(lag_ms: 0u64,

@@ -488,6 +488,30 @@ fn open_run_ids(tx: store.Tx, t: Tables) -> Result[List[u64], Refusal] {
     Ok(take out)
 }
 
+/// The current attempt of the step `name` of `run`, or `None` when the run has no plan yet or
+/// its plan names no such step. `fank logs <run> <step>` addresses a step this way (§6.5).
+pub fn step_named(tx: store.Tx, t: Tables, run: u64, name: String) -> Result[Option[
+    iface.StepRef], Refusal] {
+    let Some(r) = st(store.fetch(tx, t.runs, run))? else {
+        return Ok(None)
+    }
+    if let None = r.plan {
+        return Ok(None)
+    }
+    let c = need_frozen(tx, t, r)?
+    let mut at: u32 = 0
+    for s in c.steps {
+        if s.name == name {
+            return match st(store.fetch(tx, t.steps, (run, at)))? {
+                Some(row) => Ok(Some(iface.StepRef(run: run, step: at, attempt: row.attempt))),
+                None => Ok(None),
+            }
+        }
+        at += 1
+    }
+    Ok(None)
+}
+
 /// Every step on offer in an open run, with the pack generation that may claim it: `due` over
 /// every pack. The Place shell keeps one queue item for each (§3.5).
 pub fn offers(tx: store.Tx, t: Tables) -> Result[List[(iface.PackRef, iface.StepRef)], Refusal] {

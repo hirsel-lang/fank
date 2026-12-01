@@ -16,7 +16,6 @@ pub type AppendCall: codec + send {
 }
 
 pub type FinishCall: codec + send {
-    item: u64,
     step: iface.StepRef,
     fence: u32,
     exit: iface.Exit,
@@ -25,11 +24,11 @@ pub type FinishCall: codec + send {
     artifacts: List[iface.Artifact]
 }
 
-pub type Call: codec + send = Claim(within_ms: u64) | Start(item: u64, step: iface.StepRef) | Renew(
-    item: u64, step: iface.StepRef, fence: u32) | Append(AppendCall) | Finish(FinishCall) | Leave(
+pub type Call: codec + send = Claim(within_ms: u64) | Start(step: iface.StepRef) | Renew(
+    step: iface.StepRef, fence: u32) | Append(AppendCall) | Finish(FinishCall) | Leave(
     pack: iface.PackRef, reason: String)
 
-pub type ClaimReply: codec + send = Claimed(item: u64, step: iface.StepRef) | Empty
+pub type ClaimReply: codec + send = Claimed(step: iface.StepRef) | Empty
 
 pub type StartReply: codec + send = Spec(iface.StepSpec) | StartRefused(iface.Refused)
 
@@ -112,7 +111,6 @@ type Phase: key = Idle | Claiming | Starting | Restart | Preparing | Running(u32
     | Draining | Finishing | Abandoned(Pending) | Leaving | Off
 
 pub type Attempt {
-    item: u64,
     step: iface.StepRef,
     spec: iface.StepSpec,
     started_ms: u64,
@@ -136,7 +134,7 @@ pub type Machine {
     /// The one claim, start, finish or leave call in flight (0 when none) and when it was sent.
     call: u64,
     call_ms: u64,
-    claimed: Option[(u64, iface.StepRef)],
+    claimed: Option[iface.StepRef],
     attempt: Option[Attempt],
     lanes: List[Lane]
 }
@@ -320,21 +318,21 @@ fn replied(mut m: Machine, mut out: List[Action], id: u64, take r: Reply, now_ms
 
 fn main_reply(mut m: Machine, mut out: List[Action], take r: Reply, now_ms: u64) {
     match take r {
-        ClaimDone(Claimed(item, step)) => {
-            m.claimed = Some((item, step))
+        ClaimDone(Claimed(step)) => {
+            m.claimed = Some(step)
             m.phase = Starting
-            send(mut m, mut out, Start(item: item, step: step), now_ms)
+            send(mut m, mut out, Start(step: step), now_ms)
         },
         ClaimDone(Empty) => {
             m.phase = Idle
         },
         StartDone(Spec(take spec)) => {
-            let Some((item, step)) = m.claimed else {
+            let Some(step) = m.claimed else {
                 return
             }
             m.claimed = None
             m.lanes = fresh_lanes()
-            m.attempt = Some(Attempt(item: item, step: step, spec: take spec, started_ms: now_ms,
+            m.attempt = Some(Attempt(step: step, spec: take spec, started_ms: now_ms,
                 acked_ms: now_ms, renew_at: now_ms + RENEW_MS, renew_call: 0, renew_ms: 0,
                 exit: Code(0), artifacts: list.new(), stop: None, alive: false))
             m.phase = Preparing
@@ -679,9 +677,9 @@ fn poll(mut m: Machine, mut out: List[Action], now_ms: u64) {
             return
         },
         Restart => {
-            if let Some((item, step)) = m.claimed {
+            if let Some(step) = m.claimed {
                 m.phase = Starting
-                send(mut m, mut out, Start(item: item, step: step), now_ms)
+                send(mut m, mut out, Start(step: step), now_ms)
             } else {
                 m.phase = Idle
             }
@@ -729,7 +727,7 @@ fn timers(mut m: Machine, mut out: List[Action], now_ms: u64) {
     let phase = m.phase
     let mut timeout: Option[u64] = None
     let mut kill = false
-    let mut renew: Option[(u64, iface.StepRef, u32)] = None
+    let mut renew: Option[(iface.StepRef, u32)] = None
     if let Some(mut a) = m.attempt {
         if running(phase) && a.stop == None && now_ms >= a.started_ms + a.spec.timeout_ms {
             timeout = Some(a.spec.grace_ms)
@@ -741,7 +739,7 @@ fn timers(mut m: Machine, mut out: List[Action], now_ms: u64) {
             }
         }
         if a.renew_call == 0 && now_ms >= a.renew_at {
-            renew = Some((a.item, a.step, a.spec.fence))
+            renew = Some((a.step, a.spec.fence))
         }
     }
     if kill {
@@ -751,14 +749,14 @@ fn timers(mut m: Machine, mut out: List[Action], now_ms: u64) {
     if let Some(grace) = timeout {
         stop(mut m, mut out, TimedOut, grace, now_ms)
     }
-    if let Some((item, step, fence)) = renew {
+    if let Some((step, fence)) = renew {
         let id = fresh_id(mut m)
         if let Some(mut a) = m.attempt {
             a.renew_call = id
             a.renew_ms = now_ms
             a.renew_at = now_ms + RENEW_MS
         }
-        list.push(mut out, Send(id: id, call: Renew(item: item, step: step, fence: fence)))
+        list.push(mut out, Send(id: id, call: Renew(step: step, fence: fence)))
     }
 }
 
@@ -812,7 +810,7 @@ fn finish(mut m: Machine, mut out: List[Action], now_ms: u64) {
         for lane in m.lanes {
             list.push(mut ends, lane.written)
         }
-        c = Some(FinishCall(item: a.item, step: a.step, fence: a.spec.fence, exit: clone(a.exit),
+        c = Some(FinishCall(step: a.step, fence: a.spec.fence, exit: clone(a.exit),
             ends: take ends, artifacts: clone(a.artifacts)))
     }
     if let Some(take call) = c {

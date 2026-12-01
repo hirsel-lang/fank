@@ -126,7 +126,7 @@ Each names the `/wholehog` option. All are reversible until M1 ships unless mark
 
 ### 1.3 Cross-Place interface (the only one)
 
-Every call is made by `FleetDirectory` with a **fank token** (package `token/`): a JWS with header `{"typ":"fank-v1","alg":"EdDSA"}` over the codec bytes of `Token{audience, action: Directory | Pack | User | Cli, subject, expires_ms}`, signed with `FleetDirectory`'s Ed25519 key. Here the audience is the Place key and the action `Directory`. The `Repo` Place verifies it in its wire bind with the public key it received at creation. Caller issuer `4`, empty subject. fank signs its own token because `auth.mint_scoped` refuses a lifetime over 300 s and a pack token outlives its steps (§4.1); the issuer is not `1` because Runner keeps issuer 1 for its anonymous sessions and refuses a binding that returns it. The Place's own trigger runs are Caller issuer `0`.
+Every call is made by `FleetDirectory` with a **fank token** (package `token/`): a JWS with header `{"typ":"fank-v1","alg":"EdDSA"}` over the codec bytes of `Token{audience, action: Directory | Pack | User | Cli, subject, expires_ms}`, signed with `FleetDirectory`'s Ed25519 key. Here the audience is the `Repo` Place's application key `r-<repo id>.<epoch>` (the key `places.ensure` was called with, which the Place reads back from its `places.Seed`; `PlaceKey` is opaque to programs) and the action `Directory`. The `Repo` Place verifies it in its wire bind with the public key it received at creation. Caller issuer `4`, empty subject. fank signs its own token because `auth.mint_scoped` refuses a lifetime over 300 s and a pack token outlives its steps (§4.1); the issuer is not `1` because Runner keeps issuer 1 for its anonymous sessions and refuses a binding that returns it. The Place's own trigger runs are Caller issuer `0`.
 
 **Directory → Repo entries** (each `transact_recovered`, keyed as shown):
 
@@ -372,7 +372,7 @@ There are three trigger sources and one intake path.
 2. The body is parsed for the push shape (`ref`, `before`, `after`, `pusher`) or the pull-request shape (`action`, `number`, `pull_request.head.sha`, `.base.sha`, `.base.ref`, `.head.ref`, whether `head.repo` is the repository itself, `title`, author login), which github.com, Gitea and Forgejo share. Any other event is `204` and writes only the `deliveries` row.
 3. The operation body, `transact_recovered`, inserts `deliveries[(repo, id)]` and, for a push or pull-request event, writes the event to the `outbox` for `ingest`. It returns `202`. A redelivery with the same id to the same repository returns the committed reply and writes nothing; the same id sent to another repository is a different delivery.
 
-**`fank run`.** The CLI (§6.5) calls the `Repo` Place's `submit(ref, sha: Option[Sha], nonce)` over the wire with the user's session token. `submit` requires `members[caller] ≥ Write`, builds `ForgeEvent{key: Manual(nonce), body: Manual{by, ref, sha}}` and runs step 5 directly, inside its own transaction.
+**`fank run`.** The CLI (§6.5) calls the `Repo` Place's `submit(ref: Option[String], sha: Option[Sha], nonce)` over the wire; a `ref` of `None` is the repository's default ref (`config.default_ref`) with the user's session token. `submit` requires `members[caller] ≥ Write`, builds `ForgeEvent{key: Manual(nonce), body: Manual{by, ref, sha}}` and runs step 5 directly, inside its own transaction.
 
 **Schedule.** For each `crons` row, `FleetDirectory` keeps one `At(next_ms)` trigger. When it fires it advances `next_ms` and writes `forward(Tick(schedule, due_ms))` in the same transaction.
 
@@ -519,7 +519,7 @@ Crash and restart is a turn in every schedule of the `Repo` harness, so each `Re
 
 ### 4.1 Offer, token and agent start
 
-At `Waiting → Creating`, `FleetDirectory` mints the **pack token**: a fank token (§1.3), audience the `Repo` Place key, action `Pack`, subject `iface.pack_subject(PackRef{run, pack, gen})` (16 bytes: the run, then pack and generation, big-endian), expiry `now + 600 s + Σ timeout_s + 300 s`. It names one generation of one pack. It is single-use in effect: each step can be started once (§3.4 rule 2), and it dies when the slot leaves `Up` (the `leases` row is deleted, and every `Repo` entry answers `Stale`).
+At `Waiting → Creating`, `FleetDirectory` mints the **pack token**: a fank token (§1.3), audience the `Repo` Place's application key (§1.3), action `Pack`, subject `iface.pack_subject(PackRef{run, pack, gen})` (16 bytes: the run, then pack and generation, big-endian), expiry `now + 600 s + Σ timeout_s + 300 s`. It names one generation of one pack. It is single-use in effect: each step can be started once (§3.4 rule 2), and it dies when the slot leaves `Up` (the `leases` row is deleted, and every `Repo` entry answers `Stale`).
 
 The token is within reach of the step's processes (same OS user; an `Exec`-bearing entry must be unprivileged, EXEC-7). That is by design: **a pack token's authority equals the authority of the pack's steps**, which is why a pack never mixes policies (§3.6).
 
@@ -536,7 +536,9 @@ The offer is the file `/work/.fank/offer.json`; the agent's log spools are `/wor
 
 ### 4.2 Guest wire protocol
 
-Transport: one wire session (current subprotocol) to `<place>/hirsel` over TLS, opened by the agent, credential = the pack token in Hello. The bind returns Caller issuer `2`, subject the token's 16 bytes. No inbound port on the guest. Client: the generated Hirsel client.
+Transport: one wire session (current subprotocol) to `<place>/hirsel` over TLS, opened by the agent, credential = the pack token in Hello. The bind returns Caller issuer `2`, subject the token's 16 bytes. No inbound port on the guest. Client: `runner.client`, in the agent's `link` task (`agent/link.hirsel`), which carries the machine's calls in order, answers each as a `Reply`, reports a lost session as `Lost` and reports each new `control` row.
+
+As built at pin `8eb5e3b7`: `runner.client` dials plain TCP only, so the agent refuses an `https` place origin (`no TLS wire client`) and its session runs only to an `http` origin. TLS waits on a wire client route for it (Hirsel upstream).
 
 ```
 type StepRef { run: u64, step: u32, attempt: u32 }
@@ -547,11 +549,11 @@ type Refused = Stale | Gap(u64) | LogCap | Denied(String)
 
 | # | Call | Kind | Request → reply | Semantics |
 |---|---|---|---|---|
-| 1 | `claim` | 3953 claim on queue `(run, pack)` | `within_ms ≤ 25_000` → `Claimed(id, StepRef)` or `Empty` | Exactly one claimant per item. `Empty` → claim again while `control.open`. |
-| 2 | `start` | transact | `(id, StepRef)` → `StepSpec` or `Stale` | Commits `Offered → Started(lease+1)`, `renewed_ms = now`. `StepSpec{fence, commands, env, workdir, timeout_ms, grace_ms, flush_ms, chunk_max, log_cap, slots, egress, inputs, outputs, shell_allowed}`. Inputs leave only in this reply. |
-| 3 | `renew` | 3953 renew (addendum a) | `(id, StepRef, fence)` → `Continue`, `Cancel(grace_ms)` or `Stale` | Every 20 s. On `Stale`, or 70 s without a reply, the agent kills the step and stops sending. |
+| 1 | `claim` | 3953 claim on queue `(run, pack)` | `within_ms ≤ 25_000` → `Claimed(StepRef)` or `Empty` | Exactly one claimant per item. `Empty` → claim again while `control.open`. |
+| 2 | `start` | transact | `(StepRef)` → `StepSpec` or `Stale` | Commits `Offered → Started(lease+1)`, `renewed_ms = now`. `StepSpec{fence, commands, env, workdir, timeout_ms, grace_ms, flush_ms, chunk_max, log_cap, slots, egress, inputs, outputs, shell_allowed}`. Inputs leave only in this reply. |
+| 3 | `renew` | 3953 renew (addendum a) | `(StepRef, fence)` → `Continue`, `Cancel(grace_ms)` or `Stale` | Every 20 s. On `Stale`, or 70 s without a reply, the agent kills the step and stops sending. |
 | 4 | `append` | transact | `(StepRef, fence, stream: u8, offset: u64, bytes ≤ 131_072)` → `Ack(committed)`, `Gap(committed)`, `LogCap` or `Stale` | §5.1. Also renews. |
-| 5 | `finish` | 3953 complete | `(id, StepRef, fence, exit, ends: List[u64], artifacts: List[{name, digest, size}])` → `Done`, `Behind(stream, committed)` or `Stale` | `ends[s]` is how many bytes the agent wrote to stream `s`. Requires `committed[s] == ends[s]` for every stream; else `Behind(s, committed[s])`, and the agent resends that stream from `committed` and finishes again. Writes `Finished`, artifact rows, the cache row, dependents' readiness. |
+| 5 | `finish` | 3953 complete | `(StepRef, fence, exit, ends: List[u64], artifacts: List[{name, digest, size}])` → `Done`, `Behind(stream, committed)` or `Stale` | `ends[s]` is how many bytes the agent wrote to stream `s`. Requires `committed[s] == ends[s]` for every stream; else `Behind(s, committed[s])`, and the agent resends that stream from `committed` and finishes again. Writes `Finished`, artifact rows, the cache row, dependents' readiness. |
 | 6 | `leave` | transact | `(PackRef, reason)` → `()` | The agent has no more work. Emits `Release{pack}`. The reason is for the entry's log; the kernel transition takes only the `PackRef`. A pack that still had steps offered is lost (`AgentLeft`) and they are retried on a new generation. |
 | 7 | `control` | query subscription | `(PackRef)` → one row `{open: bool, cancel: Option[(step, grace_ms)], shell: Option[ShellGrant]}` | Commit-bound push of cancel, drain and shell grant. |
 
@@ -847,7 +849,7 @@ Each live region is an `HttpRenderer` on a managed route **[main]** over a `quer
 
 **Permission** comes only from fank's own rows. `FleetDirectory.members` maps `(repo, Subject)` to `Read | Write | Maintain | Admin`; a repository `Admin` edits it on `/settings/<repo id>/members` (by Google email; a grant to someone who has not signed in waits in `members.pending` and becomes a `members` row at that person's first sign-in). The fleet admin who adds a repository is its first `Admin`, and a repository's last `Admin` cannot be removed or lowered. Every change is pushed to the `Repo` Place with `member` (§1.3), and each `Repo` entry and page reads `members[caller]` in its own transaction (RUNNER-SPEC rule 13). Removing someone ends their streams at the commit that deletes the mirror row. Public repositories are readable anonymously (D10); every action needs a session. An anonymous reader is `Caller(issuer: 2, subject: "anonymous")`: a managed route with grants still binds a request with no credential, so the binding admits it as that caller and every page renders read-only.
 
-**CLI.** `fank login` opens `/login?cli=<loopback port>`; after sign-in `FleetDirectory` redirects to `http://127.0.0.1:<port>/` with a scoped token (action `cli`, 30 days), which the CLI stores in the user's config directory. `fank run <repo> [--ref R] [--sha S]` calls `submit` on the repository's Place (§3.3) and prints the run URL; `fank repo add|remove`, `fank members`, and `fank secret set` call the matching `FleetDirectory` entries; `fank logs <run> <step> [--from N]` follows the offset-addressed log.
+**CLI.** `fank login` opens `/login?cli=<loopback port>`; after sign-in `FleetDirectory` redirects to `http://127.0.0.1:<port>/` with a scoped token (action `cli`, 30 days), which the CLI stores in the user's config directory. `fank run <repo> [--ref R] [--sha S]` calls `submit` on the repository's Place (§3.3) and prints the run URL; `fank repo add|remove`, `fank members`, and `fank secret set` call the matching `FleetDirectory` entries; `fank logs <run> <step> [--from N]` follows the offset-addressed log: the `Repo` Place's `step` query answers the current attempt of the step the run's plan names, and the `log` query pages its rows from an offset (`cli/wire.hirsel`: `open`, `submit`, `locate`, `follow`).
 
 ### 6.6 Actions
 
@@ -997,6 +999,7 @@ fank/
   kernel/directory/    pure Directory kernel: slots, quota windows, host capacity, catalog, members, fleet rollups
   token/               fank tokens: mint with FleetDirectory's Ed25519 key, verify with its public half (§1.3)
   places/repo/         the Repo Place: wire bind, entries over the Repo kernel, 3953 queues, triggers (§1.3, §3.5, §4.2)
+  places/repo/serve/   the Repo Place program: a class child started from its `places.Seed` (§1.1)
   evaluator/           compiler.evaluate, validate, authority, admit, diff
   logs/                offset-addressed log table: append, resume read, cap, retention (§5.1)
   redact/              hirsel.ai/redact@1 (published): format-pattern log scrubber
@@ -1009,6 +1012,7 @@ fank/
   agent/               fank-agent (native entry, Exec), static image under the runtime-only launcher
   fcd/                 Rust crate: fank-fcd (own Cargo.toml; not a workspace member)
   laws/                sim.hirsel and the models
+  laws/wire/           laws over a loopback wire session: the Repo Place with the agent's link and the CLI as callers
   .github/workflows/laws.yml   bootstrap CI until fank runs itself (§8.5)
 ```
 

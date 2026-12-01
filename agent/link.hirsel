@@ -1,0 +1,268 @@
+// The agent's controller session (docs/SPEC.md §4.2): one wire session to the pack's `Repo`
+// Place, opened with the pack token. One task owns it. It carries the machine's calls in the
+// order the machine sent them and answers each as a `Reply` event, reports a lost session as
+// `Lost`, and reports each new `control` row.
+
+/// What the driver asks of the session: a call to carry, or to drop the session.
+pub type Order: send = Do(u64, Call) | Reset
+
+/// The session task and the channel its orders go in by. The task lives as long as this value:
+/// an abandoned task handle cancels its task (CONC-8).
+pub type Link {
+    orders: Sender[Order],
+    session: Task[()]
+}
+
+type Session {
+    c: runner.client.Client,
+    offers: runner.client.Serving[iface.StepRef, repo.Fault],
+    control: runner.client.Subscription[repo_kernel.Control],
+    /// The version of the last `control` image reported to the machine.
+    told: u64
+}
+
+type LinkJob: send {
+    address: Addr,
+    authority: Bytes,
+    pack: iface.PackRef,
+    token: String,
+    /// The Place's entry keys, as the session's Hello lists them.
+    keys: List[Bytes],
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    orders: Receiver[Order],
+    inbox: Sender[In]
+}
+
+const NO_PLACE: String = "fank-agent: the place URL is not an http origin"
+
+/// Room for the session task: the client's buffers and one log chunk in flight each way.
+const LINK_BYTES: u64 = 16_777_216
+
+const OPEN_MS: u64 = 10_000
+
+/// How long the task waits for an order before it reads what the Place pushed.
+const IDLE_NS: u64 = 1_000_000_000
+
+/// Starts the session task. The session itself opens at the first call, so a Place that is
+/// unreachable at boot is a lost call the machine retries, not a failed start.
+pub fn dial(o: Offer, net: Net, clock: Clock, random: Random, tasks: Tasks, take inbox: Sender[In]) ->
+    Result[Link, String] waits {
+    let site = broker_site(o.place) ?=> |_| NO_PLACE
+    if site.tls {
+        // `runner.client` dials plain TCP only at the pinned toolchain.
+        return Error("fank-agent: no TLS wire client: the place must be an http origin")
+    }
+    let ip = match std.net.parse_ip(site.host) {
+        Ok(ip) => ip,
+        Error(_) => {
+            let mut found: List[Ip] = list.with_capacity(16)
+            let until = At(clock, host.mono_ns(clock) + OPEN_MS * 1_000_000)
+            let n = host.resolve(net, site.host, mut found, until) ?=> |_| NO_PLACE
+            if n == 0 {
+                return Error(NO_PLACE)
+            }
+            found[0]
+        },
+    }
+    let (orders, rx): (Sender[Order], Receiver[Order]) = channel.new(64)
+    let mut authority: Bytes = list.new()
+    list.append(mut authority, string.as_bytes(site.authority))
+    let job = LinkJob(address: Addr(ip: ip, port: site.port), authority: take authority,
+        pack: iface.PackRef(run: o.pack.run, pack: o.pack.pack, gen: o.pack.gen),
+        token: string.from(o.token), keys: repo.entry_keys(), net: net, clock: clock, random: random, tasks: tasks,
+        orders: take rx, inbox: take inbox)
+    let session = task.spawn(tasks, bytes LINK_BYTES, take job, link_task)
+    Ok(Link(orders: take orders, session: take session))
+}
+
+fn link_task(take job: LinkJob) waits {
+    let mut session: Option[Session] = None
+    loop {
+        let until = At(job.clock, host.mono_ns(job.clock) + IDLE_NS)
+        let order = match channel.receive_until(job.orders, until) {
+            Ok(take o) => Some(take o),
+            Error(Empty) => None,
+            Error(Closed) => break,
+        }
+        let had = take session
+        session = serve_order(job, take had, take order)
+    }
+    if let Some(take s) = take session {
+        hang_up(take s)
+    }
+}
+
+fn hang_up(take s: Session) waits {
+    let Session(c: take c, ..) = take s
+    runner.client.close(take c)
+}
+
+fn is_call(order: Option[Order]) -> bool {
+    match order {
+        Some(Do(_, _)) => true,
+        _ => false,
+    }
+}
+
+/// One turn of the session task: carry the order, if any, then report what the Place pushed.
+/// The reply is the session to keep, or `None` once it is dropped or lost.
+fn serve_order(job: LinkJob, take session: Option[Session], take order: Option[Order]) -> Option[
+    Session] waits {
+    let mut held = match take session {
+        Some(take s) => take s,
+        None => {
+            if !is_call(order) {
+                return None
+            }
+            match open_session(job) {
+                Some(take s) => take s,
+                None => {
+                    let _ = channel.send(job.inbox, Ev(Lost))
+                    return None
+                },
+            }
+        },
+    }
+    let carried = match take order {
+        Some(Reset) => false,
+        Some(Do(id, take call)) => match carry(mut held, take call) {
+            Some(take reply) => {
+                let _ = channel.send(job.inbox, Ev(Reply(id: id, reply: take reply)))
+                true
+            },
+            None => {
+                let _ = channel.send(job.inbox, Ev(Lost))
+                false
+            },
+        },
+        None => true,
+    }
+    if !carried {
+        hang_up(take held)
+        return None
+    }
+    if !told(mut held, job.inbox) {
+        let _ = channel.send(job.inbox, Ev(Lost))
+        hang_up(take held)
+        return None
+    }
+    Some(take held)
+}
+
+fn open_session(job: LinkJob) -> Option[Session] waits {
+    let mut held: Bytes = list.new()
+    list.append(mut held, string.as_bytes(job.token))
+    let source: runner.credential.Credential = Provider(fn() -> Option[Bytes] {
+        Some(clone(held))
+    })
+    let Ok(take made) = runner.client.client_at(job.tasks, runner.client.worker_cost(
+        SocketWithProvider), job.net, job.clock, job.random, clone(job.keys), std.wsock.defaults(
+        std.http_origin.native_origin()), job.address, job.authority, take source, None,
+        OPEN_MS) else {
+        return None
+    }
+    let mut c = take made
+    let call_ms: u32 = int.narrow(CALL_MS)
+    let offers = match runner.client.serve(mut c, repo.ready_view(), runner.client.transact_entry(
+        code.describe(repo.claim)), repo.pack_queue(job.pack.run, job.pack.pack), call_ms,
+        OPEN_MS) {
+        Ok(take s) => take s,
+        Error(_) => {
+            runner.client.close(take c)
+            return None
+        },
+    }
+    let watch = match runner.client.subscribe(mut c, repo.control_view(), (), OPEN_MS) {
+        Ok(take s) => take s,
+        Error(_) => {
+            runner.client.close(take c)
+            return None
+        },
+    }
+    Some(Session(c: take c, offers: take offers, control: take watch, told: 0))
+}
+
+/// Reads what the Place pushed and reports the `control` row to the machine when it changed
+/// since the last one reported. False is a lost session.
+fn told(mut s: Session, inbox: Sender[In]) -> bool waits {
+    let seen = match runner.client.changed(mut s.c, s.control, s.told, 1u64) {
+        Ok(take seen) => take seen,
+        Error(Deadline(_)) => return true,
+        Error(_) => return false,
+    }
+    s.told = seen.version
+    let cancel: Option[CancelOrder] = match seen.value.cancel {
+        Some(order) => Some(CancelOrder(step: order.0, grace_ms: order.1)),
+        None => None,
+    }
+    let _ = channel.send(inbox, Ev(ControlRow(Control(open: seen.value.open, cancel: cancel))))
+    true
+}
+
+/// The committed answer to a guest transact entry, or `None` when the session gave none.
+fn asked[A: codec, R: codec](mut c: runner.client.Client, e: runner.client.Callee[A, Result[R,
+    repo.Fault]], take a: A) -> Option[R] waits {
+    let call_ms: u32 = int.narrow(CALL_MS)
+    match runner.client.call(mut c, e, take a, call_ms) {
+        Ok(runner.client.Replied(answer: Returned(Ok(take got)), ..)) => Some(take got),
+        _ => None,
+    }
+}
+
+/// Carries one call. `None` is a lost session: the machine sends the call again on a new one.
+fn carry(mut s: Session, take call: Call) -> Option[Reply] waits {
+    match take call {
+        Claim(within_ms) => match runner.client.claim(mut s.c, s.offers, within_ms) {
+            Ok(Some(take step)) => Some(ClaimDone(Claimed(step: take step))),
+            Ok(None) => Some(ClaimDone(Empty)),
+            Error(_) => None,
+        },
+        Start(step: take step) => {
+            let got = asked(mut s.c, runner.client.transact_entry(code.describe(repo.start)),
+                take step)?
+            Some(StartDone(match take got {
+                Ok(take spec) => Spec(take spec),
+                Error(take why) => StartRefused(take why),
+            }))
+        },
+        Renew(step: take step, fence: fence) => {
+            let got = asked(mut s.c, runner.client.transact_entry(code.describe(repo.renew)),
+                repo.Renew(at: take step, fence: fence))?
+            Some(RenewDone(match take got {
+                Ok(Continue) => Continue,
+                Ok(Cancel(grace_ms)) => Cancel(grace_ms: grace_ms),
+                Error(take why) => RenewRefused(take why),
+            }))
+        },
+        Append(take a) => {
+            let AppendCall(step: take step, fence: fence, stream: stream, offset: offset,
+                data: take data) = take a
+            let got = asked(mut s.c, runner.client.transact_entry(code.describe(repo.append)),
+                repo.Append(at: take step, fence: fence, stream: stream, offset: offset,
+                data: take data))?
+            Some(AppendDone(match take got {
+                Ok(committed) => Ack(committed: committed),
+                Error(take why) => AppendRefused(take why),
+            }))
+        },
+        Finish(take f) => {
+            let FinishCall(step: take step, fence: fence, exit: take exit, ends: take ends,
+                artifacts: take artifacts) = take f
+            let got = asked(mut s.c, runner.client.transact_entry(code.describe(repo.finish)),
+                repo.Finish(at: take step, fence: fence, exit: take exit, ends: take ends,
+                artifacts: take artifacts))?
+            Some(FinishDone(match take got {
+                Ok(Done) => Done,
+                Ok(Behind(stream, committed)) => Behind(stream: stream, committed: committed),
+                Error(take why) => FinishRefused(take why),
+            }))
+        },
+        Leave(..) => {
+            asked(mut s.c, runner.client.transact_entry(code.describe(repo.leave)), ())?
+            Some(Left)
+        },
+    }
+}

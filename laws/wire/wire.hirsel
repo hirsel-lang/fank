@@ -1,0 +1,179 @@
+// The harness of the wire laws: a `Repo` Place on a loopback listener, the key that stands for
+// `FleetDirectory`'s, and what the Directory side of the cross-Place interface does by hand (a
+// repository's settings, a member, the completion of each effect).
+
+// RFC 8032 §7.1 test 1: the PKCS#8 private key and its public key.
+pkg const SIGNING_KEY: String =
+    "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+pkg const VERIFY_KEY: String = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+
+// RFC 8032 §7.1 test 2: another signer, which the Place does not trust.
+pkg const OTHER_KEY: String =
+    "302e020100300506032b6570042204204ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+
+pkg const PLACE: String = "r-7.1"
+
+pkg const REPO: u64 = 7u64
+
+pkg fn unhex(text: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    assert(std.hex.decode(mut out, string.as_bytes(text)))
+    take out
+}
+
+pkg fn signer(random: Random, key: String) -> std.jwt.Signer {
+    std.jwt.signer(EdDsa, random, result.unwrap(secret.seal(unhex(key), "sign(ed25519)")))
+}
+
+pkg fn text_bytes(text: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(text))
+    take out
+}
+
+pkg fn mint(s: std.jwt.Signer, audience: String, take action: token.Action, take subject: Bytes,
+    expires_ms: u64) -> Bytes {
+    let text = option.unwrap(token.mint(s, token.Token(audience: string.from(audience),
+        action: take action, subject: take subject, expires_ms: expires_ms)))
+    text_bytes(text)
+}
+
+/// The harness's evaluator: the "source" is the encoded plan. The real one is `compiler.evaluate`.
+pkg fn decode_plan(source: Bytes, _event: plan.Event) -> Result[plan.Plan, String] {
+    match std.codec.decode((std.codec.of() : std.codec.Codec[plan.Plan]), source) {
+        Ok(take p) => Ok(take p),
+        Error(_) => Error("not a plan"),
+    }
+}
+
+pkg fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr,
+    take held: Option[Bytes]) -> Result[runner.client.Client, runner.client.CallError] waits {
+    let source: runner.credential.Credential = match take held {
+        Some(take held_token) => Provider(fn() -> Option[Bytes] {
+            Some(clone(held_token))
+        }),
+        None => Anonymous,
+    }
+    runner.client.client_at(tasks, runner.client.worker_cost(SocketWithProvider), net, clock,
+        random, repo.entry_keys(), std.wsock.defaults(std.http_origin.native_origin()), address,
+        b"127.0.0.1", take source, None, 5000u64)
+}
+
+pkg fn call[A: codec, R: codec](mut c: runner.client.Client, e: runner.client.Callee[A, Result[R,
+    repo.Fault]], take a: A) -> Result[R, String] waits {
+    match runner.client.call(mut c, e, take a, 5000u32) {
+        Ok(runner.client.Replied(answer: Returned(Ok(take got)), ..)) => Ok(take got),
+        Ok(runner.client.Replied(answer: Returned(Error(Denied(_))), ..)) => Error("denied"),
+        Ok(runner.client.Replied(answer: Returned(Error(_)), ..)) => Error("fault"),
+        Ok(_) => Error("no reply"),
+        Error(_) => Error("no session"),
+    }
+}
+
+/// Whether a caller holding `held` got `e` committed.
+pkg fn admitted[A: codec, R: codec](tasks: Tasks, net: Net, clock: Clock, random: Random,
+    address: Addr, take held: Bytes, e: runner.client.Callee[A, Result[R, repo.Fault]], take a: A)
+    -> bool waits {
+    let Ok(take opened) = dial(tasks, net, clock, random, address, Some(take held)) else {
+        return false
+    }
+    let mut session = take opened
+    let got = match call(mut session, e, take a) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+    runner.client.close(take session)
+    got
+}
+
+pkg fn main_plan() -> plan.Plan {
+    let mut p = plan.new()
+    let mut image: Bytes = list.new()
+    list.fill(mut image, 32, 1u8)
+    let mut hello = plan.step("hello", Firecracker(2, 2048), plan.Digest(sha256: take image), 600)
+    let mut words: List[String] = list.new()
+    list.push(mut words, string.from("echo"))
+    list.push(mut words, string.from("hello"))
+    plan.argv(mut hello, take words)
+    plan.add(mut p, take hello)
+    take p
+}
+
+pkg fn commit() -> plan.Sha {
+    option.unwrap(plan.sha("1111111111111111111111111111111111111111"))
+}
+
+/// Claims effects from the `directory` queue and completes each (`fetch` for a `Fetch`), until
+/// one for which `wanted` answers true has been completed. That effect is the reply.
+pkg fn drain(mut c: runner.client.Client, serving: runner.client.Serving[runner.triggers.Claimed[
+    iface.Effect], repo.Fault], fetch: iface.EffectResult, wanted: fn(iface.Effect) -> bool) -> Result[
+    iface.Effect, String] waits {
+    for _ in 0u64 .. 12u64 {
+        let Some(take held) = runner.client.claim(mut c, serving, 5000u64) ?=> |_| "claim failed"
+        else {
+            return Error("the effect never reached the directory queue")
+        }
+        let (run, result): (u64, iface.EffectResult) = match held.arg {
+            Fetch(req) => (req.run, clone(fetch)),
+            Demand(_) => (0u64, Accepted),
+            Release(_, _) => (0u64, Releasing),
+            Narrow(_, _) => (0u64, Narrowed),
+            _ => (0u64, Done),
+        }
+        call(mut c, runner.client.transact_entry(code.describe(repo.effect_done)), repo.EffectDone(
+            id: held.id, fence: held.fence, run: run, result: take result))?
+        if wanted(held.arg) {
+            return Ok(clone(held.arg))
+        }
+    }
+    Error("the effect never reached the directory queue")
+}
+
+pkg fn is_fetch(e: iface.Effect) -> bool {
+    match e {
+        Fetch(_) => true,
+        _ => false,
+    }
+}
+
+pkg fn is_demand(e: iface.Effect) -> bool {
+    match e {
+        Demand(_) => true,
+        _ => false,
+    }
+}
+
+pkg fn is_release(e: iface.Effect) -> bool {
+    match e {
+        Release(_, Finished) => true,
+        _ => false,
+    }
+}
+
+/// The compact token text, as an offer or the CLI's stored login carries it.
+pkg fn mint_text(s: std.jwt.Signer, audience: String, take action: token.Action, take subject: Bytes,
+    expires_ms: u64) -> String {
+    option.unwrap(token.mint(s, token.Token(audience: string.from(audience), action: take action,
+        subject: take subject, expires_ms: expires_ms)))
+}
+
+/// Sends one call through the agent's link and waits for its reply. Every `control` row the
+/// link reports on the way is kept in `rows`.
+pkg fn order(link: agent.Link, events: Receiver[agent.In], clock: Clock, id: u64,
+    take ask: agent.Call, mut rows: List[agent.Control]) -> Result[agent.Reply, String] waits {
+    let _ = channel.send(link.orders, Do(id, take ask))
+    let until = At(clock, host.mono_ns(clock) + 10_000_000_000)
+    loop {
+        match channel.receive_until(events, until) {
+            Ok(Ev(Reply(id: got, reply: take reply))) => if got == id {
+                return Ok(take reply)
+            },
+            Ok(Ev(ControlRow(take row))) => list.push(mut rows, take row),
+            Ok(Ev(Lost)) => return Error("the agent's session was lost"),
+            Ok(_) => {},
+            Error(Empty) => return Error("the agent's call \(id) was not answered in time"),
+            Error(Closed) => return Error("the agent's link ended before it answered call \(id)"),
+        }
+    }
+}

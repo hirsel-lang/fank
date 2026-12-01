@@ -1,0 +1,102 @@
+// The CLI's wire session to a `Repo` Place (docs/SPEC.md §3.3, §6.5): `submit` for `fank run`,
+// and the offset-addressed log rows for `fank logs`.
+
+const OPEN_MS: u64 = 10_000
+
+const CALL_MS: u32 = 30_000
+
+/// How long one wait for new log rows lasts before `follow` looks at its sink again.
+const TAIL_MS: u64 = 15_000
+
+/// A session as the bearer of `token`, the CLI token `fank login` stored.
+pub fn open(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr, authority: Bytes,
+    token: String) -> Result[runner.client.Client, String] waits {
+    let mut held: Bytes = list.new()
+    list.append(mut held, string.as_bytes(token))
+    let source: runner.credential.Credential = Provider(fn() -> Option[Bytes] {
+        Some(clone(held))
+    })
+    match runner.client.client_at(tasks, runner.client.worker_cost(SocketWithProvider), net, clock,
+        random, repo.entry_keys(), std.wsock.defaults(std.http_origin.native_origin()), address,
+        authority, take source, None, OPEN_MS) {
+        Ok(take c) => Ok(take c),
+        Error(_) => Error("fank: cannot reach the repository's Place"),
+    }
+}
+
+/// `fank run`: submits the manual event `nonce` names and answers its run. The same nonce
+/// answers the same run, so a submit whose reply was lost is sent again as it was.
+pub fn submit(mut c: runner.client.Client, args: RunArgs, take nonce: Bytes) -> Result[u64,
+    String] waits {
+    let ref_name = match args.ref_name {
+        Some(r) => Some(string.from(r)),
+        None => None,
+    }
+    let sha = match args.sha {
+        Some(s) => Some(string.from(s)),
+        None => None,
+    }
+    let ask = repo.Submit(ref_name: take ref_name, sha: take sha, nonce: take nonce)
+    match runner.client.call(mut c, runner.client.transact_entry(code.describe(repo.submit)),
+        take ask, CALL_MS) {
+        Ok(runner.client.Replied(answer: Returned(Ok(Some(run))), ..)) => Ok(run),
+        Ok(runner.client.Replied(answer: Returned(Ok(None)), ..)) => Error(
+            "fank: the event started no run"),
+        Ok(runner.client.Replied(answer: Returned(Error(Denied(why))), ..)) => Error(
+            "fank: not allowed: \(why)"),
+        Ok(runner.client.Replied(answer: Returned(Error(Invalid(what))), ..)) => Error(
+            "fank: the Place refused \(what)"),
+        _ => Error("fank: the Place did not answer"),
+    }
+}
+
+/// The current attempt of the step `name` of `run`, or `None` when the run has no such step.
+pub fn locate(mut c: runner.client.Client, tasks: Tasks, run: u64, name: String) -> Result[Option[
+    iface.StepRef], String] waits {
+    match runner.client.fence(mut c, repo.step_view(), repo.StepName(run: run,
+        name: string.from(name)), tasks, OPEN_MS) {
+        Ok(image) => Ok(clone(image.value)),
+        Error(_) => Error("fank: the Place did not answer"),
+    }
+}
+
+/// `fank logs`: hands `sink` every row of one stream from byte `from` on, in order, until the
+/// attempt has ended and its last row was handed over, or `sink` answers false. The reply is the
+/// offset after the last row handed over, which is where a later follow resumes.
+pub fn follow(mut c: runner.client.Client, at: iface.StepRef, stream: u8, from: u64,
+    sink: scoped fn(logs.Row) -> bool waits) -> Result[u64, String] waits {
+    let mut next = from
+    loop {
+        let sub = runner.client.subscribe(mut c, repo.log_view(), repo.LogAsk(at: clone(at),
+            stream: stream, from: next), OPEN_MS) ?=> |_| "fank: the Place did not answer"
+        // The subscription's first image is already applied when `subscribe` answers, so the
+        // first wait is for version 0 and each later one for a change past the image just read.
+        let mut after: u64 = 0
+        let mut moved = false
+        // One page of rows starts at `next`. A page that is not the last moves the window.
+        while !moved {
+            let seen = match runner.client.changed(mut c, sub, after, TAIL_MS) {
+                Ok(take image) => take image,
+                Error(Deadline(_)) => continue,
+                Error(_) => return Error("fank: the session ended"),
+            }
+            after = seen.version
+            for row in seen.value.rows {
+                if row.offset + list.len(row.data) <= next {
+                    continue
+                }
+                next = row.offset + list.len(row.data)
+                moved = true
+                if !sink(clone(row)) {
+                    runner.client.unsubscribe(mut c, sub)
+                    return Ok(next)
+                }
+            }
+            if !moved && seen.value.ended {
+                runner.client.unsubscribe(mut c, sub)
+                return Ok(next)
+            }
+        }
+        runner.client.unsubscribe(mut c, sub)
+    }
+}

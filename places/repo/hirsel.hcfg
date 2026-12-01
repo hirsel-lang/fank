@@ -15,5 +15,4 @@ pkg_v1.Package(
         ("token", Path(package: "hirsel.ai/fank/token", major: 1, path: "../../token", authority: [Random, Secret])),
         ("repo_kernel", Path(package: "hirsel.ai/fank/repo_kernel", major: 1, path: "../../kernel/repo", authority: [])),
     ],
-    tests: Some(Tests(sources: [("laws.hirsel", "repo")], root_limit: Some(4294967296), grants: [Clock, Random, Tasks, Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)), Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))], runs: [])),
 )

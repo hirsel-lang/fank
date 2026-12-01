@@ -32,5 +32,5 @@ cd "$out"
     --dir /work \
     --grant "Exec=exec.policy step" \
     --grant "Net=Resolve $origins;Connect 0.0.0.0/0 443-443 public;Connect 2000::/3 443-443 public;Tls $origins 443-443 System" \
-    --grant Clock --grant Tasks \
+    --grant Clock --grant Tasks --grant Random \
     -o "$out/agent.image"

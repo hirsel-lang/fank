@@ -1,0 +1,23 @@
+// Laws that cross packages over a loopback wire session: a `Repo` Place with the agent's link
+// and the CLI as its callers (SPEC §8.2).
+pkg_v1.Package(
+    name: "hirsel.ai/fank/wire_laws",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    charge: ChargeV1,
+    sources: [("wire.hirsel", "wire")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../../iface", authority: [])),
+        ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../../plan", authority: [])),
+        ("logs", Path(package: "hirsel.ai/fank/logs", major: 1, path: "../../logs", authority: [])),
+        ("token", Path(package: "hirsel.ai/fank/token", major: 1, path: "../../token", authority: [Random, Secret])),
+        ("repo_kernel", Path(package: "hirsel.ai/fank/repo_kernel", major: 1, path: "../../kernel/repo", authority: [])),
+        ("repo", Path(package: "hirsel.ai/fank/repo", major: 1, path: "../../places/repo", authority: [Clock, Dir, Random, Secret, Tasks])),
+        ("agent", Path(package: "hirsel.ai/fank/agent", major: 1, path: "../../agent", authority: [Clock, Dir, Exec, Net, Random, Secret, Tasks])),
+        ("cli", Path(package: "hirsel.ai/fank/cli", major: 1, path: "../../cli", authority: [Clock, Dir, Net, Random, Tasks])),
+    ],
+    tests: Some(Tests(sources: [("laws.hirsel", "wire")], root_limit: Some(4294967296), grants: [Clock, Random, Tasks, Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)), Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))], runs: [])),
+)

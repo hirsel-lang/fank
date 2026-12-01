@@ -1,6 +1,6 @@
 // fank CLI: login, run, logs, repo, members, secret (SPEC §6.5). This module holds the argument
-// grammar and the URLs the commands print and follow. The wire calls to the `Repo` Place's
-// `submit` and log rows go here once that Place's package exists.
+// grammar and the URLs the commands print and follow. `wire.hirsel` holds the wire calls to
+// the `Repo` Place: `submit`, the step lookup and the log rows.
 pub type Command = Run(RunArgs) | Logs(LogArgs)
 
 pub type RunArgs {

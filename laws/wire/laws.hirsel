@@ -1,0 +1,211 @@
+// Laws of the wire between a `Repo` Place and its callers (docs/SPEC.md §1.3, §3.5, §4.2, §6.5),
+// over a loopback session. The kernel's own behaviour is `laws/`. These catch what only the
+// shells can get wrong: who a token binds as, an effect or an offer that never reaches its
+// queue, a guest call that reaches a pack it was not minted for, and an agent or CLI call that
+// names the wrong entry or loses its reply.
+
+// Bug law: a run crosses the wire once, and only for the callers its tokens name.
+//   - `fank run` by a maintainer (the CLI's `submit`) starts a run; the same nonce again answers
+//     the same run; an anonymous caller and a token signed by another key start none.
+//   - The run's `Fetch`, its pack's `Demand` and, at the end, its `Release(Finished)` each reach
+//     the `directory` queue, in that order.
+//   - The agent's link is handed the plan's one step and its argv (`echo hello`, as written in
+//     `main_plan`), is told the pack's `control` row, and has its renew, append and finish
+//     answered. A guest holding a token for the next generation of the same pack is handed
+//     nothing and its `start` is answered `Stale`.
+//   - `fank logs` (the CLI's `locate` and `follow`) finds the step by its name and reads back
+//     the bytes the agent appended, ending where they end. Once finished, the step is not
+//     handed out again.
+// Wrong shells it catches: a binding that trusts the token's own action without its signature
+// or audience, a transition whose effects or offers are not written with its commit, a claim
+// keyed by queue alone, a finish that leaves its item claimable, a link that maps a call to
+// another entry or never reports the `control` row, and a follow that repeats or skips rows.
+@test
+fn run_crosses_the_wire_once(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(),
+    String] waits {
+    let started = repo.Start(directory_key: unhex(VERIFY_KEY), audience: string.from(PLACE),
+        repo: REPO, evaluate: decode_plan, backing: runner.memory_backing(), selection: Current(
+        0u64), listen: Tcp(std.net.localhost(0u16)))
+    let running = match runner.fixture.start(repo.settings(take started, clock, random, tasks,
+        net), 5000u64) {
+        Ok(take f) => take f,
+        Error(Start(problem)) => return Error(runner.start_text(problem)),
+        Error(_) => return Error("the Place did not start in time"),
+    }
+    let address = option.unwrap(runner.fixture.status(running).addr)
+    let ours = signer(random, SIGNING_KEY)
+    let theirs = signer(random, OTHER_KEY)
+    let until = host.wall_ms(clock) + 600000u64
+    let ada = text_bytes("google:ada")
+
+    let mut fleet = dial(tasks, net, clock, random, address, Some(mint(ours, PLACE,
+        Directory, list.new(), until))) ?=> |_| "FleetDirectory could not connect"
+    let mut trusted: List[String] = list.new()
+    list.push(mut trusted, string.from("refs/heads/main"))
+    let mut closure: Bytes = list.new()
+    list.fill(mut closure, 32, 2u8)
+    call(mut fleet, runner.client.transact_entry(code.describe(repo.configure)), repo.Setup(
+        config: repo_kernel.Config(trusted_refs: take trusted, default_ref: string.from(
+        "refs/heads/main"), closure: plan.Digest(sha256: take closure)), public: false))?
+    call(mut fleet, runner.client.transact_entry(code.describe(repo.member)), repo.Member(
+        who: iface.Subject(id: string.from("google:ada")), email: string.from("ada@example.com"),
+        grant: Some(Maintain), version: 1u64))?
+
+    let go = repo.Submit(ref_name: None, sha: None, nonce: text_bytes("n1"))
+    let submit_entry: runner.client.Callee[repo.Submit, Result[Option[u64], repo.Fault]] =
+        runner.client.transact_entry(code.describe(repo.submit))
+    // Callers that must start nothing.
+    let mut nobody = dial(tasks, net, clock, random, address, None) ?=> |_|
+        "an anonymous reader could not connect"
+    match call(mut nobody, submit_entry, clone(go)) {
+        Error("denied") => {},
+        _ => return Error("an anonymous caller started a run"),
+    }
+    runner.client.close(take nobody)
+    if admitted(tasks, net, clock, random, address, mint(theirs, PLACE, Cli, clone(ada), until),
+        submit_entry, clone(go)) {
+        return Error("a token signed by another key started a run")
+    }
+    if admitted(tasks, net, clock, random, address, mint(ours, "r-8.1", Directory, list.new(),
+        until), runner.client.transact_entry(code.describe(repo.member)), repo.Member(
+        who: iface.Subject(id: string.from("google:eve")), email: string.from("eve@example.com"),
+        grant: Some(Admin), version: 1u64)) {
+        return Error("a Directory token for another Place was admitted")
+    }
+
+    // `fank run`, with no `--ref`: the repository's default ref.
+    let mut person = cli.open(tasks, net, clock, random, address, b"127.0.0.1", mint_text(ours,
+        "", Cli, clone(ada), until))?
+    let asked = cli.RunArgs(repo: string.from("hirsel-lang/fank"), ref_name: None, sha: None,
+        wait: false)
+    let run = cli.submit(mut person, asked, text_bytes("n1"))?
+    if cli.submit(mut person, asked, text_bytes("n1"))? != run {
+        return Error("the same nonce started a second run")
+    }
+
+    let serving = runner.client.serve(mut fleet, repo.effects_view(), runner.client.transact_entry(
+        code.describe(repo.effect_claim)), repo.effects_queue(), 5000u32, 5000u64) ?=> |_|
+        "no effects view"
+    let mut source: Bytes = list.new()
+    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[plan.Plan]), main_plan(),
+        mut source)
+    let fetched = iface.Fetched(sha: commit(), head_src: Some(take source), base_src: None,
+        changed: list.new(), oids: list.new(), author_email: string.from("ada@example.com"))
+    match drain(mut fleet, serving, FetchDone(clone(fetched)), is_fetch)? {
+        Fetch(req) => if req.run != run || !plan.forge_eq(req.ref_name, "refs/heads/main") {
+            return Error("the Fetch is not for the submitted run on the default ref")
+        },
+        _ => {},
+    }
+    let Demand(take want) = drain(mut fleet, serving, Done, is_demand)? else {
+        return Error("no Demand")
+    }
+    let pack = iface.PackRef(run: want.pack.run, pack: want.pack.pack, gen: want.pack.gen)
+    if pack.run != run {
+        return Error("the Demand names another run")
+    }
+    call(mut fleet, runner.client.transact_entry(code.describe(repo.slot_event)), repo.SlotNote(
+        pack: clone(pack), event: Up(string.from("vm-1"))))?
+
+    // The next generation of the same pack: its token is valid, its pack is not the live one.
+    let later = iface.PackRef(run: pack.run, pack: pack.pack, gen: pack.gen + 1u32)
+    let mut stale = dial(tasks, net, clock, random, address, Some(mint(ours, PLACE, Pack,
+        iface.pack_subject(later), until))) ?=> |_| "the stale guest could not connect"
+    let claim_entry: runner.client.Callee[Bytes, Result[Option[iface.StepRef], repo.Fault]] =
+        runner.client.transact_entry(code.describe(repo.claim))
+    if let Some(_) = call(mut stale, claim_entry, repo.pack_queue(pack.run, pack.pack))? {
+        return Error("a guest of another generation was handed the step")
+    }
+
+    // The agent's link, started from the offer a VM is created with.
+    let (inbox, events): (Sender[agent.In], Receiver[agent.In]) = channel.new(64)
+    let offer = agent.Offer(place: "http://127.0.0.1:\(address.port)", broker: string.new(),
+        pack: clone(pack), token: mint_text(ours, PLACE, Pack, iface.pack_subject(pack), until))
+    let link = agent.dial(offer, net, clock, random, tasks, take inbox)?
+    let mut rows: List[agent.Control] = list.new()
+    let ClaimDone(Claimed(step: at)) = order(link, events, clock, 1u64, Claim(within_ms: 5000u64),
+        mut rows)? else {
+        return Error("the step never reached the agent")
+    }
+    if at.run != run || at.step != 0u32 {
+        return Error("the agent was handed another step")
+    }
+    match call(mut stale, runner.client.transact_entry(code.describe(repo.start)), clone(at))? {
+        Error(Stale) => {},
+        _ => return Error("a guest of another generation started the step"),
+    }
+    let StartDone(Spec(take spec)) = order(link, events, clock, 2u64, Start(step: clone(at)),
+        mut rows)? else {
+        return Error("the agent's start was refused")
+    }
+    let mut argv: List[String] = list.new()
+    list.push(mut argv, string.from("echo"))
+    list.push(mut argv, string.from("hello"))
+    if list.len(spec.commands) != 1 || spec.commands[0] != argv {
+        return Error("the step's commands are not the plan's")
+    }
+    match order(link, events, clock, 3u64, Renew(step: clone(at), fence: spec.fence), mut rows)? {
+        RenewDone(Continue) => {},
+        _ => return Error("the renew of a running step was not answered Continue"),
+    }
+    let line = text_bytes("hello\n")
+    match order(link, events, clock, 4u64, Append(agent.AppendCall(step: clone(at),
+        fence: spec.fence, stream: 0u8, offset: 0u64, data: clone(line))), mut rows)? {
+        AppendDone(Ack(committed: 6u64)) => {},
+        _ => return Error("the append was not acknowledged at 6"),
+    }
+    let mut ends: List[u64] = list.new()
+    list.push(mut ends, 6u64)
+    list.push(mut ends, 0u64)
+    list.push(mut ends, 0u64)
+    match order(link, events, clock, 5u64, Finish(agent.FinishCall(step: clone(at),
+        fence: spec.fence, exit: Code(0i32), ends: take ends, artifacts: list.new())), mut rows)? {
+        FinishDone(Done) => {},
+        _ => return Error("the finish was refused"),
+    }
+    let _ = drain(mut fleet, serving, Done, is_release)?
+    match order(link, events, clock, 6u64, Claim(within_ms: 300u64), mut rows)? {
+        ClaimDone(Empty) => {},
+        _ => return Error("a finished step was handed out again"),
+    }
+    // The pack's `control` row reached the machine: open, with nothing to cancel.
+    if list.len(rows) == 0 {
+        return Error("the agent was never told its control row")
+    }
+    let quiet = match rows[0].cancel {
+        Some(_) => false,
+        None => true,
+    }
+    if !rows[0].open || !quiet {
+        return Error("the first control row is not an open pack with no cancel order")
+    }
+
+    // `fank logs <run> hello`.
+    let Some(found) = cli.locate(mut person, tasks, run, "hello")? else {
+        return Error("the step was not found by its name")
+    }
+    if found.run != at.run || found.step != at.step || found.attempt != at.attempt {
+        return Error("the named step is not the attempt the agent ran")
+    }
+    if let Some(_) = cli.locate(mut person, tasks, run, "goodbye")? {
+        return Error("a step the plan does not name was found")
+    }
+    let mut read: Bytes = list.new()
+    let end = cli.follow(mut person, found, 0u8, 0u64, scoped fn(row: logs.Row) -> bool {
+        list.append(mut read, row.data)
+        true
+    })?
+    if read != line || end != 6u64 {
+        return Error("the log read is not what the agent appended")
+    }
+
+    let _ = channel.send(link.orders, Reset)
+    runner.client.leave(mut fleet, take serving)
+    runner.client.close(take stale)
+    runner.client.close(take person)
+    runner.client.close(take fleet)
+    match runner.fixture.end(take running, 5000u64) {
+        Ok(Stopped(_)) => Ok(()),
+        _ => Error("the Place did not stop"),
+    }
+}
