@@ -323,6 +323,8 @@ fn refusal(why: ActRefusal) -> String {
 }
 
 // Where a stored action runs: the stream and position its request's Idempotency-Key names.
+// Hirsel gap: `runner.http_request_identity` is private, so this reads the header itself and
+// cannot refuse a repeated `Idempotency-Key` header the way the runner does.
 fn identity(req: std.http.Request) -> Option[(runner.StreamId, u64)] {
     let Some(raw) = std.http.field(req, b"idempotency-key") else {
         return None
