@@ -381,8 +381,13 @@ fn sha256(b: Bytes) -> plan.Digest {
 pub fn encode(p: plan.Plan) -> Option[Bytes] {
     let c: std.codec.Codec[plan.Plan] = std.codec.of()
     let mut out: Bytes = list.new()
-    match std.codec.encode_bounded(c, p, mut out, MAX_PLAN_BYTES) {
-        Ok(()) => Some(take out),
+    // `encode_bounded` appends only into spare capacity, which a new list does not have.
+    match std.codec.encode(c, p, mut out) {
+        Ok(()) => if list.len(out) > MAX_PLAN_BYTES {
+            None
+        } else {
+            Some(take out)
+        },
         Error(_) => None
     }
 }

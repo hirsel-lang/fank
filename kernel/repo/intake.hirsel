@@ -1,0 +1,694 @@
+// Trigger intake, plan freezing, packing and admission (docs/SPEC.md §2.5, §3.3, §3.6), and
+// the two mirrors `FleetDirectory` writes: slot events and members.
+
+pub fn configure(mut tx: store.Tx, t: Tables, cfg: Config) -> Result[(), Refusal] {
+    let next: Config = clone(cfg)
+    st(store.cell_set(mut tx, t.config, take next))
+}
+
+pkg fn event_key(k: iface.EventKey) -> Result[Bytes, Refusal] {
+    let mut out: Bytes = list.new()
+    std.codec.encode((std.codec.of() : std.codec.Codec[iface.EventKey]), k, mut out) ?=> |_| Invalid(
+        "event key")
+    Ok(take out)
+}
+
+pkg fn rank(p: iface.Permission) -> u8 {
+    match p {
+        Read => 1,
+        Write => 2,
+        Maintain => 3,
+        Admin => 4,
+    }
+}
+
+/// The caller's permission rank in the `members` mirror; 0 for a stranger.
+pkg fn rank_of(tx: store.Tx, t: Tables, who: iface.Subject) -> Result[u8, Refusal] {
+    match st(store.fetch(tx, t.members, string.from(who.id)))? {
+        Some(m) => match m.permission {
+            Some(p) => Ok(rank(p)),
+            None => Ok(0),
+        },
+        None => Ok(0),
+    }
+}
+
+fn trusted_ref(cfg: Config, name: plan.Forge) -> bool {
+    for pattern in cfg.trusted_refs {
+        if plan.forge_matches_glob(name, pattern) {
+            return true
+        }
+    }
+    false
+}
+
+fn next_run(tx: store.Tx, t: Tables) -> Result[u64, Refusal] {
+    let mut rows = store.range_reverse(tx, t.runs, Unbounded, Unbounded) ?=> |e| Store(take e)
+    let last = st(store.next_in(tx, mut rows))?
+    match last {
+        Some(row) => Ok(row.0 + 1),
+        None => Ok(1),
+    }
+}
+
+fn pr_group(n: u32) -> String {
+    let mut key: String = string.from("pr/")
+    string.push_u64(mut key, wide(n))
+    take key
+}
+
+/// What a run-starting event fixes before any plan is read.
+type Start {
+    kind: EventKind,
+    sha: Option[plan.Sha],
+    base: Option[plan.Sha],
+    ref_name: plan.Forge,
+    base_ref: Option[plan.Forge],
+    pr: Option[u32],
+    class: iface.Class,
+    group: Option[plan.Group],
+    title: Option[plan.Forge],
+    author: plan.Forge
+}
+
+fn deleted(s: plan.Sha) -> bool {
+    plan.sha_hex(s) == "0000000000000000000000000000000000000000"
+}
+
+/// §3.3 step 5, for every trigger source. A key already in `events` changes nothing. The class
+/// comes from the event alone (§2.5). `Manual` is `fank run`: its caller must hold `Write`.
+pub fn ingest(mut tx: store.Tx, t: Tables, now: u64, ev: iface.ForgeEvent) -> Result[List[
+    iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let key = event_key(ev.key)?
+    let seen = st(store.fetch(tx, t.events, key))?
+    match seen {
+        Some(_) => return Ok(take fx),
+        None => {},
+    }
+    let cfg = need_config(tx, t)?
+    let begin: Option[Start] = match ev.body {
+        Push(p) => if deleted(p.after) {
+            None
+        } else {
+            let class: iface.Class = if trusted_ref(cfg, p.ref_name) {
+                Trusted
+            } else {
+                Member
+            }
+            let base: Option[plan.Sha] = if deleted(p.before) {
+                None
+            } else {
+                Some(clone(p.before))
+            }
+            Some(Start(kind: PushEvent, sha: Some(clone(p.after)), base: take base,
+                ref_name: clone(p.ref_name), base_ref: None, pr: None, class: class, group: None,
+                title: None, author: clone(p.pusher)))
+        },
+        PullRequest(p) => match p.action {
+            Closed => {
+                close_pr(mut tx, t, now, p.number, mut fx)?
+                None
+            },
+            _ => {
+                let class: iface.Class = if p.same_repo {
+                    Member
+                } else {
+                    Untrusted
+                }
+                Some(Start(kind: PullRequestEvent, sha: Some(clone(p.head)), base: Some(clone(
+                    p.base)), ref_name: clone(p.head_ref), base_ref: Some(clone(p.base_ref)),
+                    pr: Some(p.number), class: class, group: Some(plan.Group(key: pr_group(
+                    p.number), strategy: Supersede)), title: Some(clone(p.title)), author: clone(
+                    p.author)))
+            },
+        },
+        Manual(m) => {
+            let held = rank_of(tx, t, m.by)?
+            if held < 2 {
+                return Error(Denied("fank run needs Write"))
+            }
+            let class: iface.Class = if held >= 3 {
+                Trusted
+            } else {
+                Member
+            }
+            Some(Start(kind: ManualEvent, sha: clone(m.sha), base: None, ref_name: clone(
+                m.ref_name), base_ref: None, pr: None, class: class, group: None, title: None,
+                author: plan.forge(string.from(m.by.id))))
+        },
+        Schedule(_) => Some(Start(kind: ScheduleEvent, sha: None, base: None, ref_name: plan.forge(
+            string.from(cfg.default_ref)), base_ref: None, pr: None, class: Trusted, group: None,
+            title: None, author: plan.forge(string.from("schedule")))),
+    }
+    let kind: EventKind = match ev.body {
+        Push(_) => PushEvent,
+        PullRequest(_) => PullRequestEvent,
+        Manual(_) => ManualEvent,
+        Schedule(_) => ScheduleEvent,
+    }
+    match begin {
+        None => {
+            let nobody: plan.Forge = plan.forge(string.new())
+            let nowhere: plan.Forge = plan.forge(string.new())
+            st(store.put(mut tx, t.events, key, EventRow(kind: kind, received_ms: ev.received_ms,
+                sha: None, run: None, ref_name: take nowhere, title: None, author: take nobody)))?
+        },
+        Some(s) => {
+            let run = next_run(tx, t)?
+            st(store.put(mut tx, t.events, key, EventRow(kind: kind, received_ms: ev.received_ms,
+                sha: clone(s.sha), run: Some(run), ref_name: clone(s.ref_name), title: clone(
+                s.title), author: clone(s.author))))?
+            st(store.put(mut tx, t.runs, run, RunRow(event: clone(ev.key), sha: clone(s.sha),
+                base: clone(s.base), ref_name: clone(s.ref_name), base_ref: clone(s.base_ref),
+                pr: s.pr, class: s.class, plan: None, state: Evaluating, group: clone(s.group),
+                author_email: string.new(), steps: 0, created_ms: now, admitted_ms: 0,
+                ended_ms: 0, settled: false)))?
+            list.push(mut fx, Fetch(iface.FetchReq(run: run, ref_name: clone(s.ref_name),
+                sha: clone(s.sha), base_sha: clone(s.base), paths: list.new())))
+            head(tx, t, now, run, mut fx)?
+        },
+    }
+    Ok(take fx)
+}
+
+/// The live runs of one group key, lowest first.
+fn group_runs(tx: store.Tx, t: Tables, key: String) -> Result[List[u64], Refusal] {
+    let lo: String = string.from(key)
+    let hi: String = string.from(key)
+    let mut rows = store.lookup(tx, t.by_group, Included(take lo), Included(take hi)) ?=> |e| Store(
+        take e)
+    let mut out: List[u64] = list.new()
+    while let Some((k, _)) = st(store.next_indexed(mut rows))? {
+        list.push(mut out, k)
+    }
+    list.sort_ordered(mut out)
+    Ok(take out)
+}
+
+fn close_pr(mut tx: store.Tx, t: Tables, now: u64, number: u32, mut fx: List[iface.Effect]) ->
+    Result[(), Refusal] {
+    let runs = group_runs(tx, t, pr_group(number))?
+    for run in runs {
+        stop_run(mut tx, t, now, run, Closed, mut fx)?
+    }
+    Ok(())
+}
+
+// ---- Freezing a plan -------------------------------------------------------------------------
+
+fn index_of(steps: List[plan.Step], name: String) -> Option[u32] {
+    let mut i: u64 = 0
+    while i < list.len(steps) {
+        if steps[i].name == name {
+            return Some(narrow(i))
+        }
+        i += 1
+    }
+    None
+}
+
+fn add_need(mut needs: List[u32], d: u32) {
+    for have in needs {
+        if have == d {
+            return
+        }
+    }
+    list.push(mut needs, d)
+}
+
+/// The kernel's index over a validated plan: dependencies as indexes and a dependency order.
+/// `evaluator.validate` has already established that every name resolves and the graph is a DAG.
+fn derive(p: plan.Plan) -> Result[(List[Derived], List[u32]), Refusal] {
+    let mut derived: List[Derived] = list.new()
+    for s in p.steps {
+        let mut needs: List[u32] = list.new()
+        let mut inputs: List[(u32, String)] = list.new()
+        for n in s.needs {
+            match index_of(p.steps, n) {
+                Some(d) => add_need(mut needs, d),
+                None => return Error(Invalid("needs")),
+            }
+        }
+        for i in s.inputs {
+            match index_of(p.steps, i.step) {
+                Some(d) => {
+                    add_need(mut needs, d)
+                    list.push(mut inputs, (d, string.from(i.artifact)))
+                },
+                None => return Error(Invalid("inputs")),
+            }
+        }
+        list.push(mut derived, Derived(needs: take needs, inputs: take inputs,
+            effectful: !evaluator.is_pure(s)))
+    }
+    let n = list.len(derived)
+    let mut placed: List[bool] = list.new()
+    list.fill(mut placed, n, false)
+    let mut order: List[u32] = list.new()
+    while list.len(order) < n {
+        let before = list.len(order)
+        let mut i: u64 = 0
+        while i < n {
+            if !placed[i] {
+                let mut ready = true
+                for d in derived[i].needs {
+                    if !placed[wide(d)] {
+                        ready = false
+                    }
+                }
+                if ready {
+                    list.push(mut order, narrow(i))
+                }
+            }
+            i += 1
+        }
+        let mut k = before
+        while k < list.len(order) {
+            let _ = list.set(mut placed, wide(order[k]), true)
+            k += 1
+        }
+        if list.len(order) == before {
+            return Error(Invalid("dependency cycle"))
+        }
+    }
+    Ok((take derived, take order))
+}
+
+fn digest_of(b: Bytes) -> plan.Digest {
+    let h = std.sha256.hash(b)
+    let mut raw: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut raw, h[i])
+    }
+    plan.Digest(sha256: take raw)
+}
+
+/// What must be equal for two steps to share a VM (§3.6): driver, image and broker policy. The
+/// policy of a step in one run is fixed by its secrets, egress, OIDC audience and cache scope.
+fn pack_key(s: plan.Step) -> Result[plan.Digest, Refusal] {
+    let mut b: Bytes = list.new()
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Driver]), s.driver, mut b) ?=> |_| Invalid(
+        "driver")
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), s.image, mut b) ?=> |_| Invalid(
+        "image")
+    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.SecretUse]]), s.secrets, mut b)
+        ?=> |_| Invalid("secrets")
+    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.Dest]]), s.egress, mut b) ?=> |_| Invalid(
+        "egress")
+    std.codec.encode((std.codec.of() : std.codec.Codec[Option[String]]), s.oidc, mut b) ?=> |_| Invalid(
+        "oidc")
+    let shared = match s.cache {
+        Some(c) => match c.write {
+            Shared => true,
+            OwnRef => false,
+        },
+        None => false,
+    }
+    std.codec.put_bool(shared, mut b)
+    Ok(digest_of(b))
+}
+
+/// §3.6 step cache key: image, commands, literal environment, the object ids of the declared
+/// inputs at this commit, and the SDK closure digest. `None` when an input has no object id yet.
+fn cache_key(cfg: Config, s: plan.Step, inputs: List[String], oids: List[iface.OidPath]) ->
+    Result[Option[plan.Digest], Refusal] {
+    let mut b: Bytes = list.new()
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), s.image, mut b) ?=> |_| Invalid(
+        "image")
+    std.codec.encode((std.codec.of() : std.codec.Codec[List[List[String]]]), s.run, mut b) ?=> |_| Invalid(
+        "commands")
+    for e in s.env {
+        match e.value {
+            Lit(v) => {
+                std.codec.put_string(e.name, mut b) ?=> |_| Invalid("env")
+                std.codec.put_string(v, mut b) ?=> |_| Invalid("env")
+            },
+            FromEvent(_) => {},
+        }
+    }
+    for path in inputs {
+        let mut found = false
+        for o in oids {
+            if o.path == path {
+                found = true
+                std.codec.put_string(path, mut b) ?=> |_| Invalid("path")
+                std.codec.put_string(plan.sha_hex(o.oid), mut b) ?=> |_| Invalid("oid")
+            }
+        }
+        if !found {
+            return Ok(None)
+        }
+    }
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), cfg.closure, mut b) ?=> |_| Invalid(
+        "closure")
+    Ok(Some(digest_of(b)))
+}
+
+/// The paths a plan's cached pure steps key on.
+fn cache_paths(p: plan.Plan, derived: List[Derived]) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut i: u64 = 0
+    while i < list.len(p.steps) {
+        if !derived[i].effectful {
+            match p.steps[i].cache {
+                Some(c) => {
+                    for path in c.inputs {
+                        let mut have = false
+                        for q in out {
+                            if q == path {
+                                have = true
+                            }
+                        }
+                        if !have {
+                            list.push(mut out, string.from(path))
+                        }
+                    }
+                },
+                None => {},
+            }
+        }
+        i += 1
+    }
+    take out
+}
+
+type Bin {
+    key: plan.Digest,
+    used: u64,
+    open: bool,
+    steps: List[u32]
+}
+
+/// §3.6 packing. An effectful step is alone. Pure steps with equal pack keys are packed
+/// first-fit-decreasing by `timeout_s` into packs of at most `PACK_BUDGET_S` in total.
+fn pack_steps(p: plan.Plan, derived: List[Derived]) -> Result[List[Bin], Refusal] {
+    let n = list.len(p.steps)
+    let mut by_size: List[(u64, u64)] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        list.push(mut by_size, (4294967295u64 - wide(p.steps[i].timeout_s), i))
+        i += 1
+    }
+    list.sort_ordered(mut by_size)
+    let mut bins: List[Bin] = list.new()
+    for entry in by_size {
+        let at = entry.1
+        let size = wide(p.steps[at].timeout_s)
+        let key = pack_key(p.steps[at])?
+        let mut home: Option[u64] = None
+        if !derived[at].effectful {
+            let mut b: u64 = 0
+            while b < list.len(bins) {
+                let fits = bins[b].open && bins[b].key.sha256 == key.sha256 && bins[b].used + size
+                    <= PACK_BUDGET_S
+                let free = match home {
+                    None => true,
+                    Some(_) => false,
+                }
+                if fits && free {
+                    home = Some(b)
+                }
+                b += 1
+            }
+        }
+        match home {
+            Some(b) => {
+                bins[b].used = bins[b].used + size
+                list.push(mut bins[b].steps, narrow(at))
+            },
+            None => {
+                let mut steps: List[u32] = list.new()
+                list.push(mut steps, narrow(at))
+                list.push(mut bins, Bin(key: take key, used: size, open: !derived[at].effectful,
+                    steps: take steps))
+            },
+        }
+    }
+    for b in 0u64 .. list.len(bins) {
+        list.sort_ordered(mut bins[b].steps)
+    }
+    Ok(take bins)
+}
+
+fn run_group(p: plan.Plan, r: RunRow) -> Option[plan.Group] {
+    for s in p.steps {
+        match s.group {
+            Some(g) => return Some(clone(g)),
+            None => {},
+        }
+    }
+    clone(r.group)
+}
+
+/// The completion of a run's `Fetch`. Freezes and admits the head plan at the run's class,
+/// writes the plan, step, attempt and pack rows, and admits the run or leaves it waiting for an
+/// approval. A completion for a run that is no longer `Evaluating` changes nothing.
+pub fn fetched(mut tx: store.Tx, t: Tables, now: u64, run: u64, out: FetchOutcome) -> Result[
+    List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let Some(take r) = st(store.fetch(tx, t.runs, run))? else {
+        return Ok(take fx)
+    }
+    let evaluating = match r.state {
+        Evaluating => true,
+        _ => false,
+    }
+    if !evaluating {
+        return Ok(take fx)
+    }
+    match out {
+        Missing(why) => {
+            end_run(mut tx, t, now, run, take r, Refused(NoPipeline(string.from(why))), mut fx)?
+        },
+        Planned(ev) => {
+            let mut row = take r
+            row.sha = Some(clone(ev.sha))
+            row.author_email = string.from(ev.author_email)
+            match evaluator.freeze(ev.head, ev.base, row.class) {
+                Error(why) => {
+                    end_run(mut tx, t, now, run, take row, Refused(BadPlan(clone(why))), mut fx)?
+                },
+                Ok(frozen) => {
+                    planned(mut tx, t, now, run, take row, ev, frozen, mut fx)?
+                },
+            }
+        },
+    }
+    Ok(take fx)
+}
+
+fn planned(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, ev: Evaluated,
+    frozen: evaluator.Frozen, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
+    let mut row = take r
+    let cfg = need_config(tx, t)?
+    let (derived, order) = derive(ev.head)?
+    let n = list.len(ev.head.steps)
+    // A cached step's key needs the object ids of its inputs: ask once more with the paths.
+    let mut keys: List[Option[plan.Digest]] = list.new()
+    let mut short = false
+    let mut i: u64 = 0
+    while i < n {
+        let s = view ev.head.steps[i]
+        let mut key: Option[plan.Digest] = None
+        if !derived[i].effectful {
+            match s.cache {
+                Some(c) => {
+                    key = cache_key(cfg, s, c.inputs, ev.oids)?
+                    let found = match key {
+                        Some(_) => true,
+                        None => false,
+                    }
+                    if !found {
+                        short = true
+                    }
+                },
+                None => {},
+            }
+        }
+        list.push(mut keys, take key)
+        i += 1
+    }
+    if short {
+        let paths = cache_paths(ev.head, derived)
+        let again: RunRow = clone(row)
+        st(store.put(mut tx, t.runs, run, take again))?
+        list.push(mut fx, Fetch(iface.FetchReq(run: run, ref_name: clone(row.ref_name),
+            sha: clone(row.sha), base_sha: clone(row.base), paths: take paths)))
+        return Ok(())
+    }
+    let digest: Bytes = clone(frozen.digest.sha256)
+    let have = st(store.fetch(tx, t.plans, digest))?
+    match have {
+        Some(_) => {},
+        None => {
+            let kept: evaluator.Frozen = clone(frozen)
+            let d: List[Derived] = clone(derived)
+            let o: List[u32] = clone(order)
+            st(store.put(mut tx, t.plans, digest, PlanRow(frozen: take kept, derived: take d,
+                order: take o)))?
+        },
+    }
+    let bins = pack_steps(ev.head, derived)?
+    let mut home: List[u32] = list.new()
+    list.fill(mut home, n, 0u32)
+    for b in 0u64 .. list.len(bins) {
+        let bin = view bins[b]
+        for s in bin.steps {
+            let _ = list.set(mut home, wide(s), narrow(b))
+        }
+        let first = bin.steps[0]
+        let steps: List[u32] = clone(bin.steps)
+        st(store.put(mut tx, t.packs, (run, narrow(b)), PackRow(gen: 0, steps: take steps,
+            driver: clone(ev.head.steps[wide(first)].driver), policy: clone(bin.key),
+            state: Planned, vm: None, requested_ms: 0, creating_ms: 0, up_ms: 0,
+            destroyed_ms: 0)))?
+    }
+    let mut k: u64 = 0
+    while k < n {
+        let state: StepState = match list.first(derived[k].needs) {
+            Some(d) => Blocked(d),
+            None => Ready,
+        }
+        let key: Option[plan.Digest] = clone(keys[k])
+        st(store.put(mut tx, t.steps, (run, narrow(k)), StepRow(pack: home[k], attempt: 0,
+            state: take state, cache_key: take key)))?
+        st(store.put(mut tx, t.attempts, (run, narrow(k), 0u32), new_attempt(now, Approval)))?
+        k += 1
+    }
+    row.plan = Some(clone(frozen.digest))
+    row.steps = narrow(n)
+    row.group = run_group(ev.head, row)
+    let trusted = match row.class {
+        Trusted => true,
+        _ => false,
+    }
+    if trusted && plan.forge_eq(row.ref_name, cfg.default_ref) {
+        let mut crons: List[iface.Cron] = list.new()
+        for c in ev.head.schedules {
+            list.push(mut crons, iface.Cron(schedule: c.schedule, cron: string.from(c.cron)))
+        }
+        list.push(mut fx, Schedules(take crons))
+    }
+    match frozen.admission {
+        Admitted => {
+            st(store.put(mut tx, t.runs, run, take row))?
+            admit(mut tx, t, now, run, mut fx)
+        },
+        NeedsApproval(_) => {
+            row.state = NeedsApproval(evaluator.diff_digest(frozen.diff))
+            st(store.put(mut tx, t.runs, run, take row))?
+            head(tx, t, now, run, mut fx)
+        },
+        Refused(why) => end_run(mut tx, t, now, run, take row, Refused(BadPlan(clone(why))),
+            mut fx),
+    }
+}
+
+/// §3.6 groups, on admission: a `Supersede` run stops every older live run of its key.
+pkg fn admit(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.Effect]) ->
+    Result[(), Refusal] {
+    let mut r = need_run(tx, t, run)?
+    r.state = Admitted
+    r.admitted_ms = now
+    let group: Option[plan.Group] = clone(r.group)
+    st(store.put(mut tx, t.runs, run, take r))?
+    match group {
+        Some(g) => match g.strategy {
+            Supersede => {
+                let older = group_runs(tx, t, g.key)?
+                for other in older {
+                    if other < run {
+                        stop_run(mut tx, t, now, other, Super(run), mut fx)?
+                    }
+                }
+            },
+            Serialize => {},
+        },
+        None => {},
+    }
+    head(tx, t, now, run, mut fx)?
+    settle(mut tx, t, now, run, mut fx)
+}
+
+// ---- Mirrors -----------------------------------------------------------------------------------
+
+/// Directory → Repo `member` (§1.3, §6.5). An older or equal `version` changes nothing; a removed
+/// member keeps a row with no permission so that stays true.
+pub fn member(mut tx: store.Tx, t: Tables, who: iface.Subject, email: String, grant: Option[
+    iface.Permission], version: u64) -> Result[(), Refusal] {
+    let key: String = string.from(who.id)
+    let have = st(store.fetch(tx, t.members, key))?
+    match have {
+        Some(m) => {
+            if m.version >= version {
+                return Ok(())
+            }
+        },
+        None => {},
+    }
+    st(store.put(mut tx, t.members, key, MemberRow(email: string.from(email), permission: grant,
+        version: version)))
+}
+
+/// Directory → Repo `slot_event` (§1.3): mirrors the slot into `packs`. An event for another
+/// generation of the pack, or for a pack that is not waiting for it, changes nothing.
+pub fn slot_event(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef,
+    ev: iface.SlotEvent) -> Result[List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let Some(take p) = st(store.fetch(tx, t.packs, (pack.run, pack.pack)))? else {
+        return Ok(take fx)
+    }
+    if p.gen != pack.gen {
+        return Ok(take fx)
+    }
+    let pending = match p.state {
+        Requested => true,
+        Waiting(_) => true,
+        _ => false,
+    }
+    let live = pack_live(p.state)
+    let leaving = match p.state {
+        Draining => true,
+        Lost => true,
+        _ => false,
+    }
+    match ev {
+        Waiting(why) => {
+            if pending {
+                let mut next = take p
+                next.state = Waiting(clone(why))
+                st(store.put(mut tx, t.packs, (pack.run, pack.pack), take next))?
+                settle(mut tx, t, now, pack.run, mut fx)?
+            }
+        },
+        Up(vm) => {
+            if pending {
+                let mut next = take p
+                next.state = Up
+                next.vm = Some(string.from(vm))
+                next.up_ms = now
+                st(store.put(mut tx, t.packs, (pack.run, pack.pack), take next))?
+                settle(mut tx, t, now, pack.run, mut fx)?
+            }
+        },
+        Destroyed => {
+            if live {
+                lose_pack(mut tx, t, now, pack.run, pack.pack, VmLost, Lost, true, mut fx)?
+            } else if leaving {
+                let mut next = take p
+                next.state = Destroyed
+                next.destroyed_ms = now
+                st(store.put(mut tx, t.packs, (pack.run, pack.pack), take next))?
+                settle(mut tx, t, now, pack.run, mut fx)?
+            }
+        },
+        Stuck(why) => {
+            if live {
+                lose_pack(mut tx, t, now, pack.run, pack.pack, SlotStuck(string.from(why)), Lost,
+                    false, mut fx)?
+            }
+        },
+    }
+    Ok(take fx)
+}

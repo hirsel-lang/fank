@@ -2,7 +2,7 @@ pkg_v1.Package(
     name: "hirsel.ai/fank/laws",
     version: "1.0.0",
     charge: ChargeV1,
-    sources: [("sim.hirsel", "laws")],
+    sources: [("sim.hirsel", "laws"), ("repo_sim.hirsel", "repo")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
@@ -11,5 +11,5 @@ pkg_v1.Package(
         ("repo_kernel", Path(package: "hirsel.ai/fank/repo_kernel", major: 1, path: "../kernel/repo", authority: [])),
         ("directory_kernel", Path(package: "hirsel.ai/fank/directory_kernel", major: 1, path: "../kernel/directory", authority: [])),
     ],
-    tests: Some(Tests(sources: [], root_limit: Some(268435456), grants: [], runs: [])),
+    tests: Some(Tests(sources: [("repo_laws.hirsel", "repo")], root_limit: Some(268435456), grants: [Clock, Random], runs: [])),
 )

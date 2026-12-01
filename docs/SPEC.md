@@ -298,6 +298,13 @@ fn(mut tx: store.Tx, t: Tables, now_ms: u64, input: I) -> Result[List[Effect], R
 
 No grant, no clock, no randomness: time is an argument and every id comes from a row. Effects are data. The Place program is a thin shell that maps wire entries and triggers onto transitions and writes each `Effect` as a trigger row or a queue item in the same transaction. The same modules run unchanged in the simulation (§3.8).
 
+**`kernel/repo` as built (lane 10001).**
+
+- A transition that a guest calls (`start`, `renew`, `append`, `finish`) returns `Result[Out[Result[R, Refused]], Refusal]` with `Out{reply, effects}`. An answer the guest must see (`Stale`, `Gap`, `LogCap`) is a committed reply, not an aborted transaction; `Refusal` is left for a caller's error. `finish` answers `Done` or `Behind(stream, committed)`.
+- Deadlines are not effects. Every deadline of §3.4 (lease, never claimed, step timeout, queue timeout, cancel grace, `Hold` end, shell expiry) is a function of rows: `next_wake(tx, t)` returns the earliest and `tick(mut tx, t, now_ms)` applies every one that is due. The shell keeps one `At(next_wake)` trigger for the Place, so a restart needs one tick and no per-attempt trigger can be lost or doubled.
+- The kernel calls `evaluator.freeze` itself in `planned`, so the stored plan and its digest come from one place.
+- Not built yet: the `step_daily` day-close rollup (the table is declared; §6.3), rerun failed and rerun all (§6.6), and F5.
+
 ### 3.2 Tables
 
 Ids: `run: u64` dense per repository; `step: u32` index in the plan; `attempt: u32`; `pack: u32`; `gen: u32`. Keys are big-endian tuples so key order is numeric order.
@@ -306,9 +313,9 @@ Ids: `run: u64` dense per repository; `step: u32` index in the plan; `attempt: u
 
 | Table | Key | Value | Notes |
 |---|---|---|---|
-| `events` | `key: EventKey` | `{kind, received_ms, sha, run: Option[u64]}` | trigger idempotency; trimmed after 14 days |
-| `runs` | `run` | `{event: EventKey, sha, base, ref, pr, class, plan: Option[Digest], state: RunState, group: Option[(key, strategy)], created_ms, admitted_ms, ended_ms}` | index `by_group(key, run)`, `by_sha(sha, run)` |
-| `plans` | `digest` | canonical `Plan` bytes | content-addressed, immutable |
+| `events` | `key: EventKey` | `{kind, received_ms, sha, run: Option[u64], ref, title, author}` | trigger idempotency; `ref`, `title` and `author` are the event text a step's `FromEvent` environment reads at `start` (§2.3); trimmed after 14 days |
+| `runs` | `run` | `{event: EventKey, sha, base, ref, base_ref, pr, class, plan: Option[Digest], state: RunState, group: Option[(key, strategy)], author_email, steps, created_ms, admitted_ms, ended_ms, settled}` | index `by_group(key, run)`, `by_sha(sha, run)`, `open(run)` over the runs not yet `settled`. `author_email` is from `Fetched` (§2.5). A run is `settled` once it has ended and none of its attempts is still stopping or held; deadlines are read only from open runs |
+| `plans` | `digest` | `{frozen, derived, order}`: the evaluator's `Frozen` (canonical `Plan` bytes, diff, admission), each step's dependencies as indexes and its retry class, and the steps in dependency order | content-addressed, immutable |
 | `steps` | `(run, step)` | `{pack, attempt, state: StepState, cache_key: Option[Digest]}` | `attempt` is the current one |
 | `attempts` | `(run, step, attempt)` | `{state: AttemptState, lease: u32, pack_gen, queued_ms, offered_ms, started_ms, renewed_ms, finished_ms, committed: [u64; 3], exit: Option[Exit], taint: Option[Taint]}` | `committed[s]` = durable byte count of stream `s`; the four `_ms` stamps are the waterfall (§6.2) |
 | `packs` | `(run, pack)` | `{gen, steps: List[u32], driver, policy: Digest, state: PackState, vm: Option[String], requested_ms, creating_ms, up_ms, destroyed_ms}` | |
@@ -372,9 +379,9 @@ A lost delivery is recovered with the forge's own redeliver action or with `fank
 
 **Run.** `Evaluating → NeedsApproval(diff) → Admitted → Running → Done(Success | Failure | Cancelled | TimedOut)`; from any non-terminal state `→ Superseded(by)` or `→ Cancelled(by)`; `Evaluating → Refused(reason)`.
 
-**Step.** `Blocked(dep) → Ready → Active(attempt) → Done(exit) | Cached(run, step) | Skipped(dep) | Undecided(attempt) | Held(until)`.
+**Step.** `Blocked(dep) → Ready → Active(attempt) → Done(exit) | Cached(run, step) | Skipped(Dep(step) | TaintedUpstream | RunEnded) | Undecided(attempt) | Held(until) | Failed(message)`. `Failed` is a step that ended without an exit: lost on every attempt, timed out in the queue, or marked failed by a person.
 
-**Pack** (in `Repo`, mirrored from the slot). `Requested → Waiting(reason) → Up(vm) → Draining → Destroyed`; `→ Lost`.
+**Pack** (in `Repo`, mirrored from the slot). `Planned → Requested → Waiting(reason) → Up(vm) → Draining → Destroyed`; `→ Lost`. A pack is `Planned` from admission until one of its steps is `Ready`; only then is a slot demanded.
 
 **Slot** (in `FleetDirectory`; the VM's life).
 
@@ -397,7 +404,7 @@ Queued(reason) -> Offered -> Started(lease) -> Finished(exit)
 any non-terminal -> Cancelling -> Cancelled        any non-terminal -> Superseded
 ```
 
-`Queued.reason = Dependency(step) | Group(key, holder run) | Approval | Slot(SlotState.Waiting.reason)`. This is the "why is this waiting" answer, and it is a stored value, not a guess.
+`Queued.reason = Dependency(step) | Group(key, holder run) | Approval | Requested | Slot(SlotState.Waiting.reason) | OldVm(gen)`. This is the "why is this waiting" answer, and it is a stored value, not a guess. `Requested` is a slot demanded and not yet answered; `OldVm(gen)` is a retry waiting for its pack's previous generation to be confirmed destroyed. `Lost` carries its cause: `NeverClaimed | LeaseExpired | VmLost | SlotStuck(message) | AgentLeft` (`AgentLeft`: the agent called `leave` with steps still offered).
 
 Rules:
 
@@ -438,7 +445,7 @@ With (a) and (c), §3.4 rules 4–6 are 3953's lease with fank's release entry, 
 ### 3.6 Scheduling
 
 **Groups** (`Repo` kernel). On admission of run `r` with group `(key, strategy)`:
-- `Supersede`: every older non-terminal run with the same key becomes `Superseded(r)`; its attempts go to `Superseded` and its packs are released. Default group for a pull request is `pr/<number>`, so a force-push supersedes.
+- `Supersede`: every older non-terminal run with the same key becomes `Superseded(r)`; its attempts go to `Superseded` and its packs are released. Default group for a pull request is `pr/<number>`, so a force-push supersedes. A run has one group: its plan's first step's `group` if set, else the pull-request default.
 - `Serialize`: a run's steps stay `Queued(Group(key, holder))` until it is the lowest non-terminal run number in `by_group(key)`.
 
 **Step cache** (before any VM). When a step becomes `Ready` and is `pure` with `cache` set, the kernel computes `key = SHA-256(image ‖ commands ‖ literal env ‖ oids of cache.inputs at sha ‖ fank_plan closure digest)` from the `Fetch` result and looks up, in order, `Ref(own)`, `Ref(base)`, `Ref(default)`, then `Shared`. A hit sets the step `Cached(run, step)` and copies the artifact rows; no pack is requested if every step of the pack is cached. Only `Done(0)` attempts that are untainted write a row, to `Ref(own)` (or `Pr(n)` for `Untrusted`).
@@ -529,7 +536,7 @@ type Refused = Stale | Gap(u64) | LogCap | Denied(String)
 | 3 | `renew` | 3953 renew (addendum a) | `(id, StepRef, fence)` → `Continue`, `Cancel(grace_ms)` or `Stale` | Every 20 s. On `Stale`, or 70 s without a reply, the agent kills the step and stops sending. |
 | 4 | `append` | transact | `(StepRef, fence, stream: u8, offset: u64, bytes ≤ 131_072)` → `Ack(committed)`, `Gap(committed)`, `LogCap` or `Stale` | §5.1. Also renews. |
 | 5 | `finish` | 3953 complete | `(id, StepRef, fence, exit, ends: List[u64], artifacts: List[{name, digest, size}])` → `Done`, `Behind(stream, committed)` or `Stale` | `ends[s]` is how many bytes the agent wrote to stream `s`. Requires `committed[s] == ends[s]` for every stream; else `Behind(s, committed[s])`, and the agent resends that stream from `committed` and finishes again. Writes `Finished`, artifact rows, the cache row, dependents' readiness. |
-| 6 | `leave` | transact | `(PackRef, reason)` → `()` | The agent has no more work. Emits `Release{pack}`. |
+| 6 | `leave` | transact | `(PackRef, reason)` → `()` | The agent has no more work. Emits `Release{pack}`. The reason is for the entry's log; the kernel transition takes only the `PackRef`. A pack that still had steps offered is lost (`AgentLeft`) and they are retried on a new generation. |
 | 7 | `control` | query subscription | `(PackRef)` → one row `{open: bool, cancel: Option[(step, grace_ms)], shell: Option[ShellGrant]}` | Commit-bound push of cancel, drain and shell grant. |
 
 Agent loop: `claim` → `start` → fetch inputs → run commands in order in a fresh `/work/s<step>-a<attempt>` (stop at the first non-zero exit) → upload outputs → flush logs → `finish` → `claim` … until `control.open` is false, then `leave` and power off. The controller releases the pack regardless of `leave`.

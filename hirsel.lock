@@ -72,7 +72,7 @@ edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/redact@1", "std@1", "store@1"]
 id = "hirsel.ai/fank/repo_kernel@1"
 version = "1.0.0"
 source = "member:kernel/repo"
-edges = ["hirsel.ai/fank/iface@1", "hirsel.ai/fank_plan@1", "std@1"]
+edges = ["hirsel.ai/fank/evaluator@1", "hirsel.ai/fank/iface@1", "hirsel.ai/fank/logs@1", "hirsel.ai/fank_plan@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fank/ui@1"

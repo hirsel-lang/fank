@@ -1,0 +1,457 @@
+// Observatory actions (docs/SPEC.md §2.5, §3.4 rules 6 and 8, §5.5, §6.6) and the deadlines of
+// §3.4 rules 4, 5, 7 and 8. A deadline is not an effect: `next_wake` reads the earliest one from
+// rows and `tick` applies every one that has passed, so a restart loses none.
+
+fn need_rank(tx: store.Tx, t: Tables, who: iface.Subject, least: u8, what: String) -> Result[u8,
+    Refusal] {
+    let held = rank_of(tx, t, who)?
+    if held < least {
+        return Error(Denied(string.from(what)))
+    }
+    Ok(held)
+}
+
+pub fn cancel_run(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64) -> Result[
+    List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let _ = need_rank(tx, t, by, 2, "cancel needs Write")?
+    stop_run(mut tx, t, now, run, ByUser(clone(by)), mut fx)?
+    Ok(take fx)
+}
+
+/// Cancels one step: a started attempt gets its grace period, a waiting one ends at once.
+pub fn cancel_step(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64, at: u32) ->
+    Result[List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let _ = need_rank(tx, t, by, 2, "cancel needs Write")?
+    let r = need_run(tx, t, run)?
+    let f = need_frozen(tx, t, r)?
+    let mut s = need_step(tx, t, run, at)?
+    let mut a = need_attempt(tx, t, run, at, s.attempt)?
+    let started = match a.state {
+        Started => true,
+        _ => false,
+    }
+    let waiting = match s.state {
+        Blocked(_) => true,
+        Ready => true,
+        _ => false,
+    }
+    let parked = match s.state {
+        Undecided(_) => true,
+        _ => false,
+    }
+    let held = match s.state {
+        Held(_) => true,
+        _ => false,
+    }
+    if started {
+        a.state = Cancelling(Cancelled, now + GRACE_MS + CANCEL_SLACK_MS)
+        st(store.put(mut tx, t.attempts, (run, at, s.attempt), take a))?
+    } else if waiting {
+        a.state = Cancelled
+        a.exit = Some(Cancelled)
+        a.finished_ms = now
+        record(mut tx, t, f.steps[wide(at)].name, run, at, s.attempt, a, Stop, false)?
+        st(store.put(mut tx, t.attempts, (run, at, s.attempt), take a))?
+        s.state = Done(Cancelled)
+        st(store.put(mut tx, t.steps, (run, at), take s))?
+    } else if parked {
+        s.state = Done(Cancelled)
+        st(store.put(mut tx, t.steps, (run, at), take s))?
+    } else if held {
+        s.state = Done(exit_of(a))
+        st(store.put(mut tx, t.steps, (run, at), take s))?
+    }
+    settle(mut tx, t, now, run, mut fx)?
+    Ok(take fx)
+}
+
+/// §2.5 approval: a maintainer who is not the head commit's author (unless `Admin`) binds the
+/// head commit, plan and diff, and the run is admitted at `Member`.
+pub fn approve(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64) -> Result[
+    List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let held = need_rank(tx, t, by, 3, "approve needs Maintain")?
+    let mut r = need_run(tx, t, run)?
+    let diff: plan.Digest = match r.state {
+        NeedsApproval(d) => clone(d),
+        _ => return Error(Invalid("run is not waiting for approval")),
+    }
+    let Some(take who) = st(store.fetch(tx, t.members, string.from(by.id)))? else {
+        return Error(Denied("approve needs Maintain"))
+    }
+    if held < 4 && who.email == r.author_email {
+        return Error(Denied("the head commit's author cannot approve it"))
+    }
+    let sha: plan.Sha = match r.sha {
+        Some(x) => clone(x),
+        None => return Error(Invalid("run has no commit")),
+    }
+    let digest: plan.Digest = match r.plan {
+        Some(x) => clone(x),
+        None => return Error(Invalid("run has no plan")),
+    }
+    st(store.put(mut tx, t.approvals, run, ApprovalRow(by: clone(by), at_ms: now, sha: take sha,
+        plan: take digest, diff: take diff)))?
+    r.class = Member
+    st(store.put(mut tx, t.runs, run, take r))?
+    admit(mut tx, t, now, run, mut fx)?
+    Ok(take fx)
+}
+
+/// §3.4 rule 6: a person decides an `Undecided` effectful step. `Rerun` is accepted only after
+/// the old pack's VM is confirmed destroyed: that is the fence for the outside world.
+pub fn resolve(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64, at: u32,
+    how: Resolution) -> Result[List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let _ = need_rank(tx, t, by, 3, "resolve needs Maintain")?
+    let mut s = need_step(tx, t, run, at)?
+    let parked = match s.state {
+        Undecided(_) => true,
+        _ => false,
+    }
+    if !parked {
+        return Error(Invalid("step is not undecided"))
+    }
+    match how {
+        Rerun => {
+            let p = need_pack(tx, t, run, s.pack)?
+            let gone = match p.state {
+                Destroyed => true,
+                _ => false,
+            }
+            if !gone {
+                return Error(Denied("the old VM is not confirmed destroyed"))
+            }
+            s.attempt = s.attempt + 1
+            s.state = Ready
+            st(store.put(mut tx, t.attempts, (run, at, s.attempt), new_attempt(now, Requested)))?
+        },
+        MarkFailed => {
+            s.state = Failed("marked failed")
+        },
+    }
+    st(store.put(mut tx, t.steps, (run, at), take s))?
+    settle(mut tx, t, now, run, mut fx)?
+    Ok(take fx)
+}
+
+fn step_artifacts(tx: store.Tx, t: Tables, run: u64, at: u32) -> Result[List[(String,
+    ArtifactRow)], Refusal] {
+    let mut named: List[(String, ArtifactRow)] = list.new()
+    let lo: String = string.new()
+    let mut rows = store.range(tx, t.artifacts, Included((run, at, take lo)), Excluded((run, at +
+        1, string.new()))) ?=> |e| Store(take e)
+    while let Some((k, take v)) = st(store.next_in(tx, mut rows))? {
+        list.push(mut named, (string.from(k.2), take v))
+    }
+    Ok(take named)
+}
+
+/// §5.5 grant. In one commit: the lease row, the attempt's taint, its artifacts made
+/// unpromotable, the pack's broker lease narrowed, and every effectful step downstream skipped.
+pub fn attach(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64, at: u32,
+    attempt: u32, reason: String) -> Result[List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let _ = need_rank(tx, t, by, 3, "attach needs Maintain")?
+    let r = need_run(tx, t, run)?
+    let f = need_frozen(tx, t, r)?
+    let s = need_step(tx, t, run, at)?
+    if s.attempt != attempt {
+        return Error(Invalid("not the current attempt"))
+    }
+    let mut a = need_attempt(tx, t, run, at, attempt)?
+    let started = match a.state {
+        Started => true,
+        _ => false,
+    }
+    let held = match s.state {
+        Held(_) => true,
+        _ => false,
+    }
+    if !started && !held {
+        return Error(Invalid("attempt is neither started nor held"))
+    }
+    st(store.put(mut tx, t.shell_leases, (run, at, attempt), ShellLease(user: clone(by),
+        reason: string.from(reason), granted_ms: now, exp_ms: now + SHELL_LEASE_MS,
+        state: Active)))?
+    a.taint = Some(Shell(clone(by), now))
+    st(store.put(mut tx, t.attempts, (run, at, attempt), take a))?
+    let named = step_artifacts(tx, t, run, at)?
+    for entry in named {
+        if entry.1.attempt == attempt {
+            let mut art: ArtifactRow = clone(entry.1)
+            art.promotable = false
+            st(store.put(mut tx, t.artifacts, (run, at, string.from(entry.0)), take art))?
+        }
+    }
+    let sp = view f.steps[wide(at)]
+    let mut dropped: List[String] = list.new()
+    for u in sp.secrets {
+        list.push(mut dropped, string.from(u.slot))
+    }
+    match sp.oidc {
+        Some(_) => list.push(mut dropped, string.from("oidc")),
+        None => {},
+    }
+    let p = need_pack(tx, t, run, s.pack)?
+    list.push(mut fx, Narrow(iface.PackRef(run: run, pack: s.pack, gen: p.gen), take dropped))
+    // Every step that depends on this one, however far, and holds an effectful atom.
+    let n = list.len(f.steps)
+    let mut tainted: List[bool] = list.new()
+    list.fill(mut tainted, n, false)
+    let _ = list.set(mut tainted, wide(at), true)
+    for j in f.order {
+        let mut below = false
+        for d in f.derived[wide(j)].needs {
+            if tainted[wide(d)] {
+                below = true
+            }
+        }
+        if below {
+            let _ = list.set(mut tainted, wide(j), true)
+            let dep = need_step(tx, t, run, j)?
+            let waiting = match dep.state {
+                Blocked(_) => true,
+                Ready => true,
+                _ => false,
+            }
+            if waiting && f.derived[wide(j)].effectful {
+                let da = need_attempt(tx, t, run, j, dep.attempt)?
+                skip(mut tx, t, now, run, j, f.steps[wide(j)].name, take dep, take da,
+                    TaintedUpstream)?
+            }
+        }
+    }
+    settle(mut tx, t, now, run, mut fx)?
+    Ok(take fx)
+}
+
+pub fn revoke(mut tx: store.Tx, t: Tables, by: iface.Subject, run: u64, at: u32, attempt: u32) ->
+    Result[(), Refusal] {
+    let _ = need_rank(tx, t, by, 3, "revoke needs Maintain")?
+    let Some(take lease) = st(store.fetch(tx, t.shell_leases, (run, at, attempt)))? else {
+        return Error(Unknown("shell lease"))
+    }
+    let active = match lease.state {
+        Active => true,
+        _ => false,
+    }
+    if active {
+        let mut next = take lease
+        next.state = Revoked(clone(by))
+        st(store.put(mut tx, t.shell_leases, (run, at, attempt), take next))?
+    }
+    Ok(())
+}
+
+// ---- Deadlines ---------------------------------------------------------------------------------
+
+type Due = LeaseOut(u32) | TimeOut(u32) | Kill(u32) | QueueOut(u32) | Unclaimed(u32) | HoldEnd(
+    u32) | ShellEnd(u32, u32)
+
+/// Every pending deadline of one run, each derived from rows.
+fn deadlines(tx: store.Tx, t: Tables, run: u64) -> Result[List[(u64, Due)], Refusal] {
+    let mut out: List[(u64, Due)] = list.new()
+    let r = need_run(tx, t, run)?
+    if !has_plan(r) {
+        return Ok(take out)
+    }
+    let f = need_frozen(tx, t, r)?
+    let mut i: u32 = 0
+    while i < r.steps {
+        let s = need_step(tx, t, run, i)?
+        let a = need_attempt(tx, t, run, i, s.attempt)?
+        let sp = view f.steps[wide(i)]
+        match a.state {
+            Started => {
+                list.push(mut out, (a.renewed_ms + LEASE_MS, LeaseOut(i)))
+                list.push(mut out, (a.started_ms + wide(sp.timeout_s) * 1000, TimeOut(i)))
+            },
+            Cancelling(_, at) => {
+                list.push(mut out, (at, Kill(i)))
+            },
+            Queued(why) => {
+                let capacity = match why {
+                    Requested => true,
+                    Slot(_) => true,
+                    OldVm(_) => true,
+                    _ => false,
+                }
+                if capacity {
+                    list.push(mut out, (a.queued_ms + wide(sp.queue_s) * 1000, QueueOut(i)))
+                }
+            },
+            Offered => {
+                // §3.4 rule 5: offered, the VM up and idle, and no `start` for 180 s.
+                let p = need_pack(tx, t, run, s.pack)?
+                let mut since = a.offered_ms
+                if p.up_ms > since {
+                    since = p.up_ms
+                }
+                let mut busy = false
+                for j in p.steps {
+                    let other = need_step(tx, t, run, j)?
+                    let oa = need_attempt(tx, t, run, j, other.attempt)?
+                    match other.state {
+                        Active(_) => {
+                            busy = true
+                        },
+                        _ => {},
+                    }
+                    if oa.finished_ms > since {
+                        since = oa.finished_ms
+                    }
+                }
+                if !busy {
+                    list.push(mut out, (since + NEVER_CLAIMED_MS, Unclaimed(s.pack)))
+                }
+            },
+            _ => {},
+        }
+        match s.state {
+            Held(until) => {
+                list.push(mut out, (until, HoldEnd(i)))
+            },
+            _ => {},
+        }
+        match st(store.fetch(tx, t.shell_leases, (run, i, s.attempt)))? {
+            Some(lease) => {
+                let active = match lease.state {
+                    Active => true,
+                    _ => false,
+                }
+                if active {
+                    list.push(mut out, (lease.exp_ms, ShellEnd(i, s.attempt)))
+                }
+            },
+            None => {},
+        }
+        i += 1
+    }
+    Ok(take out)
+}
+
+fn open_run_ids(tx: store.Tx, t: Tables) -> Result[List[u64], Refusal] {
+    let mut rows = store.lookup(tx, t.open_runs, Included(1u8), Included(1u8)) ?=> |e| Store(
+        take e)
+    let mut out: List[u64] = list.new()
+    while let Some((k, _)) = st(store.next_indexed(mut rows))? {
+        list.push(mut out, k)
+    }
+    Ok(take out)
+}
+
+/// The earliest pending deadline, for the shell's one `At` trigger.
+pub fn next_wake(tx: store.Tx, t: Tables) -> Result[Option[u64], Refusal] {
+    let mut soonest: Option[u64] = None
+    let runs = open_run_ids(tx, t)?
+    for run in runs {
+        let ds = deadlines(tx, t, run)?
+        for d in ds {
+            let sooner = match soonest {
+                Some(have) => d.0 < have,
+                None => true,
+            }
+            if sooner {
+                soonest = Some(d.0)
+            }
+        }
+    }
+    Ok(soonest)
+}
+
+fn apply(mut tx: store.Tx, t: Tables, now: u64, run: u64, what: Due, mut fx: List[
+    iface.Effect]) -> Result[(), Refusal] {
+    match what {
+        LeaseOut(i) => {
+            let s = need_step(tx, t, run, i)?
+            lose_pack(mut tx, t, now, run, s.pack, LeaseExpired, Lost, false, mut fx)
+        },
+        TimeOut(i) => {
+            let s = need_step(tx, t, run, i)?
+            let mut a = need_attempt(tx, t, run, i, s.attempt)?
+            a.state = Cancelling(TimedOut, now + GRACE_MS + CANCEL_SLACK_MS)
+            st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))
+        },
+        Kill(i) => {
+            let s = need_step(tx, t, run, i)?
+            lose_pack(mut tx, t, now, run, s.pack, VmLost, Cancelled, false, mut fx)
+        },
+        QueueOut(i) => {
+            let r = need_run(tx, t, run)?
+            let f = need_frozen(tx, t, r)?
+            let mut s = need_step(tx, t, run, i)?
+            let mut a = need_attempt(tx, t, run, i, s.attempt)?
+            let why: String = match a.state {
+                Queued(reason) => match reason {
+                    Slot(w) => match w {
+                        Quota(_, _) => string.from("no capacity within queue_s: quota"),
+                        Capacity(_) => string.from("no capacity within queue_s: host capacity"),
+                        Probe => string.from("no capacity within queue_s: no ready machine"),
+                    },
+                    OldVm(_) => string.from("no capacity within queue_s: old VM not destroyed"),
+                    _ => string.from("no capacity within queue_s"),
+                },
+                _ => string.from("no capacity within queue_s"),
+            }
+            a.state = Cancelled
+            a.finished_ms = now
+            record(mut tx, t, f.steps[wide(i)].name, run, i, s.attempt, a, Stop, false)?
+            st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
+            s.state = Failed(take why)
+            st(store.put(mut tx, t.steps, (run, i), take s))?
+            settle(mut tx, t, now, run, mut fx)
+        },
+        Unclaimed(p) => lose_pack(mut tx, t, now, run, p, NeverClaimed, Lost, false, mut fx),
+        HoldEnd(i) => {
+            let mut s = need_step(tx, t, run, i)?
+            let a = need_attempt(tx, t, run, i, s.attempt)?
+            s.state = Done(exit_of(a))
+            st(store.put(mut tx, t.steps, (run, i), take s))?
+            settle(mut tx, t, now, run, mut fx)
+        },
+        ShellEnd(i, attempt) => {
+            match st(store.fetch(tx, t.shell_leases, (run, i, attempt)))? {
+                Some(lease) => {
+                    let mut next: ShellLease = clone(lease)
+                    next.state = Expired
+                    st(store.put(mut tx, t.shell_leases, (run, i, attempt), take next))
+                },
+                None => Ok(()),
+            }
+        },
+    }
+}
+
+/// Applies every deadline that has passed. With none passed it writes nothing.
+pub fn tick(mut tx: store.Tx, t: Tables, now: u64) -> Result[List[iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let runs = open_run_ids(tx, t)?
+    for run in runs {
+        let mut more = true
+        while more {
+            more = false
+            let ds = deadlines(tx, t, run)?
+            let mut pick: Option[u64] = None
+            for k in 0u64 .. list.len(ds) {
+                let free = match pick {
+                    None => true,
+                    Some(_) => false,
+                }
+                if free && ds[k].0 <= now {
+                    pick = Some(k)
+                }
+            }
+            match pick {
+                Some(k) => {
+                    apply(mut tx, t, now, run, ds[k].1, mut fx)?
+                    more = true
+                },
+                None => {},
+            }
+        }
+    }
+    Ok(take fx)
+}

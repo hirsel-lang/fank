@@ -1,0 +1,929 @@
+// Scheduling (docs/SPEC.md §3.4, §3.6): what a run's rows imply should happen next. `settle` is
+// the one function that moves steps forward; every transition that changes a run calls it, and
+// it is idempotent, so calling it again on unchanged rows changes nothing.
+
+pkg fn wide(x: u32) -> u64 {
+    int.widen(x)
+}
+
+pkg fn narrow(x: u64) -> u32 {
+    int.narrow(x)
+}
+
+pkg fn need_run(tx: store.Tx, t: Tables, run: u64) -> Result[RunRow, Refusal] {
+    let Some(take r) = st(store.fetch(tx, t.runs, run))? else {
+        return Error(Unknown("run"))
+    }
+    Ok(take r)
+}
+
+pkg fn need_step(tx: store.Tx, t: Tables, run: u64, step: u32) -> Result[StepRow, Refusal] {
+    let Some(take r) = st(store.fetch(tx, t.steps, (run, step)))? else {
+        return Error(Unknown("step"))
+    }
+    Ok(take r)
+}
+
+pkg fn need_attempt(tx: store.Tx, t: Tables, run: u64, step: u32, attempt: u32) -> Result[
+    AttemptRow, Refusal] {
+    let Some(take r) = st(store.fetch(tx, t.attempts, (run, step, attempt)))? else {
+        return Error(Unknown("attempt"))
+    }
+    Ok(take r)
+}
+
+pkg fn need_pack(tx: store.Tx, t: Tables, run: u64, pack: u32) -> Result[PackRow, Refusal] {
+    let Some(take r) = st(store.fetch(tx, t.packs, (run, pack)))? else {
+        return Error(Unknown("pack"))
+    }
+    Ok(take r)
+}
+
+pkg fn has_plan(r: RunRow) -> bool {
+    match r.plan {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pkg fn need_frozen(tx: store.Tx, t: Tables, r: RunRow) -> Result[Compiled, Refusal] {
+    match r.plan {
+        Some(d) => match st(store.fetch(tx, t.plans, d.sha256))? {
+            Some(row) => {
+                let c: std.codec.Codec[plan.Plan] = std.codec.of()
+                let decoded = std.codec.decode(c, row.frozen.encoded) ?=> |_| Invalid("plan bytes")
+                let steps: List[plan.Step] = clone(decoded.steps)
+                let derived: List[Derived] = clone(row.derived)
+                let order: List[u32] = clone(row.order)
+                Ok(Compiled(steps: take steps, derived: take derived, order: take order))
+            },
+            None => Error(Unknown("plan")),
+        },
+        None => Error(Unknown("plan")),
+    }
+}
+
+pkg fn need_config(tx: store.Tx, t: Tables) -> Result[Config, Refusal] {
+    let Some(take c) = st(store.cell_fetch(tx, t.config))? else {
+        return Error(Unknown("config"))
+    }
+    Ok(take c)
+}
+
+pkg fn step_done(s: StepState) -> bool {
+    match s {
+        Done(_) => true,
+        Cached(_, _) => true,
+        Skipped(_) => true,
+        Failed(_) => true,
+        _ => false,
+    }
+}
+
+pkg fn exit_ok(e: iface.Exit) -> bool {
+    match e {
+        Code(c) => c == 0,
+        _ => false,
+    }
+}
+
+pkg fn new_attempt(now: u64, take reason: QueueReason) -> AttemptRow {
+    let mut committed: List[u64] = list.new()
+    list.push(mut committed, 0)
+    list.push(mut committed, 0)
+    list.push(mut committed, 0)
+    AttemptRow(state: Queued(take reason), lease: 0, pack_gen: 0, queued_ms: now, offered_ms: 0,
+        started_ms: 0, renewed_ms: 0, finished_ms: 0, committed: take committed, exit: None,
+        taint: None)
+}
+
+/// The `timings` row of an attempt that just ended (§6.3). `a.finished_ms` is already set.
+pkg fn record(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32, attempt: u32,
+    a: AttemptRow, outcome: TimingOutcome, cached: bool) -> Result[(), Refusal] {
+    let mut queue: u64 = 0
+    let mut boot: u64 = 0
+    let mut exec: u64 = 0
+    if a.offered_ms >= a.queued_ms {
+        queue = a.offered_ms - a.queued_ms
+    }
+    if a.started_ms >= a.offered_ms && a.offered_ms > 0 {
+        boot = a.started_ms - a.offered_ms
+    }
+    if a.started_ms > 0 && a.finished_ms >= a.started_ms {
+        exec = a.finished_ms - a.started_ms
+    }
+    st(store.put(mut tx, t.timings, (string.from(name), a.finished_ms, run, step, attempt), TimingRow(
+        outcome: outcome, queue_ms: queue, boot_ms: boot, exec_ms: exec, cached: cached,
+        flaky: false)))
+}
+
+/// A later attempt passed: every earlier attempt of the step that did not is flaky (§6.3).
+pkg fn mark_flaky(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32, attempt: u32) ->
+    Result[(), Refusal] {
+    let mut k: u32 = 0
+    while k < attempt {
+        let prior = need_attempt(tx, t, run, step, k)?
+        let key = (string.from(name), prior.finished_ms, run, step, k)
+        if let Some(take row) = st(store.fetch(tx, t.timings, key))? {
+            let mut next = take row
+            next.flaky = true
+            st(store.put(mut tx, t.timings, key, take next))?
+        }
+        k += 1
+    }
+    Ok(())
+}
+
+pkg fn outcome_of(s: RunState) -> iface.RunOutcome {
+    match s {
+        Done(end) => match end {
+            Success => Success,
+            Failure => Failure,
+            Cancelled => Cancelled,
+            TimedOut => TimedOut,
+        },
+        Superseded(_) => Cancelled,
+        Cancelled(_) => Cancelled,
+        Refused(_) => Refused,
+        _ => Running,
+    }
+}
+
+/// Appends the run's `Head` effect. A run whose commit is not yet known has no head.
+pkg fn head(tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.Effect]) -> Result[(),
+    Refusal] {
+    let r = need_run(tx, t, run)?
+    let sha: plan.Sha = match r.sha {
+        Some(x) => clone(x),
+        None => return Ok(()),
+    }
+    let mut waiting: u32 = 0
+    let mut cached: u32 = 0
+    let mut queue: u64 = 0
+    let mut boot: u64 = 0
+    let mut exec: u64 = 0
+    let mut i: u32 = 0
+    while i < r.steps {
+        let s = need_step(tx, t, run, i)?
+        let a = need_attempt(tx, t, run, i, s.attempt)?
+        match s.state {
+            Cached(_, _) => {
+                cached += 1
+            },
+            _ => {},
+        }
+        match a.state {
+            Queued(_) => {
+                waiting += 1
+            },
+            _ => {},
+        }
+        if a.offered_ms >= a.queued_ms {
+            queue += a.offered_ms - a.queued_ms
+        }
+        if a.started_ms >= a.offered_ms && a.offered_ms > 0 {
+            boot += a.started_ms - a.offered_ms
+        }
+        if a.started_ms > 0 && a.finished_ms >= a.started_ms {
+            exec += a.finished_ms - a.started_ms
+        }
+        i += 1
+    }
+    list.push(mut fx, Head(run, iface.RunSummary(sha: take sha, ref_name: clone(r.ref_name),
+        outcome: outcome_of(r.state), waiting: waiting, updated_ms: now, queue_ms: queue,
+        boot_ms: boot, exec_ms: exec, steps: r.steps, cached_steps: cached, class: r.class)))
+    Ok(())
+}
+
+/// The lowest live run of a group, the holder under `Serialize`.
+pkg fn group_holder(tx: store.Tx, t: Tables, key: String) -> Result[Option[u64], Refusal] {
+    let lo: String = string.from(key)
+    let hi: String = string.from(key)
+    let mut rows = store.lookup(tx, t.by_group, Included(take lo), Included(take hi)) ?=> |e| Store(
+        take e)
+    let mut low: Option[u64] = None
+    while let Some((k, _)) = st(store.next_indexed(mut rows))? {
+        let lower = match low {
+            Some(l) => k < l,
+            None => true,
+        }
+        if lower {
+            low = Some(k)
+        }
+    }
+    Ok(low)
+}
+
+fn group_gate(tx: store.Tx, t: Tables, run: u64, r: RunRow) -> Result[Option[(String, u64)],
+    Refusal] {
+    match r.group {
+        None => Ok(None),
+        Some(g) => match g.strategy {
+            Supersede => Ok(None),
+            Serialize => match group_holder(tx, t, g.key)? {
+                None => Ok(None),
+                Some(holder) => if holder == run {
+                    Ok(None)
+                } else {
+                    Ok(Some((string.from(g.key), holder)))
+                },
+            },
+        },
+    }
+}
+
+pkg fn forge_string(f: plan.Forge) -> Result[String, Refusal] {
+    let mut raw: Bytes = list.new()
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Forge]), f, mut raw) ?=> |_| Invalid(
+        "ref")
+    let out = std.codec.decode((std.codec.of() : std.codec.Codec[String]), raw) ?=> |_| Invalid(
+        "ref")
+    Ok(take out)
+}
+
+fn ref_scope(name: plan.Forge) -> Result[Bytes, Refusal] {
+    let mut out: Bytes = list.new()
+    list.push(mut out, 0u8)
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Forge]), name, mut out) ?=> |_| Invalid(
+        "ref")
+    Ok(take out)
+}
+
+fn pr_scope(n: u32) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, 1u8)
+    list.put_word_be(mut out, n)
+    take out
+}
+
+fn shared_scope() -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, 2u8)
+    take out
+}
+
+/// The scopes a run reads, in order (§3.6): own, base, default, then `Shared`. An `Untrusted`
+/// run's own scope is its pull request's, which no other class reads (§2.5).
+fn read_scopes(tx: store.Tx, t: Tables, r: RunRow) -> Result[List[Bytes], Refusal] {
+    let cfg = need_config(tx, t)?
+    let mut out: List[Bytes] = list.new()
+    list.push(mut out, write_scope(r, false)?)
+    if let Some(b) = r.base_ref {
+        list.push(mut out, ref_scope(b)?)
+    }
+    list.push(mut out, ref_scope(plan.forge(clone(cfg.default_ref)))?)
+    match r.class {
+        Untrusted => {},
+        _ => list.push(mut out, shared_scope()),
+    }
+    Ok(take out)
+}
+
+pkg fn write_scope(r: RunRow, shared: bool) -> Result[Bytes, Refusal] {
+    match r.class {
+        Untrusted => match r.pr {
+            Some(n) => Ok(pr_scope(n)),
+            None => ref_scope(r.ref_name),
+        },
+        Trusted => if shared {
+            Ok(shared_scope())
+        } else {
+            ref_scope(r.ref_name)
+        },
+        Member => ref_scope(r.ref_name),
+    }
+}
+
+/// The broker policy of a step in a run (§4.5): what its pack's lease lets a guest reach.
+pkg fn policy_of(tx: store.Tx, t: Tables, r: RunRow, s: plan.Step) -> Result[iface.BrokerPolicy,
+    Refusal] {
+    let cfg = need_config(tx, t)?
+    let mut routes: List[iface.SlotRoute] = list.new()
+    let mut raw: List[String] = list.new()
+    for u in s.secrets {
+        match u.mode {
+            Brokered(route) => list.push(mut routes, iface.SlotRoute(slot: string.from(u.slot),
+                route: clone(route))),
+            Raw(_) => list.push(mut raw, string.from(u.slot)),
+        }
+    }
+    let own = forge_string(r.ref_name)?
+    let mut read: List[iface.Scope] = list.new()
+    let untrusted = match r.class {
+        Untrusted => true,
+        _ => false,
+    }
+    let mine: iface.Scope = match r.pr {
+        Some(n) => if untrusted {
+            Pr(n)
+        } else {
+            OwnRef(string.from(own))
+        },
+        None => OwnRef(string.from(own)),
+    }
+    list.push(mut read, clone(mine))
+    match r.base_ref {
+        Some(b) => list.push(mut read, OwnRef(forge_string(b)?)),
+        None => {},
+    }
+    list.push(mut read, OwnRef(string.from(cfg.default_ref)))
+    if !untrusted {
+        list.push(mut read, Shared)
+    }
+    let shared = match s.cache {
+        Some(c) => match c.write {
+            Shared => true,
+            OwnRef => false,
+        },
+        None => false,
+    }
+    let trusted = match r.class {
+        Trusted => true,
+        _ => false,
+    }
+    let write: iface.Scope = if shared && trusted {
+        Shared
+    } else {
+        take mine
+    }
+    let egress: List[plan.Dest] = clone(s.egress)
+    let oidc: Option[String] = clone(s.oidc)
+    Ok(iface.BrokerPolicy(routes: take routes, raw: take raw, egress: take egress,
+        cas_read: take read, cas_write: take write, cas_quota_bytes: CAS_QUOTA_BYTES,
+        oidc: take oidc))
+}
+
+fn cache_lookup(mut tx: store.Tx, t: Tables, now: u64, r: RunRow, key: plan.Digest) -> Result[
+    Option[CacheRow], Refusal] {
+    let scopes = read_scopes(tx, t, r)?
+    for s in scopes {
+        let scope: Bytes = clone(s)
+        let digest: Bytes = clone(key.sha256)
+        let k = (take scope, take digest)
+        if let Some(row) = st(store.fetch(tx, t.cache, k))? {
+            let mut hit: CacheRow = clone(row)
+            hit.hit_ms = now
+            let stored: CacheRow = clone(hit)
+            st(store.put(mut tx, t.cache, k, take stored))?
+            return Ok(Some(take hit))
+        }
+    }
+    Ok(None)
+}
+
+/// Requests generation `p.gen` of a pack: the `Demand` effect and the `Requested` row.
+fn demand(mut tx: store.Tx, t: Tables, now: u64, run: u64, r: RunRow, f: Compiled, pack: u32,
+    take p: PackRow, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
+    let mut next = take p
+    let mut total: u64 = 0
+    for i in next.steps {
+        total += wide(f.steps[wide(i)].timeout_s)
+    }
+    let first = next.steps[0]
+    let policy = policy_of(tx, t, r, f.steps[wide(first)])?
+    let driver: plan.Driver = clone(next.driver)
+    list.push(mut fx, Demand(iface.DemandReq(pack: iface.PackRef(run: run, pack: pack,
+        gen: next.gen), class: r.class, driver: take driver, policy: take policy,
+        ttl_ms: total * 1000 + PACK_TTL_SLACK_MS)))
+    next.state = Requested
+    next.vm = None
+    next.requested_ms = now
+    next.creating_ms = 0
+    next.up_ms = 0
+    next.destroyed_ms = 0
+    st(store.put(mut tx, t.packs, (run, pack), take next))
+}
+
+/// Ends a step that will never run: `Skipped(cause)`, its unstarted attempt `Cancelled`.
+pkg fn skip(mut tx: store.Tx, t: Tables, now: u64, run: u64, step: u32, name: String,
+    take s: StepRow, take a: AttemptRow, cause: SkipCause) -> Result[(), Refusal] {
+    let mut row = take s
+    let mut att = take a
+    let pending = match att.state {
+        Queued(_) => true,
+        Offered => true,
+        _ => false,
+    }
+    if pending {
+        att.state = Cancelled
+        att.finished_ms = now
+        record(mut tx, t, name, run, step, row.attempt, att, Stop, false)?
+        st(store.put(mut tx, t.attempts, (run, step, row.attempt), take att))?
+    }
+    row.state = Skipped(cause)
+    st(store.put(mut tx, t.steps, (run, step), take row))
+}
+
+/// Moves one waiting step as far as its rows allow: skipped, blocked, gated, cached, queued on
+/// its pack with the pack's own reason, or offered.
+fn place(mut tx: store.Tx, t: Tables, now: u64, run: u64, r: RunRow, f: Compiled, step: u32,
+    take s: StepRow, gate: Option[(String, u64)], mut fx: List[iface.Effect]) -> Result[(),
+    Refusal] {
+    let sp = view f.steps[wide(step)]
+    let dv = view f.derived[wide(step)]
+    let mut row = take s
+    let mut a = need_attempt(tx, t, run, step, row.attempt)?
+    let mut wait: Option[u32] = None
+    let mut bad: Option[u32] = None
+    for d in dv.needs {
+        let ds = need_step(tx, t, run, d)?
+        match ds.state {
+            Done(e) => {
+                if !exit_ok(e) {
+                    bad = Some(d)
+                }
+            },
+            Cached(_, _) => {},
+            Skipped(_) => {
+                bad = Some(d)
+            },
+            Failed(_) => {
+                bad = Some(d)
+            },
+            Held(_) => {
+                bad = Some(d)
+            },
+            _ => {
+                let first = match wait {
+                    None => true,
+                    Some(_) => false,
+                }
+                if first {
+                    wait = Some(d)
+                }
+            },
+        }
+    }
+    if let Some(d) = bad {
+        return skip(mut tx, t, now, run, step, sp.name, take row, take a, Dep(d))
+    }
+    if let Some(d) = wait {
+        row.state = Blocked(d)
+        a.state = Queued(Dependency(d))
+        st(store.put(mut tx, t.attempts, (run, step, row.attempt), take a))?
+        return st(store.put(mut tx, t.steps, (run, step), take row))
+    }
+    row.state = Ready
+    if let Some(g) = gate {
+        a.state = Queued(InGroup(string.from(g.0), g.1))
+        st(store.put(mut tx, t.attempts, (run, step, row.attempt), take a))?
+        return st(store.put(mut tx, t.steps, (run, step), take row))
+    }
+    // The capacity wait (`queue_s`) starts when nothing but capacity is in the way.
+    let on_capacity = match a.state {
+        Queued(why) => match why {
+            Requested => true,
+            Slot(_) => true,
+            OldVm(_) => true,
+            _ => false,
+        },
+        Offered => true,
+        _ => false,
+    }
+    if !on_capacity {
+        a.queued_ms = now
+    }
+    let key: Option[plan.Digest] = clone(row.cache_key)
+    if let Some(k) = key {
+        if let Some(hit) = cache_lookup(mut tx, t, now, r, k)? {
+            for art in hit.artifacts {
+                st(store.put(mut tx, t.artifacts, (run, step, string.from(art.name)), ArtifactRow(
+                    digest: clone(art.digest), size: art.size, attempt: row.attempt,
+                    promotable: true)))?
+            }
+            row.state = Cached(hit.run, hit.step)
+            a.state = Finished(Code(0))
+            a.exit = Some(Code(0))
+            a.offered_ms = now
+            a.finished_ms = now
+            record(mut tx, t, sp.name, run, step, row.attempt, a, Pass, true)?
+            st(store.put(mut tx, t.attempts, (run, step, row.attempt), take a))?
+            return st(store.put(mut tx, t.steps, (run, step), take row))
+        }
+    }
+    let p = need_pack(tx, t, run, row.pack)?
+    let mut again = false
+    let mut fresh = false
+    match p.state {
+        Planned => {
+            fresh = true
+        },
+        Requested => {
+            a.state = Queued(Requested)
+        },
+        Waiting(w) => {
+            a.state = Queued(Slot(clone(w)))
+        },
+        Up => {
+            let offered = match a.state {
+                Offered => true,
+                _ => false,
+            }
+            if !offered {
+                a.state = Offered
+                a.offered_ms = now
+                a.pack_gen = p.gen
+            }
+        },
+        Destroyed => {
+            again = true
+        },
+        _ => {
+            if dv.effectful {
+                a.state = Queued(OldVm(p.gen))
+            } else {
+                again = true
+            }
+        },
+    }
+    if fresh || again {
+        let mut next: PackRow = clone(p)
+        if again {
+            next.gen = p.gen + 1
+        }
+        demand(mut tx, t, now, run, r, f, row.pack, take next, mut fx)?
+        a.state = Queued(Requested)
+    }
+    st(store.put(mut tx, t.attempts, (run, step, row.attempt), take a))?
+    st(store.put(mut tx, t.steps, (run, step), take row))
+}
+
+fn schedule(mut tx: store.Tx, t: Tables, now: u64, run: u64, r: RunRow, mut fx: List[
+    iface.Effect]) -> Result[(), Refusal] {
+    let f = need_frozen(tx, t, r)?
+    let gate = group_gate(tx, t, run, r)?
+    for i in f.order {
+        let s = need_step(tx, t, run, i)?
+        let waiting = match s.state {
+            Blocked(_) => true,
+            Ready => true,
+            _ => false,
+        }
+        if waiting {
+            place(mut tx, t, now, run, r, f, i, take s, gate, mut fx)?
+        }
+    }
+    Ok(())
+}
+
+pkg fn run_packs(tx: store.Tx, t: Tables, run: u64) -> Result[List[(u32, PackRow)], Refusal] {
+    let mut out: List[(u32, PackRow)] = list.new()
+    let mut rows = store.range(tx, t.packs, Included((run, 0u32)), Included((run,
+        4294967295u32))) ?=> |e| Store(take e)
+    while let Some((k, take p)) = st(store.next_in(tx, mut rows))? {
+        list.push(mut out, (k.1, take p))
+    }
+    Ok(take out)
+}
+
+pkg fn pack_live(s: PackState) -> bool {
+    match s {
+        Requested => true,
+        Waiting(_) => true,
+        Up => true,
+        _ => false,
+    }
+}
+
+/// Emits `Release` for one live pack and leaves it `Draining`, or `Lost` when its work was not
+/// finished.
+pkg fn release(mut tx: store.Tx, t: Tables, run: u64, pack: u32, take p: PackRow,
+    reason: iface.ReleaseReason, take after: PackState, mut fx: List[iface.Effect]) -> Result[(),
+    Refusal] {
+    let mut next = take p
+    if pack_live(next.state) {
+        list.push(mut fx, Release(iface.PackRef(run: run, pack: pack, gen: next.gen), reason))
+        next.state = take after
+        st(store.put(mut tx, t.packs, (run, pack), take next))?
+    }
+    Ok(())
+}
+
+/// Releases every live pack none of whose steps can still run.
+fn drain(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> Result[(),
+    Refusal] {
+    let packs = run_packs(tx, t, run)?
+    for entry in packs {
+        if pack_live(entry.1.state) {
+            let mut idle = true
+            for i in entry.1.steps {
+                let s = need_step(tx, t, run, i)?
+                if !step_done(s.state) {
+                    idle = false
+                }
+            }
+            if idle {
+                let p: PackRow = clone(entry.1)
+                release(mut tx, t, run, entry.0, take p, Finished, Draining, mut fx)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn any_open(tx: store.Tx, t: Tables) -> Result[bool, Refusal] {
+    let mut rows = store.lookup(tx, t.open_runs, Included(1u8), Included(1u8)) ?=> |e| Store(
+        take e)
+    let first = st(store.next_indexed(mut rows))?
+    match first {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// Writes a run's terminal state, publishes its head and lets the next run of its group go.
+pkg fn end_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, take state: RunState,
+    mut fx: List[iface.Effect]) -> Result[(), Refusal] {
+    let mut row = take r
+    row.state = take state
+    row.ended_ms = now
+    let group: Option[plan.Group] = clone(row.group)
+    st(store.put(mut tx, t.runs, run, take row))?
+    head(tx, t, now, run, mut fx)?
+    quiet(mut tx, t, run, mut fx)?
+    if let Some(g) = group {
+        if let Some(holder) = group_holder(tx, t, g.key)? {
+            settle(mut tx, t, now, holder, mut fx)?
+        }
+    }
+    Ok(())
+}
+
+/// Marks an ended run settled once none of its attempts is still being stopped or held, and
+/// says `Idle` when that leaves the repository with nothing open.
+fn quiet(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> Result[(),
+    Refusal] {
+    let r = need_run(tx, t, run)?
+    if run_live(r.state) || r.settled {
+        return Ok(())
+    }
+    if has_plan(r) {
+        let mut i: u32 = 0
+        while i < r.steps {
+            let s = need_step(tx, t, run, i)?
+            if !step_done(s.state) {
+                return Ok(())
+            }
+            i += 1
+        }
+    }
+    let mut row: RunRow = clone(r)
+    row.settled = true
+    st(store.put(mut tx, t.runs, run, take row))?
+    if !any_open(tx, t)? {
+        list.push(mut fx, Idle)
+    }
+    Ok(())
+}
+
+fn conclude(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.Effect]) ->
+    Result[(), Refusal] {
+    let r = need_run(tx, t, run)?
+    let going = match r.state {
+        Admitted => true,
+        Running => true,
+        _ => false,
+    }
+    if !going {
+        return quiet(mut tx, t, run, mut fx)
+    }
+    let mut end: RunEnd = Success
+    let mut i: u32 = 0
+    while i < r.steps {
+        let s = need_step(tx, t, run, i)?
+        match s.state {
+            Done(e) => {
+                let got: RunEnd = match e {
+                    Code(c) => if c == 0 {
+                        Success
+                    } else {
+                        Failure
+                    },
+                    TimedOut => TimedOut,
+                    Cancelled => Cancelled,
+                    _ => Failure,
+                }
+                end = worse(end, got)
+            },
+            Cached(_, _) => {},
+            Skipped(_) => {},
+            Failed(_) => {
+                end = worse(end, Failure)
+            },
+            _ => return Ok(()),
+        }
+        i += 1
+    }
+    end_run(mut tx, t, now, run, take r, Done(end), mut fx)
+}
+
+/// `Failure` outranks `TimedOut`, which outranks `Cancelled`, which outranks `Success`.
+fn worse(a: RunEnd, b: RunEnd) -> RunEnd {
+    if end_rank(b) > end_rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn end_rank(e: RunEnd) -> u8 {
+    match e {
+        Success => 0,
+        Cancelled => 1,
+        TimedOut => 2,
+        Failure => 3,
+    }
+}
+
+pkg fn settle(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.Effect]) ->
+    Result[(), Refusal] {
+    let r = need_run(tx, t, run)?
+    let going = match r.state {
+        Admitted => true,
+        Running => true,
+        _ => false,
+    }
+    if going {
+        schedule(mut tx, t, now, run, r, mut fx)?
+    }
+    drain(mut tx, t, run, mut fx)?
+    conclude(mut tx, t, now, run, mut fx)
+}
+
+/// Stops a live run (§3.4 rule 8, §3.6 `Supersede`). A superseded run's attempts end at this
+/// commit and its packs are released; a cancelled run's started attempts get their grace period.
+pkg fn stop_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, how: Halt, mut fx: List[
+    iface.Effect]) -> Result[(), Refusal] {
+    let r = need_run(tx, t, run)?
+    if !run_live(r.state) {
+        return Ok(())
+    }
+    let hard = match how {
+        Super(_) => true,
+        _ => false,
+    }
+    if has_plan(r) {
+        let f = need_frozen(tx, t, r)?
+        let mut i: u32 = 0
+        while i < r.steps {
+            let mut s = need_step(tx, t, run, i)?
+            let mut a = need_attempt(tx, t, run, i, s.attempt)?
+            let name = view f.steps[wide(i)].name
+            match s.state {
+                Active(_) => if hard {
+                    a.state = Superseded
+                    a.finished_ms = now
+                    record(mut tx, t, name, run, i, s.attempt, a, Stop, false)?
+                    st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
+                    s.state = Skipped(RunEnded)
+                    st(store.put(mut tx, t.steps, (run, i), take s))?
+                } else {
+                    let started = match a.state {
+                        Started => true,
+                        _ => false,
+                    }
+                    if started {
+                        a.state = Cancelling(Cancelled, now + GRACE_MS + CANCEL_SLACK_MS)
+                        st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
+                    }
+                },
+                Held(_) => {
+                    s.state = Done(exit_of(a))
+                    st(store.put(mut tx, t.steps, (run, i), take s))?
+                },
+                Undecided(_) => {
+                    s.state = Skipped(RunEnded)
+                    st(store.put(mut tx, t.steps, (run, i), take s))?
+                },
+                Blocked(_) => {
+                    if hard {
+                        a.state = Superseded
+                    } else {
+                        a.state = Cancelled
+                    }
+                    a.finished_ms = now
+                    record(mut tx, t, name, run, i, s.attempt, a, Stop, false)?
+                    st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
+                    s.state = Skipped(RunEnded)
+                    st(store.put(mut tx, t.steps, (run, i), take s))?
+                },
+                Ready => {
+                    if hard {
+                        a.state = Superseded
+                    } else {
+                        a.state = Cancelled
+                    }
+                    a.finished_ms = now
+                    record(mut tx, t, name, run, i, s.attempt, a, Stop, false)?
+                    st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
+                    s.state = Skipped(RunEnded)
+                    st(store.put(mut tx, t.steps, (run, i), take s))?
+                },
+                _ => {},
+            }
+            i += 1
+        }
+        if hard {
+            let packs = run_packs(tx, t, run)?
+            for entry in packs {
+                release(mut tx, t, run, entry.0, clone(entry.1), Superseded, Draining, mut fx)?
+            }
+        }
+    }
+    let state: RunState = match how {
+        Super(by) => Superseded(by),
+        ByUser(by) => Cancelled(clone(by)),
+        Closed => Done(Cancelled),
+    }
+    drain(mut tx, t, run, mut fx)?
+    end_run(mut tx, t, now, run, take r, take state, mut fx)
+}
+
+/// A pack's VM is gone or must go (§3.4 rules 4–6). Its started attempt is `Lost`: a pure step
+/// gets a new attempt at once, an effectful one waits for a person. `released` says the slot
+/// is already destroyed, so there is nothing to release.
+pkg fn lose_pack(mut tx: store.Tx, t: Tables, now: u64, run: u64, pack: u32, cause: LostCause,
+    reason: iface.ReleaseReason, destroyed: bool, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
+    let r = need_run(tx, t, run)?
+    let f = need_frozen(tx, t, r)?
+    let p = need_pack(tx, t, run, pack)?
+    let unclaimed = match cause {
+        NeverClaimed => true,
+        AgentLeft => true,
+        _ => false,
+    }
+    for i in p.steps {
+        let mut s = need_step(tx, t, run, i)?
+        let mut a = need_attempt(tx, t, run, i, s.attempt)?
+        let sp = view f.steps[wide(i)]
+        let started = match a.state {
+            Started => true,
+            _ => false,
+        }
+        let offered = match a.state {
+            Offered => true,
+            _ => false,
+        }
+        let stopping = match a.state {
+            Cancelling(_, _) => true,
+            _ => false,
+        }
+        let held = match s.state {
+            Held(_) => true,
+            _ => false,
+        }
+        if started || (offered && unclaimed) {
+            a.state = Lost(clone(cause))
+            a.finished_ms = now
+            record(mut tx, t, sp.name, run, i, s.attempt, a, Gone, false)?
+            st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
+            if started && f.derived[wide(i)].effectful {
+                s.state = Undecided(s.attempt)
+            } else if s.attempt < AUTO_RETRIES {
+                s.attempt = s.attempt + 1
+                s.state = Ready
+                st(store.put(mut tx, t.attempts, (run, i, s.attempt), new_attempt(now, Requested)))?
+            } else {
+                s.state = Failed("lost on every attempt")
+            }
+            st(store.put(mut tx, t.steps, (run, i), take s))?
+        } else if stopping {
+            let exit: iface.Exit = match a.state {
+                Cancelling(e, _) => clone(e),
+                _ => Cancelled,
+            }
+            a.state = Cancelled
+            let kept: iface.Exit = clone(exit)
+            a.exit = Some(take kept)
+            a.finished_ms = now
+            record(mut tx, t, sp.name, run, i, s.attempt, a, Stop, false)?
+            st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
+            s.state = Done(take exit)
+            st(store.put(mut tx, t.steps, (run, i), take s))?
+        } else if offered {
+            a.state = Queued(Requested)
+            st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
+        } else if held {
+            s.state = Done(exit_of(a))
+            st(store.put(mut tx, t.steps, (run, i), take s))?
+        }
+    }
+    if destroyed {
+        let mut next: PackRow = clone(p)
+        next.state = Destroyed
+        next.destroyed_ms = now
+        st(store.put(mut tx, t.packs, (run, pack), take next))?
+    } else {
+        let q: PackRow = clone(p)
+        release(mut tx, t, run, pack, take q, reason, Lost, mut fx)?
+    }
+    settle(mut tx, t, now, run, mut fx)
+}
+
+/// The exit an ended attempt recorded.
+pkg fn exit_of(a: AttemptRow) -> iface.Exit {
+    match a.exit {
+        Some(e) => clone(e),
+        None => AgentError("no exit recorded"),
+    }
+}

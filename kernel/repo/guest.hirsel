@@ -1,0 +1,414 @@
+// The guest wire calls (docs/SPEC.md §4.2) as transitions. The caller is a pack token's subject,
+// `PackRef`; every call names `(run, step, attempt)` and, after `start`, the fence. A call that
+// does not match the rows is answered `Stale` and writes nothing (§3.4 rule 3).
+
+type Seat {
+    step: StepRow,
+    attempt: AttemptRow,
+    pack: PackRow
+}
+
+/// The rows a guest call speaks for, when the pack token still names the live generation of
+/// the pack that owns the step, and the step's current attempt is the one named.
+fn seat(tx: store.Tx, t: Tables, pack: iface.PackRef, at: iface.StepRef) -> Result[Option[Seat],
+    Refusal] {
+    if at.run != pack.run {
+        return Ok(None)
+    }
+    let Some(take s) = st(store.fetch(tx, t.steps, (at.run, at.step)))? else {
+        return Ok(None)
+    }
+    if s.pack != pack.pack || s.attempt != at.attempt {
+        return Ok(None)
+    }
+    let Some(take p) = st(store.fetch(tx, t.packs, (pack.run, pack.pack)))? else {
+        return Ok(None)
+    }
+    let up = match p.state {
+        Up => true,
+        _ => false,
+    }
+    if p.gen != pack.gen || !up {
+        return Ok(None)
+    }
+    let Some(take a) = st(store.fetch(tx, t.attempts, (at.run, at.step, at.attempt)))? else {
+        return Ok(None)
+    }
+    Ok(Some(Seat(step: take s, attempt: take a, pack: take p)))
+}
+
+/// The steps of a pack whose items are due on its queue: `Offered` (§3.4 rule 1). This is what
+/// a `claim` on the pack's queue can hand out.
+pub fn due(tx: store.Tx, t: Tables, pack: iface.PackRef) -> Result[List[iface.StepRef], Refusal] {
+    let mut out: List[iface.StepRef] = list.new()
+    let Some(take p) = st(store.fetch(tx, t.packs, (pack.run, pack.pack)))? else {
+        return Ok(take out)
+    }
+    let up = match p.state {
+        Up => true,
+        _ => false,
+    }
+    if p.gen != pack.gen || !up {
+        return Ok(take out)
+    }
+    for i in p.steps {
+        let s = need_step(tx, t, pack.run, i)?
+        let a = need_attempt(tx, t, pack.run, i, s.attempt)?
+        let offered = match a.state {
+            Offered => true,
+            _ => false,
+        }
+        if offered {
+            list.push(mut out, iface.StepRef(run: pack.run, step: i, attempt: s.attempt))
+        }
+    }
+    Ok(take out)
+}
+
+fn stale[R]() -> Result[Out[Result[R, iface.Refused]], Refusal] {
+    Ok(Out(reply: Error(Stale), effects: list.new()))
+}
+
+/// The text of an event field a step asked for in its environment (§2.3).
+fn event_text(e: EventRow, field: plan.EventText) -> plan.Forge {
+    match field {
+        Ref => clone(e.ref_name),
+        Author => clone(e.author),
+        Title => match e.title {
+            Some(text) => clone(text),
+            None => plan.forge(string.new()),
+        },
+    }
+}
+
+/// `start`: commits `Offered → Started(lease + 1)`. Only its reply carries the step's commands,
+/// environment and inputs (§3.4 rule 2).
+pub fn start(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef, at: iface.StepRef) ->
+    Result[Out[Result[iface.StepSpec, iface.Refused]], Refusal] {
+    let Some(take here) = seat(tx, t, pack, at)? else {
+        return stale()
+    }
+    let offered = match here.attempt.state {
+        Offered => true,
+        _ => false,
+    }
+    if !offered {
+        return stale()
+    }
+    let mut fx: List[iface.Effect] = list.new()
+    let mut r = need_run(tx, t, at.run)?
+    let f = need_frozen(tx, t, r)?
+    let sp = view f.steps[wide(at.step)]
+    let dv = view f.derived[wide(at.step)]
+    let ek = event_key(r.event)?
+    let Some(take event) = st(store.fetch(tx, t.events, ek))? else {
+        return Error(Unknown("event"))
+    }
+    let mut a: AttemptRow = clone(here.attempt)
+    a.state = Started
+    a.lease = a.lease + 1
+    a.started_ms = now
+    a.renewed_ms = now
+    let fence = a.lease
+    st(store.put(mut tx, t.attempts, (at.run, at.step, at.attempt), take a))?
+    let mut s: StepRow = clone(here.step)
+    s.state = Active(at.attempt)
+    st(store.put(mut tx, t.steps, (at.run, at.step), take s))?
+    let admitted = match r.state {
+        Admitted => true,
+        _ => false,
+    }
+    if admitted {
+        r.state = Running
+        st(store.put(mut tx, t.runs, at.run, take r))?
+        head(tx, t, now, at.run, mut fx)?
+    }
+    let mut env: List[iface.EnvVar] = list.new()
+    for e in sp.env {
+        let value: iface.EnvValue = match e.value {
+            Lit(v) => Lit(string.from(v)),
+            FromEvent(field) => Tainted(event_text(event, field)),
+        }
+        list.push(mut env, iface.EnvVar(name: string.from(e.name), value: take value))
+    }
+    let mut slots: List[String] = list.new()
+    for u in sp.secrets {
+        list.push(mut slots, string.from(u.slot))
+    }
+    let mut inputs: List[iface.Artifact] = list.new()
+    for i in dv.inputs {
+        let name: String = string.from(i.1)
+        match st(store.fetch(tx, t.artifacts, (at.run, i.0, name)))? {
+            Some(art) => list.push(mut inputs, iface.Artifact(name: string.from(i.1),
+                digest: clone(art.digest), size: art.size)),
+            None => {},
+        }
+    }
+    let mut outputs: List[iface.ArtifactOut] = list.new()
+    for o in sp.outputs {
+        list.push(mut outputs, iface.ArtifactOut(name: string.from(o.artifact), path: string.from(
+            o.path)))
+    }
+    let commands: List[List[String]] = clone(sp.run)
+    let egress: List[plan.Dest] = clone(sp.egress)
+    let spec = iface.StepSpec(fence: fence, commands: take commands, env: take env,
+        workdir: string.from(sp.name), timeout_ms: wide(sp.timeout_s) * 1000, grace_ms: GRACE_MS,
+        flush_ms: FLUSH_MS, chunk_max: CHUNK_MAX, log_cap: LOG_CAP, slots: take slots,
+        egress: take egress, inputs: take inputs, outputs: take outputs, shell_allowed: true)
+    Ok(Out(reply: Ok(take spec), effects: take fx))
+}
+
+/// `renew`: extends the lease of a started attempt, or tells a cancelled one to stop.
+pub fn renew(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef, at: iface.StepRef,
+    fence: u32) -> Result[Out[Result[RenewReply, iface.Refused]], Refusal] {
+    let Some(take here) = seat(tx, t, pack, at)? else {
+        return stale()
+    }
+    if here.attempt.lease != fence {
+        return stale()
+    }
+    match here.attempt.state {
+        Started => {
+            let mut a: AttemptRow = clone(here.attempt)
+            a.renewed_ms = now
+            st(store.put(mut tx, t.attempts, (at.run, at.step, at.attempt), take a))?
+            Ok(Out(reply: Ok(Continue), effects: list.new()))
+        },
+        Cancelling(_, _) => Ok(Out(reply: Ok(Cancel(GRACE_MS)), effects: list.new())),
+        _ => stale(),
+    }
+}
+
+/// `append` (§5.1): idempotent on resend, gapless, and it renews the lease. The append that
+/// would pass the cap is refused and ends the step.
+pub fn append(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef, at: iface.StepRef,
+    fence: u32, stream: u8, offset: u64, data: Bytes) -> Result[Out[Result[u64, iface.Refused]],
+    Refusal] {
+    let Some(take here) = seat(tx, t, pack, at)? else {
+        return stale()
+    }
+    if here.attempt.lease != fence {
+        return stale()
+    }
+    let started = match here.attempt.state {
+        Started => true,
+        _ => false,
+    }
+    let stopping = match here.attempt.state {
+        Cancelling(_, _) => true,
+        _ => false,
+    }
+    if !started && !stopping {
+        return stale()
+    }
+    if stream > 2 {
+        return Ok(Out(reply: Error(Denied("no such stream")), effects: list.new()))
+    }
+    if list.len(data) > CHUNK_MAX {
+        return Ok(Out(reply: Error(Denied("chunk too large")), effects: list.new()))
+    }
+    let c = here.attempt.committed[int.widen(stream)]
+    let mut a: AttemptRow = clone(here.attempt)
+    let next = match st(logs.append(mut tx, t.log_chunks, at, stream, c, LOG_CAP, offset, data, now))? {
+        Ack(n) => n,
+        Gap(n) => {
+            return Ok(Out(reply: Error(Gap(n)), effects: list.new()))
+        },
+        LogCap => {
+            if started {
+                a.state = Cancelling(AgentError("log cap exceeded"), now + GRACE_MS + CANCEL_SLACK_MS)
+                st(store.put(mut tx, t.attempts, (at.run, at.step, at.attempt), take a))?
+            }
+            return Ok(Out(reply: Error(LogCap), effects: list.new()))
+        },
+    }
+    let _ = list.set(mut a.committed, int.widen(stream), next)
+    if started {
+        a.renewed_ms = now
+    }
+    st(store.put(mut tx, t.attempts, (at.run, at.step, at.attempt), take a))?
+    Ok(Out(reply: Ok(next), effects: list.new()))
+}
+
+/// The answer to a fenced `finish`: done, or stream `stream` has only `committed` bytes durable
+/// and the agent resends from there and finishes again.
+pub type Finish: codec + send = Done | Behind(stream: u8, committed: u64)
+
+/// `finish`: the fenced completion. `ends[s]` is how many bytes the agent wrote to stream `s`;
+/// any that is not all committed answers `Behind`. Writes the attempt's end, its artifacts, the
+/// cache row of a clean pure success, and what that makes ready.
+pub fn finish(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef, at: iface.StepRef,
+    fence: u32, exit: iface.Exit, ends: List[u64], artifacts: List[iface.Artifact]) -> Result[Out[
+    Result[Finish, iface.Refused]], Refusal] {
+    let Some(take here) = seat(tx, t, pack, at)? else {
+        return stale()
+    }
+    if here.attempt.lease != fence {
+        return stale()
+    }
+    let started = match here.attempt.state {
+        Started => true,
+        _ => false,
+    }
+    let stopping = match here.attempt.state {
+        Cancelling(_, _) => true,
+        _ => false,
+    }
+    if !started && !stopping {
+        return stale()
+    }
+    let mut i: u64 = 0
+    while i < list.len(ends) && i < 3 {
+        if ends[i] != here.attempt.committed[i] {
+            let which: u8 = int.narrow(i)
+            return Ok(Out(reply: Ok(Behind(stream: which, committed: here.attempt.committed[i])),
+                effects: list.new()))
+        }
+        i += 1
+    }
+    let mut fx: List[iface.Effect] = list.new()
+    let r = need_run(tx, t, at.run)?
+    let f = need_frozen(tx, t, r)?
+    let sp = view f.steps[wide(at.step)]
+    let dv = view f.derived[wide(at.step)]
+    let mut a: AttemptRow = clone(here.attempt)
+    let mut s: StepRow = clone(here.step)
+    // A cancelled or timed-out attempt ends with the exit the controller chose.
+    let ended: iface.Exit = match here.attempt.state {
+        Cancelling(chosen, _) => clone(chosen),
+        _ => clone(exit),
+    }
+    let ok = exit_ok(ended)
+    let clean = match a.taint {
+        None => true,
+        Some(_) => false,
+    }
+    for art in artifacts {
+        st(store.put(mut tx, t.artifacts, (at.run, at.step, string.from(art.name)), ArtifactRow(
+            digest: clone(art.digest), size: art.size, attempt: at.attempt,
+            promotable: ok && clean)))?
+    }
+    let kept: iface.Exit = clone(ended)
+    a.exit = Some(take kept)
+    a.finished_ms = now
+    if stopping {
+        a.state = Cancelled
+        record(mut tx, t, sp.name, at.run, at.step, at.attempt, a, Stop, false)?
+    } else if ok {
+        a.state = Finished(clone(ended))
+        record(mut tx, t, sp.name, at.run, at.step, at.attempt, a, Pass, false)?
+        mark_flaky(mut tx, t, sp.name, at.run, at.step, at.attempt)?
+    } else {
+        a.state = Finished(clone(ended))
+        record(mut tx, t, sp.name, at.run, at.step, at.attempt, a, Fail, false)?
+    }
+    st(store.put(mut tx, t.attempts, (at.run, at.step, at.attempt), take a))?
+    let hold: u32 = match sp.on_failure {
+        Hold(seconds) => seconds,
+        Fail => 0,
+    }
+    if started && !ok && hold > 0 {
+        s.state = Held(now + wide(hold) * 1000)
+    } else {
+        s.state = Done(clone(ended))
+    }
+    let key: Option[plan.Digest] = clone(s.cache_key)
+    st(store.put(mut tx, t.steps, (at.run, at.step), take s))?
+    if started && ok && clean && !dv.effectful {
+        match key {
+            Some(k) => {
+                let shared = match sp.cache {
+                    Some(c) => match c.write {
+                        Shared => true,
+                        OwnRef => false,
+                    },
+                    None => false,
+                }
+                let scope = write_scope(r, shared)?
+                let digest: Bytes = clone(k.sha256)
+                let arts: List[iface.Artifact] = clone(artifacts)
+                st(store.put(mut tx, t.cache, (take scope, take digest), CacheRow(run: at.run,
+                    step: at.step, attempt: at.attempt, artifacts: take arts, written_ms: now,
+                    hit_ms: 0)))?
+            },
+            None => {},
+        }
+    }
+    settle(mut tx, t, now, at.run, mut fx)?
+    Ok(Out(reply: Ok(Done), effects: take fx))
+}
+
+/// `leave`: the agent has no more work. A pack with nothing left is released; one that still
+/// had steps to run is lost, and those steps are retried on a new generation.
+pub fn leave(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef) -> Result[List[
+    iface.Effect], Refusal] {
+    let mut fx: List[iface.Effect] = list.new()
+    let Some(take p) = st(store.fetch(tx, t.packs, (pack.run, pack.pack)))? else {
+        return Ok(take fx)
+    }
+    let up = match p.state {
+        Up => true,
+        _ => false,
+    }
+    if p.gen != pack.gen || !up {
+        return Ok(take fx)
+    }
+    let mut busy = false
+    for i in p.steps {
+        let s = need_step(tx, t, pack.run, i)?
+        if !step_done(s.state) {
+            busy = true
+        }
+    }
+    if busy {
+        lose_pack(mut tx, t, now, pack.run, pack.pack, AgentLeft, Lost, false, mut fx)?
+    } else {
+        release(mut tx, t, pack.run, pack.pack, take p, Finished, Draining, mut fx)?
+        settle(mut tx, t, now, pack.run, mut fx)?
+    }
+    Ok(take fx)
+}
+
+/// The one row of the `control` subscription: whether the pack still has work, the step being
+/// cancelled, and the shell grant, each read from rows.
+pub fn control(tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef) -> Result[Control,
+    Refusal] {
+    let mut out = Control(open: false, cancel: None, shell: None)
+    let Some(take p) = st(store.fetch(tx, t.packs, (pack.run, pack.pack)))? else {
+        return Ok(take out)
+    }
+    let up = match p.state {
+        Up => true,
+        _ => false,
+    }
+    if p.gen != pack.gen || !up {
+        return Ok(take out)
+    }
+    for i in p.steps {
+        let s = need_step(tx, t, pack.run, i)?
+        let a = need_attempt(tx, t, pack.run, i, s.attempt)?
+        if !step_done(s.state) {
+            out.open = true
+        }
+        match a.state {
+            Cancelling(_, _) => {
+                out.cancel = Some((i, GRACE_MS))
+            },
+            _ => {},
+        }
+        match st(store.fetch(tx, t.shell_leases, (pack.run, i, s.attempt)))? {
+            Some(lease) => {
+                let active = match lease.state {
+                    Active => true,
+                    _ => false,
+                }
+                if active && now < lease.exp_ms {
+                    out.shell = Some(ShellGrant(step: i, attempt: s.attempt, user: clone(
+                        lease.user), exp_ms: lease.exp_ms))
+                }
+            },
+            None => {},
+        }
+    }
+    Ok(take out)
+}

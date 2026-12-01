@@ -1,0 +1,366 @@
+// Rows, tables and inputs of the pure Repo kernel (docs/SPEC.md §3.1–3.2). Every transition in
+// this package has the shape `fn(mut tx, t: Tables, now_ms, input) -> Result[.., Refusal]`:
+// no grant, no clock, no randomness. Time is an argument and every id comes from a row.
+
+pub const LEASE_MS: u64 = 90000
+
+pub const NEVER_CLAIMED_MS: u64 = 180000
+
+pub const GRACE_MS: u64 = 30000
+
+/// After `Cancelling`, the pack is released this long after the grace period whatever the agent does.
+pub const CANCEL_SLACK_MS: u64 = 10000
+
+pub const FLUSH_MS: u64 = 2000
+
+pub const CHUNK_MAX: u64 = 131072
+
+pub const LOG_CAP: u64 = 1073741824
+
+pub const PACK_BUDGET_S: u64 = 3600
+
+/// Bytes one pack may upload to the content-addressed store (§4.5 row 4).
+pub const CAS_QUOTA_BYTES: u64 = 10737418240
+
+/// Automatic retries of one step after `Lost` (§3.4 rule 6).
+pub const AUTO_RETRIES: u32 = 2
+
+pub const SHELL_LEASE_MS: u64 = 1800000
+
+pub const DAY_MS: u64 = 86400000
+
+pub const EVENT_RETENTION_MS: u64 = 1209600000
+
+/// Token lifetime beyond the pack's summed timeouts: 600 s to boot and 300 s to drain (§4.1).
+pub const PACK_TTL_SLACK_MS: u64 = 900000
+
+pub type Refusal = Unknown(String) | Denied(String) | Invalid(String) | Store(store.Error)
+
+/// What a transition with a wire reply returns: the reply and the effects of the same commit.
+pub type Out[R] {
+    reply: R,
+    effects: List[iface.Effect]
+}
+
+pub type RunEnd: codec + send = Success | Failure | Cancelled | TimedOut
+
+pub type RefusedWhy: codec + send = NoPipeline(String) | BadPlan(evaluator.Invalid)
+
+pub type RunState: codec + send = Evaluating | NeedsApproval(plan.Digest) | Admitted | Running |
+    Done(RunEnd) | Superseded(u64) | Cancelled(iface.Subject) | Refused(RefusedWhy)
+
+pub type EventKind: codec + send = PushEvent | PullRequestEvent | ManualEvent | ScheduleEvent
+
+pub type EventRow: codec + send {
+    kind: EventKind,
+    received_ms: u64,
+    sha: Option[plan.Sha],
+    run: Option[u64],
+    ref_name: plan.Forge,
+    title: Option[plan.Forge],
+    author: plan.Forge
+}
+
+pub type RunRow: codec + send {
+    event: iface.EventKey,
+    sha: Option[plan.Sha],
+    base: Option[plan.Sha],
+    ref_name: plan.Forge,
+    base_ref: Option[plan.Forge],
+    pr: Option[u32],
+    class: iface.Class,
+    plan: Option[plan.Digest],
+    state: RunState,
+    group: Option[plan.Group],
+    author_email: String,
+    steps: u32,
+    created_ms: u64,
+    admitted_ms: u64,
+    ended_ms: u64,
+    settled: bool
+}
+
+/// What the kernel derives once from a frozen plan's step: its dependencies as step indexes
+/// (`needs` and the steps named by `inputs`), its inputs by index, and its retry class (§2.4).
+pub type Derived: codec + send {
+    needs: List[u32],
+    inputs: List[(u32, String)],
+    effectful: bool
+}
+
+/// The value of `plans[digest]`: the evaluator's frozen plan (canonical bytes, diff, admission)
+/// and the kernel's index over it. `order` lists the steps dependencies first. Immutable.
+pub type PlanRow: codec + send {
+    frozen: evaluator.Frozen,
+    derived: List[Derived],
+    order: List[u32]
+}
+
+/// A plan row with its steps decoded.
+pkg type Compiled {
+    steps: List[plan.Step],
+    derived: List[Derived],
+    order: List[u32]
+}
+
+pub type SkipCause: codec + send = Dep(u32) | TaintedUpstream | RunEnded
+
+pub type StepState: codec + send = Blocked(u32) | Ready | Active(u32) | Done(iface.Exit) |
+    Cached(u64, u32) | Skipped(SkipCause) | Undecided(u32) | Held(u64) | Failed(String)
+
+pub type StepRow: codec + send {
+    pack: u32,
+    attempt: u32,
+    state: StepState,
+    cache_key: Option[plan.Digest]
+}
+
+/// The stored answer to "why is this waiting" (§3.4).
+pub type QueueReason: codec + send = Dependency(u32) | InGroup(String, u64) | Approval | Requested |
+    Slot(iface.WaitReason) | OldVm(u32)
+
+pub type LostCause: codec + send = NeverClaimed | LeaseExpired | VmLost | SlotStuck(String) |
+    AgentLeft
+
+pub type AttemptState: codec + send = Queued(QueueReason) | Offered | Started | Cancelling(
+    iface.Exit, u64) | Finished(iface.Exit) | Lost(LostCause) | Cancelled | Superseded
+
+pub type Taint: codec + send = Shell(iface.Subject, u64)
+
+pub type AttemptRow: codec + send {
+    state: AttemptState,
+    lease: u32,
+    pack_gen: u32,
+    queued_ms: u64,
+    offered_ms: u64,
+    started_ms: u64,
+    renewed_ms: u64,
+    finished_ms: u64,
+    committed: List[u64],
+    exit: Option[iface.Exit],
+    taint: Option[Taint]
+}
+
+pub type PackState: codec + send = Planned | Requested | Waiting(iface.WaitReason) | Up | Draining |
+    Destroyed | Lost
+
+pub type PackRow: codec + send {
+    gen: u32,
+    steps: List[u32],
+    driver: plan.Driver,
+    policy: plan.Digest,
+    state: PackState,
+    vm: Option[String],
+    requested_ms: u64,
+    creating_ms: u64,
+    up_ms: u64,
+    destroyed_ms: u64
+}
+
+pub type ArtifactRow: codec + send {
+    digest: plan.Digest,
+    size: u64,
+    attempt: u32,
+    promotable: bool
+}
+
+pub type CacheRow: codec + send {
+    run: u64,
+    step: u32,
+    attempt: u32,
+    artifacts: List[iface.Artifact],
+    written_ms: u64,
+    hit_ms: u64
+}
+
+pub type ApprovalRow: codec + send {
+    by: iface.Subject,
+    at_ms: u64,
+    sha: plan.Sha,
+    plan: plan.Digest,
+    diff: plan.Digest
+}
+
+/// The mirror of one `FleetDirectory.members` row. A removed member keeps its row with no
+/// permission, so an older `version` still changes nothing.
+pub type MemberRow: codec + send {
+    email: String,
+    permission: Option[iface.Permission],
+    version: u64
+}
+
+pub type ShellState: codec + send = Active | Revoked(iface.Subject) | Expired
+
+pub type ShellLease: codec + send {
+    user: iface.Subject,
+    reason: String,
+    granted_ms: u64,
+    exp_ms: u64,
+    state: ShellState
+}
+
+pub type TimingOutcome: codec + send = Pass | Fail | Stop | Gone
+
+pub type TimingRow: codec + send {
+    outcome: TimingOutcome,
+    queue_ms: u64,
+    boot_ms: u64,
+    exec_ms: u64,
+    cached: bool,
+    flaky: bool
+}
+
+pub type DailyRow: codec + send {
+    runs: u64,
+    pass: u64,
+    fail: u64,
+    cancelled: u64,
+    cached: u64,
+    flaky: u64,
+    p50_ms: u64,
+    p95_ms: u64,
+    queue_p95_ms: u64
+}
+
+/// Repository settings the kernel reads: set at creation and on change by `FleetDirectory`.
+/// A trusted ref is an exact name or a prefix ending in `*`.
+pub type Config: codec + send {
+    trusted_refs: List[String],
+    default_ref: String,
+    closure: plan.Digest
+}
+
+pub type Tables: shareable + send {
+    config: store.Cell[Config],
+    events: store.Table[Bytes, EventRow],
+    runs: store.Table[u64, RunRow],
+    open_runs: store.Index[u8, u64, RunRow, ()],
+    by_group: store.Index[String, u64, RunRow, ()],
+    by_sha: store.Index[String, u64, RunRow, ()],
+    plans: store.Table[Bytes, PlanRow],
+    steps: store.Table[(u64, u32), StepRow],
+    attempts: store.Table[(u64, u32, u32), AttemptRow],
+    packs: store.Table[(u64, u32), PackRow],
+    log_chunks: logs.Chunks,
+    artifacts: store.Table[(u64, u32, String), ArtifactRow],
+    cache: store.Table[(Bytes, Bytes), CacheRow],
+    approvals: store.Table[u64, ApprovalRow],
+    members: store.Table[String, MemberRow],
+    shell_leases: store.Table[(u64, u32, u32), ShellLease],
+    timings: store.Table[(String, u64, u64, u32, u32), TimingRow],
+    step_daily: store.Table[(u64, String), DailyRow]
+}
+
+pub fn run_live(s: RunState) -> bool {
+    match s {
+        Evaluating => true,
+        NeedsApproval(_) => true,
+        Admitted => true,
+        Running => true,
+        _ => false,
+    }
+}
+
+fn open_of(_k: u64, r: RunRow) -> Result[List[u8], Capacity] {
+    let mut out: List[u8] = list.new()
+    if !r.settled {
+        list.push(mut out, 1u8)
+    }
+    Ok(take out)
+}
+
+fn group_of(_k: u64, r: RunRow) -> Result[List[String], Capacity] {
+    let mut out: List[String] = list.new()
+    if run_live(r.state) {
+        if let Some(g) = r.group {
+            list.push(mut out, clone(g.key))
+        }
+    }
+    Ok(take out)
+}
+
+fn sha_of(_k: u64, r: RunRow) -> Result[List[String], Capacity] {
+    let mut out: List[String] = list.new()
+    if let Some(s) = r.sha {
+        list.push(mut out, string.from(plan.sha_hex(s)))
+    }
+    Ok(take out)
+}
+
+pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let config = store.declare_cell(mut d, "config", (std.codec.of() : std.codec.Codec[Config]))?
+    let events_decl = store.declare_table(mut d, "events", std.codec.key_bytes(), (std.codec.of() : std.codec.Codec[EventRow]))?
+    let events = store.finish(mut d, take events_decl)?
+    let mut runs_decl = store.declare_table(mut d, "runs", std.codec.key_u64(), (std.codec.of() : std.codec.Codec[RunRow]))?
+    let open_runs = store.index(mut d, mut runs_decl, "open", Many, code.describe(open_of), std.codec.key_u8())?
+    let by_group = store.index(mut d, mut runs_decl, "by_group", Many, code.describe(group_of), std.codec.key_string())?
+    let by_sha = store.index(mut d, mut runs_decl, "by_sha", Many, code.describe(sha_of), std.codec.key_string())?
+    let runs = store.finish(mut d, take runs_decl)?
+    let plans_decl = store.declare_table(mut d, "plans", std.codec.key_bytes(), (std.codec.of() : std.codec.Codec[PlanRow]))?
+    let plans = store.finish(mut d, take plans_decl)?
+    let steps_decl = store.declare_table(mut d, "steps", (std.codec.key_of() : std.codec.Key[(u64, u32)]), (std.codec.of() : std.codec.Codec[StepRow]))?
+    let steps = store.finish(mut d, take steps_decl)?
+    let attempts_decl = store.declare_table(mut d, "attempts", (std.codec.key_of() : std.codec.Key[(u64, u32, u32)]), (std.codec.of() : std.codec.Codec[AttemptRow]))?
+    let attempts = store.finish(mut d, take attempts_decl)?
+    let packs_decl = store.declare_table(mut d, "packs", (std.codec.key_of() : std.codec.Key[(u64, u32)]), (std.codec.of() : std.codec.Codec[PackRow]))?
+    let packs = store.finish(mut d, take packs_decl)?
+    let log_chunks = logs.declare(mut d)?
+    let artifacts_decl = store.declare_table(mut d, "artifacts", (std.codec.key_of() : std.codec.Key[(u64, u32, String)]), (std.codec.of() : std.codec.Codec[ArtifactRow]))?
+    let artifacts = store.finish(mut d, take artifacts_decl)?
+    let cache_decl = store.declare_table(mut d, "cache", (std.codec.key_of() : std.codec.Key[(Bytes, Bytes)]), (std.codec.of() : std.codec.Codec[CacheRow]))?
+    let cache = store.finish(mut d, take cache_decl)?
+    let approvals_decl = store.declare_table(mut d, "approvals", std.codec.key_u64(), (std.codec.of() : std.codec.Codec[ApprovalRow]))?
+    let approvals = store.finish(mut d, take approvals_decl)?
+    let members_decl = store.declare_table(mut d, "members", std.codec.key_string(), (std.codec.of() : std.codec.Codec[MemberRow]))?
+    let members = store.finish(mut d, take members_decl)?
+    let shell_leases_decl = store.declare_table(mut d, "shell_leases", (std.codec.key_of() : std.codec.Key[(u64, u32, u32)]), (std.codec.of() : std.codec.Codec[ShellLease]))?
+    let shell_leases = store.finish(mut d, take shell_leases_decl)?
+    let timings_decl = store.declare_table(mut d, "timings", (std.codec.key_of() : std.codec.Key[(String, u64, u64, u32, u32)]), (std.codec.of() : std.codec.Codec[TimingRow]))?
+    let timings = store.finish(mut d, take timings_decl)?
+    let step_daily_decl = store.declare_table(mut d, "step_daily", (std.codec.key_of() : std.codec.Key[(u64, String)]), (std.codec.of() : std.codec.Codec[DailyRow]))?
+    let step_daily = store.finish(mut d, take step_daily_decl)?
+    Ok(Tables(config: take config, events: take events, runs: take runs, open_runs: take open_runs, by_group: take by_group, by_sha: take by_sha, plans: take plans, steps: take steps, attempts: take attempts, packs: take packs, log_chunks: take log_chunks, artifacts: take artifacts, cache: take cache, approvals: take approvals, members: take members, shell_leases: take shell_leases, timings: take timings, step_daily: take step_daily))
+}
+
+pkg fn st[T](take r: Result[T, store.Error]) -> Result[T, Refusal] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(take e) => Error(Store(take e)),
+    }
+}
+
+// ---- Inputs ------------------------------------------------------------------------------------
+
+/// A `Fetch` result with the pipeline evaluated at head and, when there is one, at base. The
+/// kernel freezes and admits it itself (`evaluator.freeze`), with the class it assigned.
+pub type Evaluated: send {
+    sha: plan.Sha,
+    author_email: String,
+    oids: List[iface.OidPath],
+    head: plan.Plan,
+    base: Option[plan.Plan]
+}
+
+/// The completion of a `Fetch` effect, after the shell has evaluated the pipeline it read.
+pub type FetchOutcome: send = Missing(String) | Planned(Evaluated)
+
+pub type RenewReply: codec + send = Continue | Cancel(u64)
+
+pub type ShellGrant: codec + send {
+    step: u32,
+    attempt: u32,
+    user: iface.Subject,
+    exp_ms: u64
+}
+
+/// The one row of the `control` subscription (§4.2).
+pub type Control: codec + send {
+    open: bool,
+    cancel: Option[(u32, u64)],
+    shell: Option[ShellGrant]
+}
+
+pub type Resolution: codec + send = Rerun | MarkFailed
+
+/// Why a run stops before its steps end.
+pkg type Halt = Super(u64) | ByUser(iface.Subject) | Closed
