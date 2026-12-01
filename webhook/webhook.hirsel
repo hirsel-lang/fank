@@ -69,7 +69,8 @@ pub fn signed(key: Secret, fields: List[Field], body: Bytes) -> bool {
     if string.byte_len(digits) != 64 {
         return false
     }
-    let Some(tag) = std.hex.decode(string.as_bytes(digits)) else {
+    let mut tag: Bytes = list.new()
+    if !std.hex.decode(mut tag, string.as_bytes(digits)) {
         return false
     }
     match secret.verify_hmac_sha256(key, body, tag) {

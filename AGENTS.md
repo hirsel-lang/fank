@@ -6,13 +6,17 @@ The design is [docs/SPEC.md](docs/SPEC.md). Its section numbers (§) are the ref
 
 fank builds against the Hirsel toolchain at the commit in `HIRSEL-PIN`.
 
-Toolchain on the lane host (Kiln RE), from a Hirsel checkout at that commit:
+Toolchain on the lane host (Kiln RE), from a Hirsel checkout at that commit. `//:hirsel-toolchain` panics while building the fleet helpers (Hirsel Compiler 6293), so build the base bundle plus the two toolchain packages fank depends on, `store` and `runner`:
 
 ```sh
 python3 tools/buck2/project_config.py && python3 tools/buck2/prepare.py
-.buck2/bin/buck2 build //:hirsel-toolchain --show-full-output   # prints <bundle>
-export HIRSEL=<bundle>/hirsel
+.buck2/bin/buck2 build --target-platforms //tools/buck2:release //:hirsel-toolchain-base \
+    //:toolchain-package-store //:toolchain-package-runner --show-full-output
+mkdir -p <dir> && tar -xf <base.tar> -C <dir> && cp <store-1.hpkg> <runner-1.hpkg> <dir>/core-packages/
+export HIRSEL=<dir>/hirsel
 ```
+
+The lane host keeps that bundle at `/workspace/code/fank-toolchain/<first 8 of HIRSEL-PIN>/`.
 
 Anywhere else, `ci/install-hirsel.sh` builds the pin with Hirsel's Cargo installer. That is what CI does.
 
@@ -23,6 +27,19 @@ TMPDIR=/dev/shm/fank-$USER HIRSEL=$HIRSEL ci/laws.sh   # from the repository roo
 ```
 
 That runs `hirsel check <member> --locked` for every member of `hirsel.hcfg`, then `hirsel test <member> --locked --test-timeout 300` for each member that declares `tests`, then `evaluator/refused.sh`, which checks each pipeline in `evaluator/pipelines/` and requires the refusal (or acceptance) its first line names. `hirsel check .` is refused: the root is a workspace, not a package. For one member: `$HIRSEL check plan`. For one law: `$HIRSEL test plan --exact hirsel.ai/fank_plan@1/fank_plan/<name>`. A change to any member's dependencies rewrites `hirsel.lock`; commit it.
+
+**`--release` for the laws (lane 10025, Hirsel 8eb5e3b7, cold: fresh `XDG_CACHE_HOME` and no `.hirsel-core/`).** `ci/laws.sh` takes 732 s without `--release` and 1115 s with it, so the script does not pass it. Checks take about 52 s either way. The `laws` member dominates: 626 s against 967 s, because its release compile costs more than the release run saves. Per-law run time, dev → release:
+
+| Law | dev | release |
+|---|---|---|
+| `host_capacity_never_exceeded` | 52.5 s | 18.6 s |
+| `no_leaked_vm` | 40.8 s | 10.5 s |
+| `quota_never_exceeded` | 16.8 s | 4.3 s |
+| `rollup_equals_recompute` | 4.2 s | 1.2 s |
+| `repo/*` (8 laws) | 1.3–1.8 s each | 0.32–0.58 s each |
+| `delivery_forwarded_once`, `member_change_takes_effect` | 0.9, 1.1 s | 0.32, 0.33 s |
+
+When iterating on one slow simulation law, `--release` pays off: `$HIRSEL test laws --locked --release --filter <law>`.
 
 Lane 10000 proved the scaffold with the toolchain at `HIRSEL-PIN` built by Buck2 on Kiln RE: every member accepted, and `sha_admits_only_object_ids` passed.
 

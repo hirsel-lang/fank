@@ -52,7 +52,7 @@ fn hex_tag(key: Bytes, body: Bytes) -> String {
         list.push(mut raw, tag[i])
     }
     let mut s = string.from("sha256=")
-    string.push(mut s, std.hex.encode(raw))
+    std.hex.encode(mut s, raw)
     s
 }
 
@@ -89,7 +89,11 @@ fn case_gen() -> std.prop.Gen[Case] {
         let tamper = std.prop.draw(mut s, tamper_gen())
         Case(key: take key, body: take body, tamper)
     }, fn(c: Case, mut out: String) {
-        string.push(mut out, "key \(std.hex.encode(c.key)) body \(std.hex.encode(c.body)) ")
+        string.push(mut out, "key ")
+        std.hex.encode(mut out, c.key)
+        string.push(mut out, " body ")
+        std.hex.encode(mut out, c.body)
+        string.push(mut out, " ")
         match c.tamper {
             Body(at, x) => string.push(mut out, "Body(\(at), \(x))"),
             Tag(at) => string.push(mut out, "Tag(\(at))"),

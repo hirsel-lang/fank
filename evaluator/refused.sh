@@ -31,6 +31,7 @@ cat > "$scratch/guest/hirsel.hcfg" <<'HCFG'
 pkg_v1.Package(
     name: "local/guest",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
     charge: ChargeV1,
     sources: [("pipeline.hirsel", "pipeline")],
     dependencies: [

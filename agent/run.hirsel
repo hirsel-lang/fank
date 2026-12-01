@@ -366,7 +366,7 @@ fn bearer(token: String) -> List[std.http_client.Header] {
 fn cas_url(broker: String, sha256: Bytes) -> String {
     let mut u = string.from(broker)
     string.push(mut u, "/cas/sha256/")
-    string.push(mut u, std.hex.encode(sha256))
+    std.hex.encode(mut u, sha256)
     u
 }
 
@@ -649,7 +649,7 @@ fn put_file(job: Outputs, path: String, sum: Bytes, size: u64) -> Result[(), Str
     let mut c = connect(job.net, job.clock, site, until_ns)?
     let mut target: String = clone(site.base)
     string.push(mut target, "/cas/sha256/")
-    string.push(mut target, std.hex.encode(sum))
+    std.hex.encode(mut target, sum)
     let req = std.http_client.Request(method: "PUT", target: take target, headers: bearer(
         job.token), body: Fixed(size))
     std.http_client.start(mut c, take req, until_ns) ?=> |_| "fank-agent: output upload failed"
@@ -698,7 +698,9 @@ fn broker_site(url: String) -> Result[Site, String] {
     let Some(scheme) = u.scheme else {
         return Error(BAD_BROKER)
     }
-    let tls = match string.to_lower(string.slice(url, scheme.start, scheme.end)) {
+    let mut scheme_name = string.new()
+    string.push_lower(mut scheme_name, string.slice(url, scheme.start, scheme.end))
+    let tls = match scheme_name {
         "https" => true,
         "http" => false,
         _ => return Error(BAD_BROKER),
@@ -734,8 +736,10 @@ fn broker_site(url: String) -> Result[Site, String] {
     while string.ends_with(base, "/") {
         string.truncate(mut base, string.byte_len(base) - 1)
     }
-    Ok(Site(tls: tls, host: string.to_lower(string.slice(url, span.start, span.end)), port: port,
-        authority: string.from(string.slice(url, from, u.path.start)), base: take base))
+    let mut host = string.new()
+    string.push_lower(mut host, string.slice(url, span.start, span.end))
+    Ok(Site(tls: tls, host: take host, port: port, authority: string.from(string.slice(url, from,
+        u.path.start)), base: take base))
 }
 
 fn connect(net: Net, clock: Clock, site: Site, until_ns: u64) -> Result[std.http_client.Connection,

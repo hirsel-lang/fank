@@ -1,6 +1,5 @@
 // hirsel.ai/fank_plan: the pipeline SDK (docs/SPEC.md §2.3). A pipeline is one pure function
 // `pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan`; everything it can name is here.
-
 /// Text that came from outside (a ref name, a title, a login), in its stored and wire form.
 /// Host code holds it in rows and messages. A pipeline never receives one: its `Event` carries
 /// the same text as `Tainted`.
@@ -138,7 +137,8 @@ pub fn image(hex: String) -> Digest {
             fail("an image digest is 64 lowercase hex digits")
         }
     }
-    let Some(raw) = std.hex.decode(string.as_bytes(hex)) else {
+    let mut raw: Bytes = list.new()
+    if !std.hex.decode(mut raw, string.as_bytes(hex)) {
         fail("an image digest is 64 hex digits")
     }
     Digest(sha256: take raw)
@@ -165,7 +165,6 @@ pub type Route: codec + send {
 }
 
 // ---- Event -----------------------------------------------------------------------------------
-
 pub type EventKind: send = Push | Tag | PullRequest | Schedule(u32) | Manual
 
 /// What a pipeline is evaluated against. `changed` is the exact tree diff against `base`.
@@ -192,7 +191,6 @@ pub fn changed_matches(ev: Event, pattern: String) -> bool {
 }
 
 // ---- Plan ------------------------------------------------------------------------------------
-
 /// An event text a step may receive in its environment. The plan names the field; the
 /// controller reads the text from the event row when it starts the step, so a plan holds no
 /// outside text and its digest does not move with a title.
@@ -274,7 +272,6 @@ pub type Plan: codec + send {
 }
 
 // ---- Builders --------------------------------------------------------------------------------
-
 pub fn new() -> Plan {
     Plan(steps: list.new(), schedules: list.new())
 }
@@ -330,7 +327,8 @@ pub fn raw_secret(mut s: Step, slot: String, env_name: String) {
 }
 
 pub fn takes(mut s: Step, from_step: String, artifact: String) {
-    list.push(mut s.inputs, StepInput(step: string.from(from_step), artifact: string.from(artifact)))
+    list.push(mut s.inputs, StepInput(step: string.from(from_step), artifact: string.from(
+        artifact)))
 }
 
 pub fn gives(mut s: Step, artifact: String, path: String) {

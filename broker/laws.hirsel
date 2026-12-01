@@ -144,7 +144,7 @@ fn split_path(path: String) -> List[String] {
 }
 
 fn naive_segment_ok(seg: String) -> bool {
-    let low = string.to_lower(seg)
+    let low = lowered(seg)
     !(seg == "." || seg == ".." || std.string.contains(seg, "\\") || std.string.contains(low,
         "%2e") || std.string.contains(low, "%2f") || std.string.contains(low, "%5c"))
 }
@@ -238,7 +238,8 @@ fn guest_fields() -> List[(String, Bytes)] {
 fn no_credential_off_route() -> Result[(), ()] {
     std.prop.check(std.prop.Config(seed: 1, cases: 3000, max_choices: 4096, max_rejects: 1000,
         max_shrinks: 1000, gen_steps: 1000000, case_steps: 10000000, case_bytes: 262144,
-        sim_seed: None, replay: None), probe_gen(), fn(p: Probe) -> Result[(), String] {
+        edge_cases: 4, sim_seed: None, replay: None), probe_gen(), fn(p: Probe) -> Result[(),
+        String] {
         let expect = naive(p)
         match decide(p.policy, p.verb, p.target, p.length, 0) {
             Inject(f) => {
@@ -259,7 +260,7 @@ fn no_credential_off_route() -> Result[(), ()] {
                             protected += 1
                         },
                         Public(_) => {
-                            let low = string.to_lower(h.name)
+                            let low = lowered(h.name)
                             if low == "authorization" || low == "cookie" {
                                 return Error("forwarded a guest credential field")
                             }

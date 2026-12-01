@@ -580,7 +580,8 @@ fn fake_broker(take job: (Listener, Clock)) -> Result[Received, String] waits {
     let target = nth_word(lines[0], 1)
     let mut len: Option[u64] = None
     for line in lines {
-        let lower = string.to_lower(line)
+        let mut lower = string.new()
+        string.push_lower(mut lower, line)
         if string.starts_with(lower, "content-length:") {
             let v = nth_word(string.from(string.slice(lower, 15, string.byte_len(lower))), 0)
             len = Some(std.int.parse_uint(v, 10) ?=> |_| "fake broker: bad Content-Length")
@@ -658,7 +659,7 @@ fn upload_streams_from_the_file(work: Dir, clock: Clock, tasks: Tasks, net: Net)
         return Error("the upload did not report success")
     }
     let mut target = string.from("/v1/cas/sha256/")
-    string.push(mut target, std.hex.encode(want))
+    std.hex.encode(mut target, want)
     if seen.method != "PUT" || seen.target != target {
         return Error("the upload went to the wrong route")
     }

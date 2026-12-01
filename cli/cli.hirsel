@@ -64,7 +64,9 @@ pub fn parse(argv: List[String]) -> Result[Command, String] {
                 if let Some(_) = args.sha {
                     return Error("--sha given twice")
                 }
-                if string.byte_len(value) != 40 || std.hex.decode(string.as_bytes(value)) == None {
+                let mut raw: Bytes = list.new()
+                if string.byte_len(value) != 40 || !std.hex.decode(mut raw, string.as_bytes(
+                    value)) {
                     return Error("--sha needs 40 hex digits")
                 }
                 args.sha = Some(string.from(value))

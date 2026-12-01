@@ -73,7 +73,8 @@ fn next_line(b: Bytes, at: u64) -> Result[(Line, u64), GitError] {
     if at + 4 > n {
         return Error(Protocol("truncated pkt-line length"))
     }
-    let Some(raw) = std.hex.decode(list.slice(b, at, at + 4)) else {
+    let mut raw: Bytes = list.new()
+    if !std.hex.decode(mut raw, list.slice(b, at, at + 4)) {
         return Error(Protocol("bad pkt-line length"))
     }
     let len = wide(raw[0]) * 256 + wide(raw[1])
@@ -236,7 +237,9 @@ fn hex20(sum: Inline[u8, 20]) -> String {
     for i in 0u64 .. 20 {
         list.push(mut raw, sum[i])
     }
-    std.hex.encode(raw)
+    let mut out = string.new()
+    std.hex.encode(mut out, raw)
+    out
 }
 
 /// The git object id: SHA-1 of `<kind> <len>\0<data>`.
@@ -262,7 +265,7 @@ fn inflate(pack: Bytes, at: u64, end: u64, size: u64) -> Result[(Bytes, u64), Gi
     let mut out: Bytes = list.with_capacity(size + 1)
     let mut pos = at
     loop {
-        let step = match std.flate.decode_step(mut d, pack, pos, end, mut out) {
+        let step = match std.flate.decode_step(mut d, mut out, pack, pos, end) {
             Ok(s) => s,
             Error(_) => return Error(Pack("corrupt zlib stream")),
         }
@@ -351,10 +354,10 @@ pub fn unpack(pack: Bytes) -> Result[Objects, GitError] {
                 if at + 20 > end {
                     return Error(Pack("truncated base id"))
                 }
-                let mut raw: Bytes = list.new()
-                list.append(mut raw, list.slice(pack, at, at + 20))
+                let mut id = string.new()
+                std.hex.encode(mut id, list.slice(pack, at, at + 20))
                 at += 20
-                Ref(std.hex.encode(raw))
+                Ref(take id)
             },
             _ => return Error(Pack("bad object type")),
         }
@@ -596,15 +599,15 @@ pub fn tree_entries(objects: Objects, oid: String) -> Result[List[TreeEntry], Gi
         list.append(mut mode_raw, list.slice(d, at, sp))
         let mut name_raw: Bytes = list.new()
         list.append(mut name_raw, list.slice(d, sp + 1, nul))
-        let mut id_raw: Bytes = list.new()
-        list.append(mut id_raw, list.slice(d, nul + 1, nul + 21))
+        let mut entry_oid = string.new()
+        std.hex.encode(mut entry_oid, list.slice(d, nul + 1, nul + 21))
         let Ok(take mode) = string.from_utf8(take mode_raw) else {
             return Error(Pack("bad tree mode"))
         }
         let Ok(take name) = string.from_utf8(take name_raw) else {
             return Error(Pack("tree entry name is not UTF-8"))
         }
-        list.push(mut out, TreeEntry(mode: take mode, name: take name, oid: std.hex.encode(id_raw)))
+        list.push(mut out, TreeEntry(mode: take mode, name: take name, oid: take entry_oid))
         at = nul + 21
     }
     Ok(out)

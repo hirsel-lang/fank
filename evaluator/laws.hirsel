@@ -1,8 +1,6 @@
 // Laws of admission (docs/SPEC.md §8.2). `forge_cannot_reach_argv` is a compile refusal, so
 // its cases are the pipelines under `refused/`, run by `refused.sh`.
-
 // ---- Generated plans -------------------------------------------------------------------------
-
 type Growth = AddEgress(u64) | AddSecret | SetOidc | ShareCache | HoldOnFailure | AddStep
 
 type Draw {
@@ -115,9 +113,9 @@ fn show_case(d: Draw, mut out: String) {
     } else {
         " (no base) unused="
     })
-    string.push(mut out, std.hex.encode(option.unwrap(encode(d.base))))
+    std.hex.encode(mut out, option.unwrap(encode(d.base)))
     string.push(mut out, " head=")
-    string.push(mut out, std.hex.encode(option.unwrap(encode(d.head))))
+    std.hex.encode(mut out, option.unwrap(encode(d.head)))
     string.push(mut out, " grow=")
     string.push_u64(mut out, match d.grow {
         AddEgress(h) => h,
@@ -170,8 +168,8 @@ fn grown(p: plan.Plan, g: Growth, at: u64) -> (plan.Plan, Option[Atom]) {
             if had {
                 (take q, None)
             } else {
-                (take q, Some(Atom(step: take name, kind: Secret(string.from("deploy"),
-                    host_name(2), take methods, take paths))))
+                (take q, Some(Atom(step: take name, kind: Secret(string.from("deploy"), host_name(
+                    2), take methods, take paths))))
             }
         },
         SetOidc => {
@@ -337,7 +335,6 @@ fn untrusted_ceiling() -> Result[(), ()] {
 }
 
 // ---- Validation ------------------------------------------------------------------------------
-
 fn chain(edges: List[(u64, u64)], steps: u64) -> plan.Plan {
     let mut p = plan.new()
     for i in 0u64 .. steps {

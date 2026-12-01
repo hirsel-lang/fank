@@ -10,10 +10,11 @@ fn unhex(text: String) -> Bytes {
             list.push(mut digits, c)
         }
     }
-    match std.hex.decode(digits) {
-        Some(take b) => take b,
-        None => fail("bad fixture hex"),
+    let mut b: Bytes = list.new()
+    if !std.hex.decode(mut b, digits) {
+        fail("bad fixture hex")
     }
+    b
 }
 
 fn ofs_pack() -> Bytes {

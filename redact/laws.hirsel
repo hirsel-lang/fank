@@ -1,6 +1,5 @@
 // Laws of the streaming replacer (SPEC §5.4, §8.2). Oracle: a naive search for every needle at
 // every position of the whole unsplit input, with overlapping occurrences merged into one `***`.
-
 type Case {
     set: List[Bytes],
     input: Bytes,
@@ -223,7 +222,7 @@ fn encoded_law(e: Encoded) -> Result[(), String] {
     list.append(mut whole, e.secret)
     list.append(mut whole, e.after)
     let mut text: Bytes = list.new()
-    std.base64.encode(whole, mut text)
+    std.base64.encode_bytes(mut text, whole)
     // The Base64 digits whose six bits all come from the secret.
     let a = list.len(e.before) * 8
     let z = a + list.len(e.secret) * 8
