@@ -1,0 +1,775 @@
+// The observatory as one Runner HTTP Place (docs/SPEC.md §6): page shells on raw routes, live
+// regions on managed routes (one `query_as` subscription each), and the run actions as keyed
+// operations. Reading is anonymous; every action needs a signed-in Caller with `Write` (§6.5).
+// ---------------------------------------------------------------- actions (§6.6)
+pub type ActRefusal: codec + send = SignIn | NoPermission | NoRun | Finished | Stored
+
+fn act_stored[T](take _e: T) -> ActRefusal {
+    Stored
+}
+
+fn writer(tx: store.Tx, h: Tables, caller: runner.Caller) -> Result[String, ActRefusal] {
+    if !signed_in(caller) {
+        return Error(SignIn)
+    }
+    let who = permission(tx, h, caller) ?=> act_stored
+    if !may_write(who) {
+        return Error(NoPermission)
+    }
+    match string.from_utf8(std.http.copy_bytes(caller.subject)) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(NoPermission),
+    }
+}
+
+fn head_of(r: RunRow, now_ms: u64) -> RunHead {
+    RunHead(repo: string.from("hirsel-lang/fank"), sha: clone(r.sha), ref_name: clone(r.ref_name),
+        state: clone(r.state), waiting: string.new(), updated_ms: now_ms)
+}
+
+fn is_over(s: RunState) -> bool {
+    match s {
+        Done(_) => true,
+        Superseded(_) => true,
+        CancelledBy(_) => true,
+        RefusedFor(_) => true,
+        _ => false,
+    }
+}
+
+/// Cancel run (§3.4 rule 8): every attempt not yet finished becomes `Cancelling`, and the run
+/// is `Cancelled(by)`.
+pub fn cancel(mut tx: store.Tx, h: Tables, caller: runner.Caller, take run: u64) -> Result[(),
+    ActRefusal] {
+    let who = writer(tx, h, caller)?
+    let at = now(tx, h) ?=> act_stored
+    let Some(take found) = store.fetch(tx, h.runs, run) ?=> act_stored else {
+        return Error(NoRun)
+    }
+    let mut r = take found
+    if is_over(r.state) {
+        return Error(Finished)
+    }
+    let mut open: List[((u64, u32, u32), AttemptRow)] = list.new()
+    {
+        let mut attempts = store.range(tx, h.attempts, Included((run, 0u32, 0u32)), Excluded((run +
+            1u64, 0u32, 0u32))) ?=> act_stored
+        while let Some((key, a)) = store.next_in(tx, mut attempts) ?=> act_stored {
+            let live = match a.state {
+                Queued(_) => true,
+                Offered => true,
+                Started(_) => true,
+                _ => false,
+            }
+            if live {
+                list.push(mut open, (key, take a))
+            }
+        }
+    }
+    for (key, a) in open {
+        let mut next: AttemptRow = clone(a)
+        next.state = Cancelling
+        store.put(mut tx, h.attempts, key, take next) ?=> act_stored
+    }
+    r.state = CancelledBy(take who)
+    r.ended_ms = at
+    store.put(mut tx, h.run_heads, (string.from("hirsel-lang/fank"), run), head_of(r,
+        at)) ?=> act_stored
+    store.put(mut tx, h.runs, run, take r) ?=> act_stored
+    Ok(())
+}
+
+/// Rerun all (§6.6): a new run on the same `sha` and plan, waiting for evaluation.
+pub fn rerun(mut tx: store.Tx, h: Tables, caller: runner.Caller, take run: u64) -> Result[u64,
+    ActRefusal] {
+    let who = writer(tx, h, caller)?
+    let at = now(tx, h) ?=> act_stored
+    let Some(old) = store.fetch(tx, h.runs, run) ?=> act_stored else {
+        return Error(NoRun)
+    }
+    let fresh = {
+        let mut newest = store.range_reverse(tx, h.runs, Unbounded, Unbounded) ?=> act_stored
+        match store.next_in(tx, mut newest) ?=> act_stored {
+            Some((n, _)) => n + 1u64,
+            None => 1u64,
+        }
+    }
+    let mut trigger = string.from("rerun of #")
+    string.push_u64(mut trigger, run)
+    let made = RunRow(trigger: take trigger, sha: clone(old.sha), ref_name: clone(old.ref_name),
+        pr: old.pr, class: old.class, state: Evaluating, created_ms: at, admitted_ms: 0u64,
+        ended_ms: 0u64, grown: clone(old.grown), author: take who)
+    let mut steps: List[(u32, StepRow)] = list.new()
+    {
+        let mut rows = store.range(tx, h.steps, Included((run, 0u32)), Excluded((run + 1u64,
+            0u32))) ?=> act_stored
+        while let Some(((_, step), s)) = store.next_in(tx, mut rows) ?=> act_stored {
+            list.push(mut steps, (step, take s))
+        }
+    }
+    for (step, s) in steps {
+        let state: StepState = if list.len(s.needs) == 0u64 {
+            Ready
+        } else {
+            Blocked(s.needs[0])
+        }
+        store.put(mut tx, h.steps, (fresh, step), StepRow(name: clone(s.name), needs: clone(
+            s.needs), pack: s.pack, attempt: 0u32, state, cache_key: None,
+            effectful: s.effectful)) ?=> act_stored
+    }
+    store.put(mut tx, h.run_heads, (string.from("hirsel-lang/fank"), fresh), head_of(made,
+        at)) ?=> act_stored
+    store.put(mut tx, h.runs, fresh, take made) ?=> act_stored
+    Ok(fresh)
+}
+
+// ---------------------------------------------------------------- registration
+const ENTRY_BYTES: u64 = 4194304u64
+
+const MIB: u64 = 1048576u64
+
+// Fleet and stats read every host, slot span and terminal attempt in their window.
+const WIDE_BYTES: u64 = 32u64 * MIB
+
+/// The observatory's queries and actions.
+pub fn place(mut r: runner.Registry[(), Tables]) -> Result[(), runner.RegisterError] {
+    runner.query_as(mut r, code.describe(fleet), runner.slots(), WIDE_BYTES, runner.DEFAULT_STEPS *
+        16u64)?
+    runner.query_as(mut r, code.describe(runs_list), runs_slots(), ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(run_view), runner.slots(), ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(log_tail), log_slots(), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(repo_stats), runner.slots(), WIDE_BYTES,
+        runner.DEFAULT_STEPS * 16u64)?
+    runner.transact_recovered(mut r, code.describe(cancel), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(rerun), ENTRY_BYTES, runner.DEFAULT_STEPS)
+}
+
+/// `place` plus the fixture generator, for the local development serve.
+pub fn dev_place(mut r: runner.Registry[(), Tables]) -> Result[(), runner.RegisterError] {
+    place(mut r)?
+    runner.transact_recovered(mut r, code.describe(seed), 64u64 * MIB, runner.DEFAULT_STEPS *
+        256u64)
+}
+
+fn fleet_key() -> Bytes {
+    runner.client.view_entry_key(runner.client.query_as_entry(code.describe(fleet), runner.slots()))
+}
+
+fn runs_key() -> Bytes {
+    runner.client.view_entry_key(runner.client.query_as_entry(code.describe(runs_list),
+        runs_slots()))
+}
+
+fn run_key() -> Bytes {
+    runner.client.view_entry_key(runner.client.query_as_entry(code.describe(run_view),
+        runner.slots()))
+}
+
+fn log_key() -> Bytes {
+    runner.client.view_entry_key(runner.client.query_as_entry(code.describe(log_tail), log_slots()))
+}
+
+fn stats_key() -> Bytes {
+    runner.client.view_entry_key(runner.client.query_as_entry(code.describe(repo_stats),
+        runner.slots()))
+}
+
+fn cancel_key() -> Bytes {
+    runner.client.entry_key(runner.client.transact_entry(code.describe(cancel)))
+}
+
+fn rerun_key() -> Bytes {
+    runner.client.entry_key(runner.client.transact_entry(code.describe(rerun)))
+}
+
+fn seed_key() -> Bytes {
+    runner.client.entry_key(runner.client.transact_entry(code.describe(seed)))
+}
+
+// ---------------------------------------------------------------- request helpers
+fn encoded[A: codec](a: A) -> Bytes {
+    let c: std.codec.Codec[A] = std.codec.of()
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.encode(c, a, mut out))
+    take out
+}
+
+fn digits(raw: Bytes) -> Option[u64] {
+    if list.len(raw) == 0u64 || list.len(raw) > 18u64 {
+        return None
+    }
+    let mut n = 0u64
+    for c in raw {
+        if !int.is_ascii_digit(c) {
+            return None
+        }
+        let d: u64 = int.widen(c - b'0')
+        n = n * 10u64 + d
+    }
+    Some(n)
+}
+
+fn param(req: std.http.Request, name: String) -> Option[u64] {
+    let mut out = string.new()
+    match std.http.query_param(req, mut out, name) {
+        Ok(true) => digits(string.as_bytes(out)),
+        _ => None,
+    }
+}
+
+fn or(v: Option[u64], fallback: u64) -> u64 {
+    match v {
+        Some(n) => n,
+        None => fallback,
+    }
+}
+
+fn capture_u64(req: std.http.Request, name: String) -> Option[u64] {
+    let Some(v) = std.http.capture(req, name) else {
+        return None
+    }
+    digits(string.as_bytes(v))
+}
+
+// ---------------------------------------------------------------- live regions (§6.4)
+fn live_fleet(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    runner.ctx.subscribe(context, fleet_key(), encoded(()))
+}
+
+fn live_runs(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    runner.ctx.subscribe(context, runs_key(), encoded(()))
+}
+
+fn live_run(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let run = or(param(req, "run"), 0u64)
+    runner.ctx.subscribe(context, run_key(), encoded(run))
+}
+
+fn live_log(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let run = or(param(req, "run"), 0u64)
+    let step: u32 = int.narrow(or(param(req, "step"), 0u64) & 4294967295u64)
+    let attempt: u32 = match param(req, "a") {
+        Some(k) => int.narrow(k & 4294967295u64),
+        None => CURRENT_ATTEMPT,
+    }
+    let ask = LogAsk(run, step, attempt, stream: 0u8, from: param(req, "from"))
+    runner.ctx.subscribe(context, log_key(), encoded(ask))
+}
+
+fn live_stats(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let days = or(param(req, "days"), 7u64)
+    runner.ctx.subscribe(context, stats_key(), encoded(days))
+}
+
+fn render_fleet(batch: runner.HttpRenderBatch, previous: Bytes) -> runner.HttpRendered {
+    datastar.render("fleet", 0u64, batch, previous, draw_fleet)
+}
+
+fn render_runs(batch: runner.HttpRenderBatch, previous: Bytes) -> runner.HttpRendered {
+    datastar.render("runs", 1u64, batch, previous, draw_runs)
+}
+
+fn render_run(batch: runner.HttpRenderBatch, previous: Bytes) -> runner.HttpRendered {
+    datastar.render("run", 0u64, batch, previous, draw_run)
+}
+
+fn render_log(batch: runner.HttpRenderBatch, previous: Bytes) -> runner.HttpRendered {
+    datastar.render("log", 1u64, batch, previous, draw_log)
+}
+
+fn render_stats(batch: runner.HttpRenderBatch, previous: Bytes) -> runner.HttpRendered {
+    datastar.render("stats", 0u64, batch, previous, draw_stats)
+}
+
+/// The bytes one live connection may hold: its image, staged Batches, the queued event and one
+/// render. The log region's 2,000-line image is the largest.
+pub const LIVE_ALLOWANCE: u64 = 4194304u64
+
+/// The fleet and stats regions draw every host, window and step.
+pub const WIDE_ALLOWANCE: u64 = 16777216u64
+
+fn live_route(path: String, handler: fn(std.http.Request, Region, mut std.http.Responder,
+    runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits, take key: Bytes,
+    take renderer: runner.HttpRenderer) -> runner.HttpHandlerRoute {
+    let mut subscriptions: List[Bytes] = list.new()
+    list.push(mut subscriptions, take key)
+    runner.HttpHandlerRoute(method: "GET", path: string.from(path), handler, calls: list.new(),
+        reads: list.new(), subscriptions: take subscriptions, renderer: Some(take renderer),
+        stream_bytes: None, arg_max: 4096u64, body_max: Some(0u64), steps: None)
+}
+
+// ---------------------------------------------------------------- actions over HTTP
+fn say(text: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut s = datastar.signals()
+    datastar.set_text(mut s, "_status", text)
+    Ok(Reply(datastar.reply(200u16, take s)?))
+}
+
+fn refusal(why: ActRefusal) -> String {
+    match why {
+        SignIn => string.from("Sign in to act on a run."),
+        NoPermission => string.from("You need Write permission on this repository."),
+        NoRun => string.from("There is no such run."),
+        Finished => string.from("The run has already ended."),
+        Stored => string.from("The observatory could not save that."),
+    }
+}
+
+// Runs one action under the request's Idempotency-Key and decodes its own result.
+fn run_action[A: codec, R: codec](req: std.http.Request, context: runner.Ctx, take key: Bytes,
+    want: A) -> Result[R, String] waits {
+    let Some(raw) = std.http.field(req, b"idempotency-key") else {
+        return Error(string.from("The action carries no Idempotency-Key."))
+    }
+    let Some((stream, p)) = runner.http_identity(raw) else {
+        return Error(string.from("The Idempotency-Key is malformed."))
+    }
+    let outcome = runner.ctx.call(context, runner.CallWant(key: take key, stream, p, arg: encoded(
+        want), deadline_ms: 2000u32))
+    let Returned(reply) = outcome else {
+        return Error(string.from("The action did not run. Try again."))
+    }
+    let returned: std.codec.Codec[Result[R, ActRefusal]] = std.codec.of()
+    match std.codec.decode(returned, reply) {
+        Ok(Ok(value)) => Ok(take value),
+        Ok(Error(why)) => Error(refusal(why)),
+        Error(_) => Error(string.from("The action returned an unreadable result.")),
+    }
+}
+
+fn post_cancel(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(run) = param(req, "run") else {
+        return say(string.from("Which run?"))
+    }
+    let done: Result[(), String] = run_action(req, context, cancel_key(), run)
+    match done {
+        Ok(_) => say(string.from("Cancelled.")),
+        Error(why) => say(why),
+    }
+}
+
+fn post_rerun(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(run) = param(req, "run") else {
+        return say(string.from("Which run?"))
+    }
+    let made: Result[u64, String] = run_action(req, context, rerun_key(), run)
+    match made {
+        Ok(fresh) => {
+            let mut text = string.from("Started run #")
+            string.push_u64(mut text, fresh)
+            say(text)
+        },
+        Error(why) => say(why),
+    }
+}
+
+fn post_seed(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(raw) = std.http.field(req, b"idempotency-key") else {
+        return Ok(Reply(std.http.response(400u16, std.http.copy_bytes(b"no Idempotency-Key\n"),
+            false)?))
+    }
+    let Some((stream, p)) = runner.http_identity(raw) else {
+        return Ok(Reply(std.http.response(400u16, std.http.copy_bytes(b"bad Idempotency-Key\n"),
+            false)?))
+    }
+    let outcome = runner.ctx.call(context, runner.CallWant(key: seed_key(), stream, p, arg: encoded(
+        ()), deadline_ms: 60000u32))
+    let body: Bytes = match outcome {
+        Returned(reply) => {
+            let returned: std.codec.Codec[Result[u64, FixtureRefusal]] = std.codec.of()
+            match std.codec.decode(returned, reply) {
+                Ok(Ok(n)) => {
+                    let mut t = string.from("seeded ")
+                    string.push_u64(mut t, n)
+                    string.push(mut t, " runs\n")
+                    std.http.copy_bytes(string.as_bytes(t))
+                },
+                Ok(Error(AlreadySeeded)) => std.http.copy_bytes(b"already seeded\n"),
+                Ok(Error(_)) => std.http.copy_bytes(b"the seed could not be stored\n"),
+                Error(_) => std.http.copy_bytes(b"unreadable seed result\n"),
+            }
+        },
+        Failed(OutOfBytes(_)) => std.http.copy_bytes(b"the seed ran out of bytes\n"),
+        Failed(OutOfTime(_)) => std.http.copy_bytes(b"the seed ran out of steps\n"),
+        Failed(_) => std.http.copy_bytes(b"the seed failed\n"),
+        Refused(NoEntry) => std.http.copy_bytes(b"refused: no entry\n"),
+        Refused(Malformed(_)) => std.http.copy_bytes(b"refused: malformed\n"),
+        Refused(Overloaded) => std.http.copy_bytes(b"refused: overloaded\n"),
+        Refused(Deadline) => std.http.copy_bytes(b"refused: deadline\n"),
+        Refused(Budget(_)) => std.http.copy_bytes(b"refused: budget\n"),
+        Refused(NotAllowed) => std.http.copy_bytes(b"refused: not allowed\n"),
+        Refused(RequestMismatch) => std.http.copy_bytes(b"refused: request mismatch\n"),
+        Refused(HistoryUnavailable) => std.http.copy_bytes(b"refused: history unavailable\n"),
+        Refused(StreamFuture(_)) => std.http.copy_bytes(b"refused: stream future\n"),
+        _ => std.http.copy_bytes(b"the seed did not finish\n"),
+    }
+    Ok(Reply(std.http.response(200u16, take body, false)?))
+}
+
+fn action_route(path: String, handler: fn(std.http.Request, Region, mut std.http.Responder,
+    runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits, take key: Bytes) ->
+    runner.HttpHandlerRoute {
+    let mut calls: List[Bytes] = list.new()
+    list.push(mut calls, take key)
+    runner.HttpHandlerRoute(method: "POST", path: string.from(path), handler, calls: take calls,
+        reads: list.new(), subscriptions: list.new(), renderer: None, stream_bytes: None,
+        arg_max: 4096u64, body_max: Some(4096u64), steps: None)
+}
+
+/// The managed routes; `dev` adds `POST /dev/seed`.
+pub fn routes(dev: bool) -> List[runner.HttpHandlerRoute] {
+    let mut all: List[runner.HttpHandlerRoute] = list.new()
+    list.push(mut all, live_route("/live/fleet", live_fleet, fleet_key(), datastar.renderer("fleet",
+        render_fleet, WIDE_ALLOWANCE, runner.DEFAULT_STEPS * 16u64)))
+    list.push(mut all, live_route("/live/runs", live_runs, runs_key(), datastar.renderer("runs",
+        render_runs, LIVE_ALLOWANCE, runner.DEFAULT_STEPS)))
+    list.push(mut all, live_route("/live/run", live_run, run_key(), datastar.renderer("run",
+        render_run, LIVE_ALLOWANCE, runner.DEFAULT_STEPS)))
+    list.push(mut all, live_route("/live/log", live_log, log_key(), datastar.renderer("log",
+        render_log, LIVE_ALLOWANCE, runner.DEFAULT_STEPS * 16u64)))
+    list.push(mut all, live_route("/live/stats", live_stats, stats_key(), datastar.renderer("stats",
+        render_stats, WIDE_ALLOWANCE, runner.DEFAULT_STEPS * 16u64)))
+    list.push(mut all, action_route("/runs/cancel", post_cancel, cancel_key()))
+    list.push(mut all, action_route("/runs/rerun", post_rerun, rerun_key()))
+    if dev {
+        list.push(mut all, action_route("/dev/seed", post_seed, seed_key()))
+    }
+    take all
+}
+
+// ---------------------------------------------------------------- identity
+/// Development credentials until the session cookie lands (§6.5): `Bearer <name>` is the
+/// signed-in person `<name>` (issuer 3). Permission still comes only from `members`.
+pub fn bind(_seed: (), credential: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
+    let n = list.len(credential)
+    if n == 0u64 {
+        // No credential: an anonymous reader, who may read and never act.
+        return Ok(runner.BoundCaller(caller: store.Caller(issuer: ANONYMOUS,
+            subject: std.http.copy_bytes(b"anonymous")), expires_at_ms: None))
+    }
+    if n <= 7u64 || list.slice(credential, 0u64, 7u64) != b"Bearer " {
+        return Error(Rejected)
+    }
+    let name = list.slice(credential, 7u64, n)
+    if list.len(name) > 64u64 {
+        return Error(Rejected)
+    }
+    for c in name {
+        if !(int.is_ascii_alpha(c) || int.is_ascii_digit(c) || c == b'-' || c == b'_') {
+            return Error(Rejected)
+        }
+    }
+    Ok(runner.BoundCaller(caller: store.Caller(issuer: PERSON, subject: std.http.copy_bytes(name)),
+        expires_at_ms: None))
+}
+
+const ANONYMOUS: u8 = 2u8
+
+fn mint(_seed: (), _h: Tables, _request: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+// ---------------------------------------------------------------- the Place
+pub fn http() -> std.http.Config {
+    std.http.Config(ingress: list.new(), sockets_max: 64u64, http_max: 8u64, upgrades_max: 0u64,
+        conns_max: 64u64, ip_sockets_max: 64u64, refuse_max: 8u64, refuse_ms: 1000u64,
+        inbox_cap: 16u64, head_max: 8192u64, fields_max: 64u64, pipeline_max: 8192u64,
+        body_inline: 16384u64, body_max: 4096u64, out_cap: 1048576u64, handler_bytes: 2097152u64,
+        first_head_ms: 10000u64, idle_ms: 60000u64, head_ms: 10000u64, body_ms: 10000u64,
+        handler_ms: 60000u64, write_ms: 30000u64, drain_ms: 1000u64, linger_ms: 5u64,
+        drain_max: 65536u64, streams_max: 8u64, state_max: 524288u64, reads_max: 8u64,
+        heartbeat_ms: 5000u64, lease: std.stream.DEFAULT_LEASE)
+}
+
+pub fn funding() -> runner.FrontFunding {
+    runner.FrontFunding(frame_limit: 16384u64, group_bytes: 4194304u64, reader_bytes: 262144u64,
+        writer_bytes: 131072u64, service_bytes: 262144u64)
+}
+
+/// The observatory as one Runner HTTP Place behind `front`, kept in memory. `dev` registers
+/// the fixture generator and its route.
+pub fn config(c: Clock, r: Random, tasks: Tasks, take front: std.http_front.Front, err: Stderr,
+    dev: bool) -> runner.HttpPlaceConfig[(), Tables, ()] {
+    let mut raw: std.router.Builder[runner.HttpConnection[(), Tables]] = std.router.builder()
+    pages(mut raw)
+    let grants = runner.HttpGrants(check: runner.wire(code.describe(bind), 8192u64,
+        runner.DEFAULT_STEPS), bind: runner.Mint(seed: (), mint: mint, mint_bytes: 8192u64,
+        mint_steps: runner.DEFAULT_STEPS), claim: None)
+    let registered = if dev {
+        code.describe(dev_place)
+    } else {
+        code.describe(place)
+    }
+    runner.HttpPlaceConfig(backing: runner.memory_backing(), options: store.writer_opening(Memory,
+        268435456u64, store.default_settings()), selection: Reopen, place: registered,
+        schema: code.describe(schema), on_migrate: None, front: take front, raw: take raw,
+        managed: routes(dev), http: http(), err, relay: runner.RelayConfig(http_max: 16u64,
+        sends_max: 16u64, positions_max: 16u64, arg_max: 4096u64), grants: Some(take grants),
+        triggers: None, clock: c, tasks, random: r, n_place: 4194304u64,
+        allowances: runner.HttpAllowances(publisher_bytes: Some(160u64 * MIB), server_bytes: Some(
+        256u64 * MIB), state_bytes: Some(4194304u64), request_bytes: Some(2097152u64),
+        frame_bytes: Some(524288u64), stream_queue: Some(4u64)))
+}
+
+// ---------------------------------------------------------------- page shells (§6.1)
+const VIEWPORT: html.Name = option.unwrap(html.name("viewport"))
+
+const THEME_COLOR: html.Name = option.unwrap(html.name("theme-color"))
+
+const WHO: html.Name = option.unwrap(html.name("who"))
+
+const PAGE_CURRENT: html.Name = option.unwrap(html.name("current"))
+
+const EN: html.Name = option.unwrap(html.name("en"))
+
+type Tab = Fleet | Runs | Stats | Elsewhere
+
+fn nav_link(mut h: html.Writer, path: String, label: String, here: bool) {
+    html.a(mut h, scoped fn(mut a: html.Attrs) {
+        html.href_with(mut a, option.unwrap(html.url(clone(path))), scoped fn(
+            mut _t: html.UrlTail) {})
+        if here {
+            html.aria(mut a, PAGE_CURRENT, "page")
+        }
+    }, scoped fn(mut t: html.Writer) {
+        html.text(mut t, label)
+    })
+}
+
+fn same(a: Tab, b: Tab) -> bool {
+    match (a, b) {
+        (Fleet, Fleet) => true,
+        (Runs, Runs) => true,
+        (Stats, Stats) => true,
+        _ => false,
+    }
+}
+
+// One page: the site header, then the live region `region` that `init` subscribes, then
+// whatever `after` adds below it.
+fn page(title: String, tab: Tab, target: String, init: scoped fn(mut html.Expr), below: scoped fn(
+    mut html.Writer)) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut out: Bytes = list.new()
+    let made = html.document(mut out, EN, title, scoped fn(mut h: html.Writer) {
+        html.meta(mut h, VIEWPORT, "width=device-width, initial-scale=1")
+        html.meta(mut h, THEME_COLOR, "#FBF6EC")
+        html.script(mut h, assets.BOOT)
+        html.link(mut h, Stylesheet, option.unwrap(html.asset(b"/ui.css")))
+        html.script_src(mut h, option.unwrap(html.asset(b"/ui.js")), Defer)
+        html.script_src(mut h, option.unwrap(html.asset(b"/datastar.js")), Module)
+    }, scoped fn(mut h: html.Writer) {
+        html.header(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "top")
+        }, scoped fn(mut top: html.Writer) {
+            html.a(mut top, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "brand")
+                html.href_with(mut a, option.unwrap(html.url(string.from("/"))), scoped fn(
+                    mut _t: html.UrlTail) {})
+            }, scoped fn(mut b: html.Writer) {
+                html.b_text(mut b, html.plain, "fank")
+                html.span_text(mut b, html.plain, "observatory")
+            })
+            html.nav(mut top, html.plain, scoped fn(mut n: html.Writer) {
+                nav_link(mut n, string.from("/"), string.from("Fleet"), same(tab, Fleet))
+                nav_link(mut n, string.from("/runs"), string.from("Runs"), same(tab, Runs))
+                nav_link(mut n, string.from("/stats"), string.from("Stats"), same(tab, Stats))
+            })
+            html.span(mut top, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "who")
+                html.data(mut a, WHO, "")
+            }, html.empty)
+            html.button(mut top, scoped fn(mut a: html.Attrs) {
+                html.button_type(mut a, Button)
+                html.class(mut a, "theme-tg")
+                html.attr(mut a, Title, "Switch theme")
+            }, scoped fn(mut b: html.Writer) {
+                html.i(mut b, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "tg-moon")
+                }, html.empty)
+                html.i(mut b, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "tg-sun")
+                }, html.empty)
+            })
+        })
+        html.main(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "wrap")
+            html.ds(mut a, Signals, scoped fn(mut e: html.Expr) {
+                html.js(mut e, b"{_status: ''}")
+            })
+        }, scoped fn(mut m: html.Writer) {
+            html.div(mut m, scoped fn(mut a: html.Attrs) {
+                html.ds(mut a, Init, init)
+            }, html.empty)
+            html.div(mut m, scoped fn(mut a: html.Attrs) {
+                html.set_id(mut a, option.unwrap(html.id(clone(target))))
+            }, html.empty)
+            below(mut m)
+        })
+    })
+    if let Error(_) = made {
+        return Ok(Reply(std.http.response(500u16, std.http.copy_bytes(b"page refused\n"), false)?))
+    }
+    asset(out, b"text/html; charset=utf-8")
+}
+
+fn nothing(mut _h: html.Writer) {}
+
+fn asset(body: Bytes, media: Bytes) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut response = std.http.response(200u16, std.http.copy_bytes(body), false)?
+    std.http.header(mut response, b"Content-Type", std.http.copy_bytes(media))?
+    std.http.header(mut response, b"Cache-Control", b"no-store")?
+    Ok(Reply(take response))
+}
+
+fn not_found() -> Result[std.http.Outcome, std.http.HandlerError] {
+    Ok(Reply(std.http.response(404u16, std.http.copy_bytes(b"not found\n"), false)?))
+}
+
+type Conn = runner.HttpConnection[(), Tables]
+
+fn get_fleet(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    _state: Conn) -> Result[std.http.Outcome, std.http.HandlerError] {
+    page(string.from("Fleet · fank"), Fleet, string.from("fleet"), scoped fn(mut e: html.Expr) {
+        html.js(mut e, b"@get('/live/fleet', live())")
+    }, nothing)
+}
+
+fn get_runs(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, _state: Conn) ->
+    Result[std.http.Outcome, std.http.HandlerError] {
+    page(string.from("Runs · fank"), Runs, string.from("runs"), scoped fn(mut e: html.Expr) {
+        html.js(mut e, b"@get('/live/runs', live())")
+    }, nothing)
+}
+
+fn get_run(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, _state: Conn) ->
+    Result[std.http.Outcome, std.http.HandlerError] {
+    let Some(run) = capture_u64(req, "run") else {
+        return not_found()
+    }
+    let mut title = string.from("Run #")
+    string.push_u64(mut title, run)
+    string.push(mut title, " · fank")
+    page(title, Runs, string.from("run"), scoped fn(mut e: html.Expr) {
+        html.js(mut e, b"@get('/live/run?run=")
+        html.js_u64(mut e, run)
+        html.js(mut e, b"', live())")
+    }, nothing)
+}
+
+/// The shell attach button: present, disabled until M2 (§6.3).
+fn attach(mut h: html.Writer) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "log-actions")
+    }, scoped fn(mut d: html.Writer) {
+        html.button_text(mut d, scoped fn(mut a: html.Attrs) {
+            html.button_type(mut a, Button)
+            html.class(mut a, "btn")
+            html.flag(mut a, Disabled, true)
+            html.attr(mut a, Title, "Shell attach arrives in M2")
+        }, "Attach shell")
+    })
+}
+
+fn log_page(run: u64, step: u64, attempt: Option[u64], from: Option[u64]) -> Result[
+    std.http.Outcome, std.http.HandlerError] {
+    let mut title = string.from("Run #")
+    string.push_u64(mut title, run)
+    string.push(mut title, " step ")
+    string.push_u64(mut title, step)
+    string.push(mut title, " · fank")
+    page(title, Runs, string.from("log"), scoped fn(mut e: html.Expr) {
+        html.js(mut e, b"@get('/live/log?run=")
+        html.js_u64(mut e, run)
+        html.js(mut e, b"&step=")
+        html.js_u64(mut e, step)
+        if let Some(k) = attempt {
+            html.js(mut e, b"&a=")
+            html.js_u64(mut e, k)
+        }
+        if let Some(f) = from {
+            html.js(mut e, b"&from=")
+            html.js_u64(mut e, f)
+        }
+        html.js(mut e, b"', live())")
+    }, attach)
+}
+
+fn get_step(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, _state: Conn) ->
+    Result[std.http.Outcome, std.http.HandlerError] {
+    let (Some(run), Some(step)) = (capture_u64(req, "run"), capture_u64(req, "step")) else {
+        return not_found()
+    }
+    log_page(run, step, None, param(req, "from"))
+}
+
+fn get_attempt_log(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    _state: Conn) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let (Some(run), Some(step), Some(k)) = (capture_u64(req, "run"), capture_u64(req, "step"),
+        capture_u64(req, "attempt")) else {
+        return not_found()
+    }
+    log_page(run, step, Some(k), param(req, "from"))
+}
+
+fn get_stats(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, _state: Conn) ->
+    Result[std.http.Outcome, std.http.HandlerError] {
+    let days = or(param(req, "days"), 7u64)
+    page(string.from("Stats · fank"), Stats, string.from("stats"), scoped fn(mut e: html.Expr) {
+        html.js(mut e, b"@get('/live/stats?days=")
+        html.js_u64(mut e, days)
+        html.js(mut e, b"', live())")
+    }, nothing)
+}
+
+fn get_css(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, _state: Conn) ->
+    Result[std.http.Outcome, std.http.HandlerError] {
+    asset(string.as_bytes(assets.CSS), b"text/css; charset=utf-8")
+}
+
+fn get_js(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, _state: Conn) ->
+    Result[std.http.Outcome, std.http.HandlerError] {
+    asset(string.as_bytes(assets.SCRIPT), b"text/javascript; charset=utf-8")
+}
+
+fn get_datastar(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    _state: Conn) -> Result[std.http.Outcome, std.http.HandlerError] {
+    asset(string.as_bytes(assets.DATASTAR), b"text/javascript; charset=utf-8")
+}
+
+fn get_inter(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    _state: Conn) -> Result[std.http.Outcome, std.http.HandlerError] {
+    asset(bytebuf.as_bytes(assets.INTER), b"font/woff2")
+}
+
+fn get_archivo(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    _state: Conn) -> Result[std.http.Outcome, std.http.HandlerError] {
+    asset(bytebuf.as_bytes(assets.ARCHIVO), b"font/woff2")
+}
+
+fn pages(mut raw: std.router.Builder[Conn]) {
+    result.unwrap(std.router.add(mut raw, "GET", "/", std.router.raw(get_fleet)))
+    result.unwrap(std.router.add(mut raw, "GET", "/runs", std.router.raw(get_runs)))
+    result.unwrap(std.router.add(mut raw, "GET", "/runs/{run}", std.router.raw(get_run)))
+    result.unwrap(std.router.add(mut raw, "GET", "/runs/{run}/steps/{step}", std.router.raw(
+        get_step)))
+    result.unwrap(std.router.add(mut raw, "GET", "/runs/{run}/steps/{step}/a/{attempt}/log",
+        std.router.raw(get_attempt_log)))
+    result.unwrap(std.router.add(mut raw, "GET", "/stats", std.router.raw(get_stats)))
+    result.unwrap(std.router.add(mut raw, "GET", "/ui.css", std.router.raw(get_css)))
+    result.unwrap(std.router.add(mut raw, "GET", "/ui.js", std.router.raw(get_js)))
+    result.unwrap(std.router.add(mut raw, "GET", "/datastar.js", std.router.raw(get_datastar)))
+    result.unwrap(std.router.add(mut raw, "GET", "/fonts/inter-latin.woff2", std.router.raw(
+        get_inter)))
+    result.unwrap(std.router.add(mut raw, "GET", "/fonts/archivo-black-latin.woff2", std.router.raw(
+        get_archivo)))
+}

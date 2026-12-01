@@ -1,0 +1,170 @@
+// The observatory reads these rows (docs/SPEC.md §3.2, §3.4, §6.3). Their shapes are the
+// kernels' tables; until kernel/repo and kernel/directory land, the fixture generator in
+// fixture.hirsel writes them into a memory Store and the same views read them.
+pub type RunState: codec + send = Evaluating | NeedsApproval(u32) | Admitted | Running | Done(
+    iface.RunOutcome) | Superseded(u64) | CancelledBy(String) | RefusedFor(String)
+
+pub type StepState: codec + send = Blocked(u32) | Ready | Active(u32) | DoneExit(i32) | Cached(u64,
+    u32) | Skipped(u32) | Undecided(u32) | Held(u64)
+
+pub type QueuedReason: codec + send = Dependency(u32) | Group(String, u64) | Approval | Slot(
+    iface.WaitReason)
+
+pub type AttemptState: codec + send = Queued(QueuedReason) | Offered | Started(u32) | Finished(
+    iface.Exit) | Lost | Cancelling | Superseded
+
+pub type PackState: codec + send = Requested | Waiting(iface.WaitReason) | Up(String) | Draining
+    | Destroyed | Lost
+
+/// `runs[run]`.
+pub type RunRow: codec + send {
+    trigger: String,
+    sha: String,
+    ref_name: String,
+    pr: Option[u32],
+    class: iface.Class,
+    state: RunState,
+    created_ms: u64,
+    admitted_ms: u64,
+    ended_ms: u64,
+    /// Atoms the head's plan grants that the base's does not (§2.4).
+    grown: List[String],
+    author: String
+}
+
+/// `steps[(run, step)]`, with the plan's name and `needs` for the DAG.
+pub type StepRow: codec + send {
+    name: String,
+    needs: List[u32],
+    pack: u32,
+    attempt: u32,
+    state: StepState,
+    cache_key: Option[String],
+    effectful: bool
+}
+
+/// `attempts[(run, step, attempt)]`; the four `_ms` stamps are the waterfall (§6.2).
+pub type AttemptRow: codec + send {
+    state: AttemptState,
+    queued_ms: u64,
+    offered_ms: u64,
+    started_ms: u64,
+    finished_ms: u64,
+    committed: u64,
+    cache_hit: bool
+}
+
+/// `packs[(run, pack)]`.
+pub type PackRow: codec + send {
+    gen: u32,
+    driver: String,
+    state: PackState,
+    vm: Option[String],
+    requested_ms: u64,
+    creating_ms: u64,
+    up_ms: u64,
+    destroyed_ms: u64
+}
+
+/// `log_chunks[(run, step, attempt, stream, offset)]`.
+pub type LogChunk: codec + send {
+    time_ms: u64,
+    data: Bytes
+}
+
+pub type TimingOutcome: codec + send = Pass | Fail | Cancel | CacheHit
+
+/// `timings[(step_name, finished_ms, run, step, attempt)]`.
+pub type TimingRow: codec + send {
+    outcome: TimingOutcome,
+    queue_ms: u64,
+    boot_ms: u64,
+    exec_ms: u64,
+    flaky: bool
+}
+
+pub type HostState: codec + send = Active | Draining | Gone
+
+/// `hosts[host]` in `FleetDirectory`.
+pub type HostRow: codec + send {
+    name: String,
+    vcpus: u32,
+    mem_mib: u64,
+    state: HostState
+}
+
+/// A live slot's resources, from `slots` (only the fields the utilisation reads).
+pub type LiveSlot: codec + send {
+    host: String,
+    vcpus: u32,
+    mem_mib: u64,
+    up_ms: u64,
+    class: iface.Class
+}
+
+/// `slot_spans[(host_or_boat, up_ms, slot)]`.
+pub type SlotSpan: codec + send {
+    down_ms: u64,
+    vcpus: u32,
+    mem_mib: u64
+}
+
+/// `run_heads[(repo, run)]`.
+pub type RunHead: codec + send {
+    repo: String,
+    sha: String,
+    ref_name: String,
+    state: RunState,
+    waiting: String,
+    updated_ms: u64
+}
+
+pub type Certainty: codec + send = Confirmed | Ambiguous
+
+/// `members[subject]`.
+pub type Member: codec + send {
+    email: String,
+    permission: iface.Permission
+}
+
+pub type Tables: shareable + send {
+    runs: store.Table[u64, RunRow],
+    steps: store.Table[(u64, u32), StepRow],
+    attempts: store.Table[(u64, u32, u32), AttemptRow],
+    packs: store.Table[(u64, u32), PackRow],
+    log_chunks: store.Table[(u64, u32, u32, u8, u64), LogChunk],
+    timings: store.Table[(String, u64, u64, u32, u32), TimingRow],
+    hosts: store.Table[String, HostRow],
+    slots: store.Table[(String, u64), LiveSlot],
+    slot_spans: store.Table[(String, u64, u64), SlotSpan],
+    run_heads: store.Table[(String, u64), RunHead],
+    boat_starts: store.Table[u64, Certainty],
+    members: store.Table[String, Member],
+    /// The fixture's clock: the newest instant the generator wrote.
+    clock: store.Table[u8, u64]
+}
+
+fn table[K, V: codec](mut d: store.Declare, name: String, take key: std.codec.Key[K]) -> Result[
+    store.Table[K, V], store.Error] {
+    let value: std.codec.Codec[V] = std.codec.of()
+    let declared = store.declare_table(mut d, name, take key, take value)?
+    store.finish(mut d, take declared)
+}
+
+pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    Ok(Tables(
+        runs: table(mut d, "runs", std.codec.key_u64())?,
+        steps: table(mut d, "steps", std.codec.key_of())?,
+        attempts: table(mut d, "attempts", std.codec.key_of())?,
+        packs: table(mut d, "packs", std.codec.key_of())?,
+        log_chunks: table(mut d, "log_chunks", std.codec.key_of())?,
+        timings: table(mut d, "timings", std.codec.key_of())?,
+        hosts: table(mut d, "hosts", std.codec.key_string())?,
+        slots: table(mut d, "slots", std.codec.key_of())?,
+        slot_spans: table(mut d, "slot_spans", std.codec.key_of())?,
+        run_heads: table(mut d, "run_heads", std.codec.key_of())?,
+        boat_starts: table(mut d, "boat_starts", std.codec.key_u64())?,
+        members: table(mut d, "members", std.codec.key_string())?,
+        clock: table(mut d, "clock", std.codec.key_u8())?,
+    ))
+}

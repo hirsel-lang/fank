@@ -799,7 +799,7 @@ Each live region is an `HttpRenderer` on a managed route **[main]** over a `quer
 |---|---|---|
 | Runs list | `runs` newest 50 | one row per run |
 | DAG and waterfall | `steps` span of the run + its `attempts` + `packs` | one node and one waterfall row per step |
-| Log tail | `log_chunks` key span from the page's offset (§5.2) | append rows; the page keeps the last 2,000 lines and links the full range |
+| Log tail | `log_chunks` key span from the page's offset (§5.2) | append rows; the 2,000-line window is fixed when the stream subscribes (the offset of the line 2,000 back from the tail then); earlier lines are behind the full-range link |
 | Authority panel | `plans[digest]`, `approvals[run]` | static per run, plus approval state |
 | Repository stats | `step_daily` window + today's `timings` span | one row per step name |
 | Fleet view | `run_heads.by_updated`, `slots`, derived quota windows | one row per run, per slot, per window |
@@ -814,13 +814,13 @@ Each live region is an `HttpRenderer` on a managed route **[main]** over a `quer
 
 **Sign-in is Google OIDC** through Hirsel's `core/programs/auth`, unchanged. `FleetDirectory` holds the Google provider row (`cache_provider` with Google's discovery and JWKS, refreshed before `good_until_ms`). `/login` calls `begin_oidc` (PKCE challenge and nonce in a ceremony row) and redirects to Google. `/auth/google/callback` calls `exchange_oidc` (the code and verifier leave only as sealed segments narrowed to `tls_send(oauth2.googleapis.com)`; it returns the `id_token`), then `finish_oidc` (JWKS signature, `iss`, `aud`, nonce) to get `Identity{issuer, subject}`, reads the verified `email` claim, and starts a session with `auth.create`, principal `Subject = "google:" ‖ sub`. The session cookie is `Secure; HttpOnly; SameSite=Lax` on the one origin and carries an EdDSA scoped token (`auth.mint_scoped`, issuer `fank`, action `user`, subject the `Subject`) that every Place verifies with the public key. Caller issuer `3`.
 
-**Permission** comes only from fank's own rows. `FleetDirectory.members` maps `(repo, Subject)` to `Read | Write | Maintain | Admin`; a repository `Admin` edits it on `/settings/<repo id>/members` (by Google email; the row binds to the subject at that person's first sign-in). Every change is pushed to the `Repo` Place with `member` (§1.3), and each `Repo` entry and page reads `members[caller]` in its own transaction (RUNNER-SPEC rule 13). Removing someone ends their streams at the commit that deletes the mirror row. Public repositories are readable anonymously (D10); every action needs a session.
+**Permission** comes only from fank's own rows. `FleetDirectory.members` maps `(repo, Subject)` to `Read | Write | Maintain | Admin`; a repository `Admin` edits it on `/settings/<repo id>/members` (by Google email; the row binds to the subject at that person's first sign-in). Every change is pushed to the `Repo` Place with `member` (§1.3), and each `Repo` entry and page reads `members[caller]` in its own transaction (RUNNER-SPEC rule 13). Removing someone ends their streams at the commit that deletes the mirror row. Public repositories are readable anonymously (D10); every action needs a session. An anonymous reader is `Caller(issuer: 2, subject: "anonymous")`: a managed route with grants still binds a request with no credential, so the binding admits it as that caller and every page renders read-only.
 
 **CLI.** `fank login` opens `/login?cli=<loopback port>`; after sign-in `FleetDirectory` redirects to `http://127.0.0.1:<port>/` with a scoped token (action `cli`, 30 days), which the CLI stores in the user's config directory. `fank run <repo> [--ref R] [--sha S]` calls `submit` on the repository's Place (§3.3) and prints the run URL; `fank repo add|remove`, `fank members`, and `fank secret set` call the matching `FleetDirectory` entries; `fank logs <run> <step> [--from N]` follows the offset-addressed log.
 
 ### 6.6 Actions
 
-Every action is a form POST handled as a keyed operation (`transact_recovered`, key = a nonce rendered into the form), so a double click or a retry is harmless. `auth.check_request` (`core/programs/auth/browser.hirsel:23`) checks the origin. Each reads `members[caller]` in its own transaction.
+Every action is a POST handled as a keyed operation (`transact_recovered`), so a double click or a retry is harmless. The key is the Runner idempotency key `<32 hex>.<position>`: each page load opens one stream (millisecond clock ‖ 64 random bits) and counts positions from 0 per action it sends, because a runner key is a stream position, not a free nonce that can be rendered into the form. `auth.check_request` (`core/programs/auth/browser.hirsel:23`) checks the origin. Each reads `members[caller]` in its own transaction.
 
 | Action | Needs | Effect |
 |---|---|---|

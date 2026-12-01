@@ -1,0 +1,578 @@
+// The fixture the observatory runs on until kernel/repo (10001) and kernel/directory (10002)
+// land (brief 10007 item 2): a deterministic generator that writes a month of one repository's
+// runs into the same tables the views read. Every value comes from `FIXTURE_NOW` and a fixed
+// MINSTD sequence, so two seeded Stores hold the same rows.
+/// 2026-12-01T12:00:00Z.
+pub const FIXTURE_NOW: u64 = 1796126400000u64
+
+pub const FIXTURE_REPO: String = "hirsel-lang/fank"
+
+const SECOND: u64 = 1000u64
+
+const MINUTE: u64 = 60000u64
+
+const HOUR: u64 = 3600000u64
+
+const DAY: u64 = 86400000u64
+
+/// The pipeline every fixture run plans: (name, needs, effectful, typical exec ms).
+type PlanStep {
+    name: String,
+    needs: List[u32],
+    effectful: bool,
+    exec_ms: u64
+}
+
+fn plan_step(name: String, wants: List[u32], effectful: bool, exec_ms: u64) -> PlanStep {
+    PlanStep(name: string.from(name), needs: clone(wants), effectful, exec_ms)
+}
+
+fn plan() -> List[PlanStep] {
+    let mut p: List[PlanStep] = list.new()
+    list.push(mut p, plan_step("fmt", list.new(), false, 9 * SECOND))
+    let mut n1: List[u32] = list.new()
+    list.push(mut n1, 0u32)
+    list.push(mut p, plan_step("lint", n1, false, 48 * SECOND))
+    list.push(mut p, plan_step("build", n1, false, 3 * MINUTE + 10 * SECOND))
+    let mut n2: List[u32] = list.new()
+    list.push(mut n2, 2u32)
+    list.push(mut p, plan_step("unit", n2, false, 80 * SECOND))
+    list.push(mut p, plan_step("laws", n2, false, 6 * MINUTE + 40 * SECOND))
+    let mut n3: List[u32] = list.new()
+    list.push(mut n3, 2u32)
+    list.push(mut n3, 3u32)
+    list.push(mut p, plan_step("browser", n3, false, 150 * SECOND))
+    let mut n4: List[u32] = list.new()
+    list.push(mut n4, 1u32)
+    list.push(mut n4, 4u32)
+    list.push(mut n4, 5u32)
+    list.push(mut p, plan_step("package", n4, false, 35 * SECOND))
+    let mut n5: List[u32] = list.new()
+    list.push(mut n5, 6u32)
+    list.push(mut p, plan_step("publish", n5, true, 12 * SECOND))
+    take p
+}
+
+/// MINSTD (Park and Miller): never overflows a u64.
+type Rng {
+    state: u64
+}
+
+fn draw(mut r: Rng, below: u64) -> u64 {
+    r.state = r.state * 48271u64 % 2147483647u64
+    r.state % below
+}
+
+pub type FixtureRefusal: codec + send = AlreadySeeded | Stored
+
+fn stored[T](take _e: T) -> FixtureRefusal {
+    Stored
+}
+
+fn hex_sha(mut r: Rng) -> String {
+    let mut s = string.new()
+    for _ in 0u64 .. 5u64 {
+        string.push_uint(mut s, draw(mut r, 4294967296u64), 16u32, 8u64, '0')
+    }
+    take s
+}
+
+/// How one generated run ends.
+type Ending = EndPass | EndFail(u32) | EndFlaky(u32) | EndLive | EndApproval | EndQuota
+
+fn author_of(i: u64) -> String {
+    match i {
+        0u64 => "sam",
+        1u64 => "mira",
+        2u64 => "jonas",
+        _ => "renovate[bot]",
+    }
+}
+
+fn branch_of(i: u64) -> String {
+    match i {
+        0u64 => "main",
+        1u64 => "main",
+        2u64 => "store-groups",
+        3u64 => "ui/observatory",
+        _ => "boat-quota",
+    }
+}
+
+/// Writes the fixture once. Refused when the Store already holds runs.
+pub fn seed(mut tx: store.Tx, h: Tables, _caller: runner.Caller, take _want: ()) -> Result[u64,
+    FixtureRefusal] {
+    if store.count(tx, h.runs, Unbounded, Unbounded) ?=> stored != 0u64 {
+        return Error(AlreadySeeded)
+    }
+    let mut rng = Rng(state: 20261201u64)
+    let p = plan()
+    let past = 40u64
+    let start = FIXTURE_NOW - 30u64 * DAY
+    for i in 1u64 .. past + 1u64 {
+        let created = start + (i - 1u64) * (29u64 * DAY / past) + draw(mut rng, 6u64 * HOUR)
+        let roll = draw(mut rng, 100u64)
+        let ending = if roll < 8u64 {
+            EndFail(3u32)
+        } else if roll < 14u64 {
+            EndFail(4u32)
+        } else if roll < 28u64 {
+            EndFlaky(5u32)
+        } else {
+            EndPass
+        }
+        let branch = branch_of(draw(mut rng, 5u64))
+        let author = author_of(draw(mut rng, 4u64))
+        write_run(mut tx, h, mut rng, p, i, created, ending, branch, author) ?=> stored
+    }
+    // #41 failed two hours ago at `laws`; its dependents are skipped.
+    write_run(mut tx, h, mut rng, p, 41u64, FIXTURE_NOW - 2u64 * HOUR, EndFail(4u32),
+        "store-groups", "mira") ?=> stored
+    // #42 is live: the page the screenshots show.
+    write_run(mut tx, h, mut rng, p, 42u64, FIXTURE_NOW - 9u64 * MINUTE - 20u64 * SECOND, EndLive,
+        "main", "sam") ?=> stored
+    // #43 is a fork pull request whose plan grows its authority: it waits for approval.
+    write_run(mut tx, h, mut rng, p, 43u64, FIXTURE_NOW - 4u64 * MINUTE, EndApproval,
+        "pull/318/head", "external-contributor") ?=> stored
+    // #44 waits on the Boat hour window.
+    write_run(mut tx, h, mut rng, p, 44u64, FIXTURE_NOW - 70u64 * SECOND, EndQuota, "boat-quota",
+        "jonas") ?=> stored
+    seed_fleet(mut tx, h, mut rng) ?=> stored
+    store.put(mut tx, h.members, string.from("sam"), Member(email: string.from("sam@example.org"),
+        permission: Admin)) ?=> stored
+    store.put(mut tx, h.members, string.from("viewer"), Member(email: string.from(
+        "viewer@example.org"), permission: Read)) ?=> stored
+    store.put(mut tx, h.clock, 0u8, FIXTURE_NOW) ?=> stored
+    Ok(44u64)
+}
+
+fn write_run(mut tx: store.Tx, h: Tables, mut rng: Rng, p: List[PlanStep], run: u64, created: u64,
+    ending: Ending, branch: String, author: String) -> Result[(), store.Error] {
+    let admitted = created + 800u64 + draw(mut rng, 2400u64)
+    let n = list.len(p)
+    // Each step's finish time; a step starts after all its needs finish.
+    let mut ends: List[u64] = list.new()
+    let mut states: List[StepState] = list.new()
+    let mut last_end = admitted
+    let mut outcome: iface.RunOutcome = Success
+    for i in 0u64 .. n {
+        let s = p[i]
+        let mut ready = admitted
+        let mut blocked_by: Option[u32] = None
+        let mut skipped_by: Option[u32] = None
+        for need in s.needs {
+            let j: u64 = int.widen(need)
+            if ends[j] > ready {
+                ready = ends[j]
+            }
+            match states[j] {
+                DoneExit(code) => {
+                    if code != 0i32 {
+                        skipped_by = Some(need)
+                    }
+                },
+                Skipped(_) => {
+                    skipped_by = Some(need)
+                },
+                Active(_) => {
+                    blocked_by = Some(need)
+                },
+                Ready => {
+                    blocked_by = Some(need)
+                },
+                Blocked(_) => {
+                    blocked_by = Some(need)
+                },
+                _ => {},
+            }
+        }
+        let step: u32 = int.narrow(i)
+        let pack = step
+        let gen = 1u32
+        let mut state: StepState = Ready
+        let mut current = 1u32
+        let mut end = ready
+        if let Some(by) = skipped_by {
+            state = Skipped(by)
+        } else if let Some(by) = blocked_by {
+            state = Blocked(by)
+        } else {
+            match ending {
+                EndApproval => {
+                    state = Blocked(0u32)
+                },
+                EndQuota => {
+                    if i == 0u64 {
+                        state = Ready
+                        write_waiting(mut tx, h, run, step, ready)?
+                    } else {
+                        state = Blocked(0u32)
+                    }
+                },
+                _ => {
+                    // fmt is served from the cache on most runs.
+                    let cached = i == 0u64 && run > 1u64 && draw(mut rng, 10u64) < 7u64
+                    let fails = match ending {
+                        EndFail(at) => at == step,
+                        _ => false,
+                    }
+                    let flaky = match ending {
+                        EndFlaky(at) => at == step,
+                        _ => false,
+                    }
+                    let live_now = match ending {
+                        EndLive => i == 4u64 || i == 5u64,
+                        _ => false,
+                    }
+                    let mut at = ready
+                    let mut attempt = 1u32
+                    if flaky {
+                        // The first attempt failed; the retry passed, so the first is flaky.
+                        let first = attempt_rows(mut tx, h, mut rng, run, step, 1u32, s, at, false,
+                            Some(1i32), true, false)?
+                        at = first + 400u64
+                        attempt = 2u32
+                    }
+                    let code: Option[i32] = if live_now {
+                        None
+                    } else if fails {
+                        Some(101i32)
+                    } else {
+                        Some(0i32)
+                    }
+                    end = attempt_rows(mut tx, h, mut rng, run, step, attempt, s, at, cached, code,
+                        false, live_now)?
+                    current = attempt
+                    state = if live_now {
+                        Active(attempt)
+                    } else if cached {
+                        Cached(run - 1u64, step)
+                    } else if fails {
+                        DoneExit(101i32)
+                    } else {
+                        DoneExit(0i32)
+                    }
+                    if fails {
+                        outcome = Failure
+                    }
+                    let _ = gen
+                },
+            }
+        }
+        if end > last_end {
+            last_end = end
+        }
+        let cache_key = if i < 3u64 {
+            let mut k = string.from("sha256:")
+            string.push(mut k, hex_sha(mut rng))
+            Some(take k)
+        } else {
+            None
+        }
+        let row = StepRow(name: clone(s.name), needs: clone(s.needs), pack, attempt: current,
+            state: clone(state), cache_key, effectful: s.effectful)
+        store.put(mut tx, h.steps, (run, step), take row)?
+        list.push(mut ends, end)
+        list.push(mut states, take state)
+    }
+    let sha = hex_sha(mut rng)
+    let (state, ended) = match ending {
+        EndLive => (Running, 0u64),
+        EndApproval => (NeedsApproval(2u32), 0u64),
+        EndQuota => (Running, 0u64),
+        _ => (Done(outcome), last_end + 600u64),
+    }
+    let mut grown: List[String] = list.new()
+    if let EndApproval = ending {
+        list.push(mut grown, string.from("net: registry.npmjs.org:443 GET /*"))
+        list.push(mut grown, string.from("secret: NPM_TOKEN as Bearer on registry.npmjs.org"))
+    }
+    let pr: Option[u32] = match ending {
+        EndApproval => Some(318u32),
+        _ => None,
+    }
+    let class: iface.Class = match ending {
+        EndApproval => Untrusted,
+        _ => Trusted,
+    }
+    let mut trigger = string.from(if pr == None {
+        "push"
+    } else {
+        "pull_request"
+    })
+    if run == 42u64 {
+        trigger = string.from("push: Ship the observatory DAG")
+    }
+    let head = RunHead(repo: string.from(FIXTURE_REPO), sha: clone(sha), ref_name: string.from(
+        branch), state: clone(state), waiting: waiting_words(ending), updated_ms: FIXTURE_NOW)
+    store.put(mut tx, h.runs, run, RunRow(trigger: take trigger, sha: take sha,
+        ref_name: string.from(branch), pr, class, state, created_ms: created, admitted_ms: admitted,
+        ended_ms: ended, grown: take grown, author: string.from(author)))?
+    store.put(mut tx, h.run_heads, (string.from(FIXTURE_REPO), run), take head)?
+    Ok(())
+}
+
+fn waiting_words(e: Ending) -> String {
+    match e {
+        EndApproval => string.from("approval: the plan adds 2 authority atoms"),
+        EndQuota => string.from("Boat quota: hour window full until 12:00:41"),
+        EndLive => string.from("laws and browser running on fsn1-a"),
+        _ => string.new(),
+    }
+}
+
+fn write_waiting(mut tx: store.Tx, h: Tables, run: u64, step: u32, at: u64) -> Result[(),
+    store.Error] {
+    let retry = FIXTURE_NOW + 41u64 * SECOND
+    let why: iface.WaitReason = Quota(Hour, retry)
+    store.put(mut tx, h.attempts, (run, step, 1u32), AttemptRow(state: Queued(Slot(clone(why))),
+        queued_ms: at, offered_ms: 0u64, started_ms: 0u64, finished_ms: 0u64, committed: 0u64,
+        cache_hit: false))?
+    store.put(mut tx, h.packs, (run, step), PackRow(gen: 1u32, driver: string.from("boat"),
+        state: Waiting(take why), vm: None, requested_ms: at, creating_ms: 0u64, up_ms: 0u64,
+        destroyed_ms: 0u64))
+}
+
+/// Writes one attempt with its pack and timing row; returns its finish (or `FIXTURE_NOW`).
+fn attempt_rows(mut tx: store.Tx, h: Tables, mut rng: Rng, run: u64, step: u32, attempt: u32,
+    s: PlanStep, at: u64, cached: bool, code: Option[i32], flaky: bool, live: bool) -> Result[u64,
+    store.Error] {
+    if cached {
+        let done = at + 120u64 + draw(mut rng, 300u64)
+        store.put(mut tx, h.attempts, (run, step, attempt), AttemptRow(state: Finished(Code(0i32)),
+            queued_ms: at, offered_ms: 0u64, started_ms: 0u64, finished_ms: done, committed: 0u64,
+            cache_hit: true))?
+        store.put(mut tx, h.timings, (clone(s.name), done, run, step, attempt), TimingRow(
+            outcome: CacheHit, queue_ms: done - at, boot_ms: 0u64, exec_ms: 0u64, flaky: false))?
+        return Ok(done)
+    }
+    // queue: a busy afternoon waits longer; boot: a Firecracker or Boat VM coming up.
+    let queue = 300u64 + draw(mut rng, 4000u64) + if draw(mut rng, 10u64) == 0u64 {
+        draw(mut rng, 45u64 * SECOND)
+    } else {
+        0u64
+    }
+    let requested = at + 80u64
+    let creating = at + queue
+    let up = creating + 3500u64 + draw(mut rng, 5000u64)
+    let started = up + 300u64 + draw(mut rng, 700u64)
+    let spread = s.exec_ms / 4u64 + 1u64
+    let exec = s.exec_ms - s.exec_ms / 8u64 + draw(mut rng, spread)
+    let finished = if live {
+        0u64
+    } else {
+        started + exec
+    }
+    let state = match code {
+        None => Started(1u32),
+        Some(c) => Finished(Code(c)),
+    }
+    let host = if run % 3u64 == 0u64 {
+        "fsn1-b"
+    } else {
+        "fsn1-a"
+    }
+    store.put(mut tx, h.packs, (run, step), PackRow(gen: attempt, driver: string.from(
+        "firecracker"), state: if live {
+        Up(string.from(host))
+    } else {
+        Destroyed
+    }, vm: Some(string.from(host)), requested_ms: requested, creating_ms: creating, up_ms: up,
+        destroyed_ms: finished))?
+    store.put(mut tx, h.attempts, (run, step, attempt), AttemptRow(state, queued_ms: at,
+        offered_ms: up, started_ms: started, finished_ms: finished, committed: 0u64,
+        cache_hit: false))?
+    if live {
+        write_log(mut tx, h, mut rng, run, step, attempt, started, s.name, 2600u64, None)?
+        store.put(mut tx, h.slots, (string.from(host), run * 100u64 + int.widen(step)), LiveSlot(
+            host: string.from(host), vcpus: 8u32, mem_mib: 16384u64, up_ms: up, class: Trusted))?
+        return Ok(FIXTURE_NOW)
+    }
+    let outcome = match code {
+        Some(c) => if c == 0i32 {
+            Pass
+        } else {
+            Fail
+        },
+        None => Pass,
+    }
+    store.put(mut tx, h.timings, (clone(s.name), finished, run, step, attempt), TimingRow(outcome,
+        queue_ms: creating - at, boot_ms: started - creating, exec_ms: exec, flaky))?
+    store.put(mut tx, h.slot_spans, (string.from(host), up, run * 100u64 + int.widen(step)),
+        SlotSpan(down_ms: finished, vcpus: 8u32, mem_mib: 16384u64))?
+    if run >= 41u64 {
+        let lines = if s.exec_ms > 2u64 * MINUTE {
+            420u64
+        } else {
+            60u64
+        }
+        write_log(mut tx, h, mut rng, run, step, attempt, started, s.name, lines, code)?
+    }
+    Ok(finished)
+}
+
+const OK_MARK: String = "\x1b[32m✓\x1b[0m"
+
+const FAIL_MARK: String = "\x1b[1;31m✗\x1b[0m"
+
+fn law_of(i: u64) -> String {
+    match i {
+        0u64 => "sim_crash_restart",
+        1u64 => "append_is_gapless",
+        2u64 => "supersede_releases_packs",
+        3u64 => "quota_reserve_holds",
+        4u64 => "renew_fences_zombies",
+        5u64 => "cache_hit_skips_vm",
+        6u64 => "approval_freezes_plan",
+        7u64 => "rollups_match_rows",
+        8u64 => "lost_derives_retry",
+        9u64 => "cancel_reaches_claimant",
+        10u64 => "split_equals_whole",
+        _ => "no_early_release",
+    }
+}
+
+/// Writes `lines` lines of step output as 50-line chunks at gapless offsets (§5.1), with SGR
+/// colour the way `hirsel test` and Cargo print it.
+fn write_log(mut tx: store.Tx, h: Tables, mut rng: Rng, run: u64, step: u32, attempt: u32,
+    started: u64, name: String, lines: u64, code: Option[i32]) -> Result[(), store.Error] {
+    let mut offset = 0u64
+    let mut chunk: Bytes = list.new()
+    let mut at = started
+    for i in 0u64 .. lines {
+        let mut line = string.new()
+        if i == 0u64 {
+            string.push(mut line, "\x1b[2m$\x1b[0m hirsel test ")
+            string.push(mut line, name)
+            string.push(mut line, " --locked --test-timeout 300")
+        } else if i % 97u64 == 13u64 {
+            string.push(mut line,
+                "\x1b[33mwarning\x1b[0m: \x1b[1mstep budget\x1b[0m: law used 81% of runner.DEFAULT_STEPS")
+        } else if i % 40u64 == 1u64 {
+            string.push(mut line, "\x1b[1;32m   Compiling\x1b[0m hirsel.ai/fank/")
+            string.push(mut line, name)
+            string.push(mut line, " v1.0.0 (")
+            string.push_u64(mut line, i)
+            string.push(mut line, " of ")
+            string.push_u64(mut line, lines)
+            string.push(mut line, ")")
+        } else {
+            string.push(mut line, "  ")
+            string.push(mut line, OK_MARK)
+            string.push(mut line, " fank/")
+            string.push(mut line, name)
+            string.push(mut line, "/")
+            string.push(mut line, law_of(draw(mut rng, 12u64)))
+            string.push(mut line, "#")
+            string.push_u64(mut line, i)
+            string.push(mut line, "  \x1b[2m")
+            string.push_u64(mut line, 3u64 + draw(mut rng, 900u64))
+            string.push(mut line, "ms\x1b[0m")
+        }
+        string.push(mut line, "\n")
+        list.append(mut chunk, string.as_bytes(line))
+        if (i + 1u64) % 50u64 == 0u64 {
+            at += 2000u64
+            let len = list.len(chunk)
+            store.put(mut tx, h.log_chunks, (run, step, attempt, 0u8, offset), LogChunk(time_ms: at,
+                data: take chunk))?
+            offset += len
+            chunk = list.new()
+        }
+    }
+    if let Some(c) = code {
+        let mut tail = string.new()
+        if c == 0i32 {
+            string.push(mut tail, "\x1b[1;32mtest result: ok\x1b[0m. ")
+            string.push_u64(mut tail, lines - 2u64)
+            string.push(mut tail, " passed; 0 failed\n")
+        } else {
+            string.push(mut tail, "  ")
+            string.push(mut tail, FAIL_MARK)
+            string.push(mut tail, " fank/")
+            string.push(mut tail, name)
+            string.push(mut tail,
+                "/rollups_match_rows  \x1b[31mexpected p95 412ms, rows give 431ms\x1b[0m\n")
+            string.push(mut tail, "\x1b[1;31mtest result: FAILED\x1b[0m. 1 failed\n")
+            string.push(mut tail, "\x1b[31merror\x1b[0m: process exited with status 101\n")
+        }
+        list.append(mut chunk, string.as_bytes(tail))
+    }
+    if list.len(chunk) > 0u64 {
+        store.put(mut tx, h.log_chunks, (run, step, attempt, 0u8, offset), LogChunk(time_ms: at +
+            900u64, data: take chunk))?
+    }
+    Ok(())
+}
+
+fn host_of(i: u64) -> String {
+    match i {
+        0u64 => "fsn1-a",
+        1u64 => "fsn1-b",
+        _ => "hel1-a",
+    }
+}
+
+/// Enrolled hosts, their busy day, other repositories' heads, and the Boat ledger (§3.6).
+fn seed_fleet(mut tx: store.Tx, h: Tables, mut rng: Rng) -> Result[(), store.Error] {
+    store.put(mut tx, h.hosts, string.from("fsn1-a"), HostRow(name: string.from("fsn1-a"),
+        vcpus: 48u32, mem_mib: 196608u64, state: Active))?
+    store.put(mut tx, h.hosts, string.from("fsn1-b"), HostRow(name: string.from("fsn1-b"),
+        vcpus: 32u32, mem_mib: 131072u64, state: Active))?
+    store.put(mut tx, h.hosts, string.from("hel1-a"), HostRow(name: string.from("hel1-a"),
+        vcpus: 32u32, mem_mib: 131072u64, state: Draining))?
+    // A day of other repositories' VMs on each host.
+    let mut id = 900000u64
+    for k in 0u64 .. 3u64 {
+        let host = host_of(k)
+        let load = match k {
+            0u64 => 7u64,
+            1u64 => 5u64,
+            _ => 2u64,
+        }
+        let mut t = FIXTURE_NOW - DAY
+        while t < FIXTURE_NOW - 10u64 * MINUTE {
+            for _ in 0u64 .. load {
+                let up = t + draw(mut rng, 20u64 * MINUTE)
+                let down = up + 2u64 * MINUTE + draw(mut rng, 25u64 * MINUTE)
+                id += 1u64
+                store.put(mut tx, h.slot_spans, (string.from(host), up, id), SlotSpan(down_ms: down,
+                    vcpus: 4u32, mem_mib: 8192u64))?
+            }
+            t += 30u64 * MINUTE
+        }
+        for j in 0u64 .. load {
+            id += 1u64
+            store.put(mut tx, h.slots, (string.from(host), id), LiveSlot(host: string.from(host),
+                vcpus: 4u32, mem_mib: 8192u64, up_ms: FIXTURE_NOW - (j + 1u64) * 3u64 * MINUTE,
+                class: Member))?
+        }
+    }
+    // Boat: 23 live VMs, and 131 starts today, 41 this hour, 7 this minute.
+    for j in 0u64 .. 23u64 {
+        store.put(mut tx, h.slots, (string.from("boat"), 990000u64 + j), LiveSlot(host: string.from(
+            "boat"), vcpus: 4u32, mem_mib: 8192u64, up_ms: FIXTURE_NOW - j * MINUTE,
+            class: Untrusted))?
+    }
+    for j in 0u64 .. 131u64 {
+        let at = if j < 7u64 {
+            FIXTURE_NOW - 1000u64 - j * 7000u64
+        } else if j < 41u64 {
+            FIXTURE_NOW - MINUTE - (j - 7u64) * 95000u64
+        } else {
+            FIXTURE_NOW - HOUR - (j - 41u64) * 900000u64 + draw(mut rng, 1000u64)
+        }
+        store.put(mut tx, h.boat_starts, at, Confirmed)?
+    }
+    // Other repositories' live heads on the fleet page.
+    store.put(mut tx, h.run_heads, (string.from("hirsel-lang/hirsel"), 9120u64), RunHead(
+        repo: string.from("hirsel-lang/hirsel"), sha: hex_sha(mut rng), ref_name: string.from(
+        "main"), state: Running, waiting: string.from("store laws on 12 Boat VMs"),
+        updated_ms: FIXTURE_NOW - 12u64 * SECOND))?
+    store.put(mut tx, h.run_heads, (string.from("hirsel-lang/fleet"), 2204u64), RunHead(
+        repo: string.from("hirsel-lang/fleet"), sha: hex_sha(mut rng), ref_name: string.from(
+        "account-workflow"), state: Admitted, waiting: string.from(
+        "no capacity: 16 vCPU Trusted slot behind 3 runs"), updated_ms: FIXTURE_NOW - 40u64 *
+        SECOND))?
+    Ok(())
+}

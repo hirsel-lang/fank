@@ -1,0 +1,1138 @@
+// The observatory's queries (docs/SPEC.md §6.4). Each is a `query_as` view over the rows of
+// rows.hirsel: the value is a view model computed in the read transaction, so every number on a
+// page is read from committed rows, and Runner re-runs the query when a row it read changes.
+/// The colour family of a state (§6 "Visual design"): running moss, failed red, waiting umber,
+/// cached and skipped mute, passed ok.
+pub type Tone: codec + send = Idle | Live | Good | Bad | Wait | Muted
+
+pub type Node: codec + send {
+    step: u32,
+    name: String,
+    tone: Tone,
+    label: String,
+    note: String,
+    col: u32,
+    row: u32,
+    effectful: bool
+}
+
+pub type Edge: codec + send {
+    from: u32,
+    to: u32,
+    /// The edge that explains a `Skipped` (its source failed).
+    cause: bool
+}
+
+/// One waterfall row: offsets in ms from the run's `created_ms` (§6.2). A zero-length segment
+/// is absent.
+pub type Bar: codec + send {
+    step: u32,
+    name: String,
+    attempt: u32,
+    tone: Tone,
+    cached: bool,
+    lost: bool,
+    queue_from: u64,
+    boot_from: u64,
+    exec_from: u64,
+    exec_to: u64,
+    note: String
+}
+
+pub type RunView: codec + send {
+    found: bool,
+    run: u64,
+    trigger: String,
+    sha: String,
+    ref_name: String,
+    author: String,
+    pr: Option[u32],
+    state: String,
+    tone: Tone,
+    class: String,
+    created_ms: u64,
+    plan_ms: u64,
+    span_ms: u64,
+    grown: List[String],
+    nodes: List[Node],
+    edges: List[Edge],
+    bars: List[Bar],
+    cols: u32,
+    rows: u32,
+    steps_done: u32,
+    steps_total: u32,
+    live: bool,
+    signed_in: bool,
+    can_act: bool
+}
+
+pub type StepStat: codec + send {
+    name: String,
+    runs: u64,
+    pass: u64,
+    fail: u64,
+    flaky: u64,
+    cached: u64,
+    p50_exec: u64,
+    p95_exec: u64,
+    p95_queue: u64,
+    total_exec: u64
+}
+
+pub type Day: codec + send {
+    start_ms: u64,
+    pass: u64,
+    fail: u64
+}
+
+pub type Gauge: codec + send {
+    window: String,
+    used: u64,
+    limit: u64,
+    /// The `Trusted` reserve: a non-Trusted slot is granted only below `limit - reserve`.
+    reserve: u64
+}
+
+pub type HostUse: codec + send {
+    name: String,
+    state: String,
+    vcpus: u64,
+    used_vcpus: u64,
+    mem_mib: u64,
+    used_mib: u64,
+    slots: u64,
+    /// Σ(vCPU × overlap) / (vCPU × 24 h) in basis points (§6.3).
+    day_bp: u64
+}
+
+pub type StatsView: codec + send {
+    days: u64,
+    now_ms: u64,
+    runs: u64,
+    passed: u64,
+    failed: u64,
+    p50_run: u64,
+    p95_run: u64,
+    p95_queue: u64,
+    cache_bp: u64,
+    flake_bp: u64,
+    steps: List[StepStat],
+    by_time: List[u32],
+    by_fail: List[u32],
+    daily: List[Day],
+    hosts: List[HostUse],
+    gauges: List[Gauge]
+}
+
+pub type Head: codec + send {
+    repo: String,
+    run: u64,
+    ref_name: String,
+    sha: String,
+    state: String,
+    tone: Tone,
+    waiting: String,
+    updated_ms: u64
+}
+
+pub type FleetView: codec + send {
+    now_ms: u64,
+    gauges: List[Gauge],
+    hosts: List[HostUse],
+    running: List[Head],
+    person: List[Head],
+    p50_today: u64,
+    p95_today: u64,
+    pass_today_bp: u64,
+    runs_today: u64,
+    p50_14d: u64,
+    p95_14d: u64,
+    pass_14d_bp: u64,
+    runs_14d: u64
+}
+
+/// Where a log view starts (§5.1 "Resume", §6.4 "Log tail").
+pub type LogAsk: codec + send {
+    run: u64,
+    step: u32,
+    attempt: u32,
+    stream: u8,
+    /// `Some(offset)`: resume at the row holding `offset`. `None`: the last `TAIL_LINES` lines.
+    from: Option[u64]
+}
+
+pub type LogHead: codec + send {
+    run: u64,
+    step: u32,
+    attempt: u32,
+    stream: u8,
+    name: String,
+    start: u64,
+    end: u64,
+    clipped: bool,
+    live: bool,
+    cache_key: Option[String],
+    cache_hit: bool,
+    signed_in: bool
+}
+
+/// The log view keeps the last 2,000 lines and links the full range (§6.4).
+pub const TAIL_LINES: u64 = 2000u64
+
+pub const DAY_MS: u64 = 86400000u64
+
+const HOUR_MS: u64 = 3600000u64
+
+const MINUTE_MS: u64 = 60000u64
+
+/// Caller issuer of a signed-in person (§6.5); Runner's anonymous callers are issuer 1.
+pub const PERSON: u8 = 3u8
+
+fn no_room[T](take _e: T) -> Capacity {
+    Capacity(requested: 1u64, available: 0u64)
+}
+
+pub fn signed_in(caller: runner.Caller) -> bool {
+    caller.issuer == PERSON
+}
+
+/// The caller's permission on this repository, from the `members` mirror (§6.5).
+pub fn permission(tx: store.Tx, h: Tables, caller: runner.Caller) -> Result[Option[
+    iface.Permission], store.Error] {
+    if !signed_in(caller) {
+        return Ok(None)
+    }
+    let Ok(subject) = string.from_utf8(std.http.copy_bytes(caller.subject)) else {
+        return Ok(None)
+    }
+    match store.fetch(tx, h.members, subject)? {
+        Some(m) => Ok(Some(m.permission)),
+        None => Ok(None),
+    }
+}
+
+pub fn may_write(p: Option[iface.Permission]) -> bool {
+    match p {
+        Some(Write) => true,
+        Some(Maintain) => true,
+        Some(Admin) => true,
+        _ => false,
+    }
+}
+
+/// The fixture's clock row; the real tables carry the host clock in the same row.
+pub fn now(tx: store.Tx, h: Tables) -> Result[u64, store.Error] {
+    match store.fetch(tx, h.clock, 0u8)? {
+        Some(t) => Ok(t),
+        None => Ok(0u64),
+    }
+}
+
+fn after(a: u64, b: u64) -> u64 {
+    if a > b {
+        a - b
+    } else {
+        0u64
+    }
+}
+
+pub fn run_label(s: RunState) -> String {
+    match s {
+        Evaluating => string.from("evaluating"),
+        NeedsApproval(_) => string.from("needs approval"),
+        Admitted => string.from("admitted"),
+        Running => string.from("running"),
+        Done(o) => match o {
+            Running => string.from("running"),
+            Success => string.from("passed"),
+            Failure => string.from("failed"),
+            Cancelled => string.from("cancelled"),
+            TimedOut => string.from("timed out"),
+            Refused => string.from("refused"),
+        },
+        Superseded(_) => string.from("superseded"),
+        CancelledBy(_) => string.from("cancelled"),
+        RefusedFor(_) => string.from("refused"),
+    }
+}
+
+pub fn run_tone(s: RunState) -> Tone {
+    match s {
+        Evaluating => Wait,
+        NeedsApproval(_) => Wait,
+        Admitted => Wait,
+        Running => Live,
+        Done(o) => match o {
+            Running => Live,
+            Success => Good,
+            Failure => Bad,
+            TimedOut => Bad,
+            _ => Muted,
+        },
+        _ => Muted,
+    }
+}
+
+fn terminal(s: RunState) -> bool {
+    match s {
+        Done(_) => true,
+        Superseded(_) => true,
+        CancelledBy(_) => true,
+        RefusedFor(_) => true,
+        _ => false,
+    }
+}
+
+fn class_label(c: iface.Class) -> String {
+    match c {
+        Trusted => string.from("trusted"),
+        Member => string.from("member"),
+        Untrusted => string.from("untrusted"),
+    }
+}
+
+fn window_label(w: iface.Window) -> String {
+    match w {
+        Day => string.from("day"),
+        Hour => string.from("hour"),
+        Minute => string.from("minute"),
+        Active => string.from("active"),
+    }
+}
+
+/// The stored waiting reason in words (§3.4 `Queued.reason`, §3.6 `Waiting`).
+pub fn wait_words(w: iface.WaitReason) -> String {
+    match w {
+        Quota(window, retry_ms) => {
+            let mut s = string.from("Boat quota: ")
+            string.push(mut s, window_label(window))
+            string.push(mut s, " window full until ")
+            push_clock(mut s, retry_ms)
+            take s
+        },
+        Capacity(what) => {
+            let mut s = string.from("no capacity: ")
+            string.push(mut s, what)
+            take s
+        },
+        Probe => string.from("probing the host"),
+    }
+}
+
+fn queued_words(q: QueuedReason, names: List[String]) -> String {
+    match q {
+        Dependency(n) => {
+            let mut s = string.from("after ")
+            string.push(mut s, name_of(names, n))
+            take s
+        },
+        Group(key, holder) => {
+            let mut s = string.from("serialized behind #")
+            string.push_u64(mut s, holder)
+            string.push(mut s, " in ")
+            string.push(mut s, key)
+            take s
+        },
+        Approval => string.from("waiting for approval"),
+        Slot(w) => wait_words(w),
+    }
+}
+
+fn name_of(names: List[String], step: u32) -> String {
+    let i: u64 = int.widen(step)
+    if i < list.len(names) {
+        let n: String = clone(names[i])
+        take n
+    } else {
+        string.from("?")
+    }
+}
+
+/// `HH:MM:SS` UTC.
+pub fn push_clock(mut s: String, ms: u64) {
+    let day = (ms / 1000u64) % 86400u64
+    string.push_uint(mut s, day / 3600u64, 10u32, 2u64, '0')
+    string.push(mut s, ":")
+    string.push_uint(mut s, (day / 60u64) % 60u64, 10u32, 2u64, '0')
+    string.push(mut s, ":")
+    string.push_uint(mut s, day % 60u64, 10u32, 2u64, '0')
+}
+
+/// A duration as people read it: `840ms`, `12.4s`, `3m 05s`, `2h 14m`.
+pub fn push_duration(mut s: String, ms: u64) {
+    if ms < 1000u64 {
+        string.push_u64(mut s, ms)
+        string.push(mut s, "ms")
+    } else if ms < 60000u64 {
+        string.push_u64(mut s, ms / 1000u64)
+        string.push(mut s, ".")
+        string.push_u64(mut s, (ms % 1000u64) / 100u64)
+        string.push(mut s, "s")
+    } else if ms < HOUR_MS {
+        string.push_u64(mut s, ms / 60000u64)
+        string.push(mut s, "m ")
+        string.push_uint(mut s, (ms / 1000u64) % 60u64, 10u32, 2u64, '0')
+        string.push(mut s, "s")
+    } else {
+        string.push_u64(mut s, ms / HOUR_MS)
+        string.push(mut s, "h ")
+        string.push_uint(mut s, (ms / 60000u64) % 60u64, 10u32, 2u64, '0')
+        string.push(mut s, "m")
+    }
+}
+
+pub fn duration(ms: u64) -> String {
+    let mut s = string.new()
+    push_duration(mut s, ms)
+    take s
+}
+
+/// Nearest-rank percentile of `xs` (sorted here); 0 for no samples.
+pub fn percentile(take samples: List[u64], pct: u64) -> u64 {
+    let mut xs = take samples
+    let n = list.len(xs)
+    if n == 0u64 {
+        return 0u64
+    }
+    list.sort_ordered(mut xs)
+    let mut rank = (pct * n + 99u64) / 100u64
+    if rank == 0u64 {
+        rank = 1u64
+    }
+    xs[rank - 1u64]
+}
+
+fn ratio_bp(part: u64, whole: u64) -> u64 {
+    if whole == 0u64 {
+        0u64
+    } else {
+        part * 10000u64 / whole
+    }
+}
+
+// ---------------------------------------------------------------- run view (§6.2)
+fn step_tone(s: StepState) -> Tone {
+    match s {
+        Blocked(_) => Idle,
+        Ready => Wait,
+        Active(_) => Live,
+        DoneExit(code) => if code == 0i32 {
+            Good
+        } else {
+            Bad
+        },
+        Cached(_, _) => Muted,
+        Skipped(_) => Muted,
+        Undecided(_) => Wait,
+        Held(_) => Bad,
+    }
+}
+
+fn step_label(s: StepState) -> String {
+    match s {
+        Blocked(n) => {
+            let mut t = string.from("blocked on ")
+            string.push_u64(mut t, int.widen(n))
+            take t
+        },
+        Ready => string.from("queued"),
+        Active(_) => string.from("running"),
+        DoneExit(code) => if code == 0i32 {
+            string.from("passed")
+        } else {
+            let mut t = string.from("exit ")
+            string.push_i64(mut t, int.widen(code))
+            take t
+        },
+        Cached(run, _) => {
+            let mut t = string.from("cached from #")
+            string.push_u64(mut t, run)
+            take t
+        },
+        Skipped(_) => string.from("skipped"),
+        Undecided(_) => string.from("undecided"),
+        Held(_) => string.from("held for attach"),
+    }
+}
+
+fn failing(s: StepState) -> bool {
+    match s {
+        DoneExit(code) => code != 0i32,
+        Held(_) => true,
+        _ => false,
+    }
+}
+
+fn skipped(s: StepState) -> bool {
+    match s {
+        Skipped(_) => true,
+        _ => false,
+    }
+}
+
+/// The DAG laid out on the server (§6.2): a step's column is its longest `needs` chain, its
+/// row its order within that column.
+fn layout(steps: List[StepRow]) -> (List[u32], List[u32], u32, u32) {
+    let n = list.len(steps)
+    let mut col: List[u32] = list.new()
+    for _ in 0u64 .. n {
+        list.push(mut col, 0u32)
+    }
+    // `needs` point at earlier steps (a plan is topologically ordered, §2.3).
+    for i in 0u64 .. n {
+        let mut c = 0u32
+        for need in steps[i].needs {
+            let j: u64 = int.widen(need)
+            if j < i && col[j] + 1u32 > c {
+                c = col[j] + 1u32
+            }
+        }
+        col[i] = c
+    }
+    let mut row: List[u32] = list.new()
+    let mut used: List[u32] = list.new()
+    let mut cols = 0u32
+    let mut rows = 0u32
+    for i in 0u64 .. n {
+        let c: u64 = int.widen(col[i])
+        while list.len(used) <= c {
+            list.push(mut used, 0u32)
+        }
+        list.push(mut row, used[c])
+        used[c] = used[c] + 1u32
+        if col[i] + 1u32 > cols {
+            cols = col[i] + 1u32
+        }
+        if used[c] > rows {
+            rows = used[c]
+        }
+    }
+    (take col, take row, cols, rows)
+}
+
+pub fn run_view(tx: store.Tx, h: Tables, caller: runner.Caller, take run: u64) -> Result[
+    runner.Answer[RunView], Capacity] {
+    let made = build_run(tx, h, caller, run) ?=> no_room
+    Ok(runner.Answer(value: take made, covers: runner.covers()))
+}
+
+fn build_run(tx: store.Tx, h: Tables, caller: runner.Caller, run: u64) -> Result[RunView,
+    store.Error] {
+    let who = permission(tx, h, caller)?
+    let clock = now(tx, h)?
+    let Some(r) = store.fetch(tx, h.runs, run)? else {
+        return Ok(RunView(found: false, run, trigger: string.new(), sha: string.new(),
+            ref_name: string.new(), author: string.new(), pr: None, state: string.new(), tone: Idle,
+            class: string.new(), created_ms: 0u64, plan_ms: 0u64, span_ms: 0u64, grown: list.new(),
+            nodes: list.new(), edges: list.new(), bars: list.new(), cols: 0u32, rows: 0u32,
+            steps_done: 0u32, steps_total: 0u32, live: false, signed_in: signed_in(caller),
+            can_act: false))
+    }
+    let mut steps: List[StepRow] = list.new()
+    let mut rows = store.range(tx, h.steps, Included((run, 0u32)), Excluded((run + 1u64, 0u32)))?
+    while let Some((_, s)) = store.next_in(tx, mut rows)? {
+        list.push(mut steps, take s)
+    }
+    let mut names: List[String] = list.new()
+    for s in steps {
+        list.push(mut names, clone(s.name))
+    }
+    let (col, row, cols, nrows) = layout(steps)
+    let live = !terminal(r.state)
+    let end = if live {
+        clock
+    } else {
+        r.ended_ms
+    }
+    let mut nodes: List[Node] = list.new()
+    let mut edges: List[Edge] = list.new()
+    let mut bars: List[Bar] = list.new()
+    let mut done = 0u32
+    let mut span = after(end, r.created_ms)
+    for i in 0u64 .. list.len(steps) {
+        let s = steps[i]
+        let step: u32 = int.narrow(i)
+        match s.state {
+            DoneExit(_) => {
+                done += 1u32
+            },
+            Cached(_, _) => {
+                done += 1u32
+            },
+            Skipped(_) => {
+                done += 1u32
+            },
+            _ => {},
+        }
+        for need in s.needs {
+            let j: u64 = int.widen(need)
+            let cause = skipped(s.state) && j < list.len(steps) && failing(steps[j].state)
+            list.push(mut edges, Edge(from: need, to: step, cause))
+        }
+        let pack = store.fetch(tx, h.packs, (run, s.pack))?
+        let mut note = string.new()
+        let mut attempts = store.range(tx, h.attempts, Included((run, step, 0u32)), Excluded((run,
+            step + 1u32, 0u32)))?
+        while let Some(((_, _, k), a)) = store.next_in(tx, mut attempts)? {
+            let lost = match a.state {
+                Lost => true,
+                _ => false,
+            }
+            let tone = match a.state {
+                Queued(q) => {
+                    note = queued_words(q, names)
+                    Wait
+                },
+                Offered => Wait,
+                Started(_) => Live,
+                Finished(e) => match e {
+                    Code(c) => if c == 0i32 {
+                        Good
+                    } else {
+                        Bad
+                    },
+                    _ => Bad,
+                },
+                Lost => Bad,
+                Cancelling => Muted,
+                Superseded => Muted,
+            }
+            let (requested, creating, up) = match pack {
+                Some(p) => (p.requested_ms, p.creating_ms, p.up_ms),
+                None => (0u64, 0u64, 0u64),
+            }
+            let ends = if a.finished_ms == 0u64 {
+                end
+            } else {
+                a.finished_ms
+            }
+            if ends > end && ends - r.created_ms > span {
+                span = ends - r.created_ms
+            }
+            // queue: queued -> the slot's creating (or the attempt's offer when the pack was up
+            // before this step was queued); boot: creating -> started; exec: started -> end.
+            let boot_at = if a.cache_hit || a.started_ms == 0u64 {
+                0u64
+            } else if creating > a.queued_ms && creating != 0u64 {
+                creating
+            } else if a.offered_ms != 0u64 {
+                a.offered_ms
+            } else {
+                a.started_ms
+            }
+            let _ = requested
+            let _ = up
+            list.push(mut bars, Bar(step, name: clone(s.name), attempt: k, tone,
+                cached: a.cache_hit, lost, queue_from: after(a.queued_ms, r.created_ms),
+                boot_from: if boot_at == 0u64 {
+                0u64
+            } else {
+                after(boot_at, r.created_ms)
+            }, exec_from: if a.started_ms == 0u64 {
+                0u64
+            } else {
+                after(a.started_ms, r.created_ms)
+            }, exec_to: if a.started_ms == 0u64 && !a.cache_hit {
+                0u64
+            } else {
+                after(ends, r.created_ms)
+            }, note: clone(note)))
+        }
+        if let Some(p) = pack {
+            if let Waiting(w) = p.state {
+                note = wait_words(w)
+            }
+        }
+        list.push(mut nodes, Node(step, name: clone(s.name), tone: step_tone(s.state),
+            label: step_label(s.state), note: take note, col: col[i], row: row[i],
+            effectful: s.effectful))
+    }
+    Ok(RunView(found: true, run, trigger: clone(r.trigger), sha: clone(r.sha), ref_name: clone(
+        r.ref_name), author: clone(r.author), pr: r.pr, state: run_label(r.state), tone: run_tone(
+        r.state), class: class_label(r.class), created_ms: r.created_ms, plan_ms: after(
+        r.admitted_ms, r.created_ms), span_ms: span, grown: clone(r.grown), nodes: take nodes,
+        edges: take edges, bars: take bars, cols, rows: nrows, steps_done: done,
+        steps_total: int.narrow(list.len(steps)), live, signed_in: signed_in(caller),
+        can_act: may_write(who)))
+}
+
+// ---------------------------------------------------------------- runs list (§6.4)
+/// The newest `RUNS_SHOWN` runs, one row each.
+pub const RUNS_SHOWN: u64 = 50u64
+
+pub type RunsHead: codec + send {
+    total: u64
+}
+
+pub fn runs_list(tx: store.Tx, h: Tables, _caller: runner.Caller, take _arg: ()) -> Result[
+    runner.Answer[RunsHead], Capacity] {
+    let total = store.count(tx, h.runs, Unbounded, Unbounded) ?=> no_room
+    let mut newest = store.range_reverse(tx, h.runs, Unbounded, Unbounded) ?=> no_room
+    let mut lo: store.Bound[u64] = Unbounded
+    let mut seen = 0u64
+    while let Some((run, _)) = store.next_in(tx, mut newest) ?=> no_room {
+        seen += 1u64
+        lo = Included(run)
+        if seen == RUNS_SHOWN {
+            break
+        }
+    }
+    let mut c = runner.covers()
+    runner.cover(mut c, "runs", h.runs, lo, Unbounded) ?=> no_room
+    Ok(runner.Answer(value: RunsHead(total), covers: take c))
+}
+
+fn run_rows(h: Tables) -> store.Table[u64, RunRow] {
+    clone(h.runs)
+}
+
+pub fn runs_slots() -> runner.Slots[Tables] {
+    let mut s: runner.Slots[Tables] = runner.slots()
+    result.unwrap(runner.slot(mut s, "runs", code.describe(run_rows)))
+    take s
+}
+
+// ---------------------------------------------------------------- log tail (§5.1, §6.4)
+/// `LogAsk.attempt` for "the step's current attempt", as the step page asks.
+pub const CURRENT_ATTEMPT: u32 = 4294967295u32
+
+pub fn log_tail(tx: store.Tx, h: Tables, caller: runner.Caller, take asked: LogAsk) -> Result[
+    runner.Answer[LogHead], Capacity] {
+    let mut ask = take asked
+    if ask.attempt == CURRENT_ATTEMPT {
+        ask.attempt = match store.fetch(tx, h.steps, (ask.run, ask.step)) ?=> no_room {
+            Some(s) => s.attempt,
+            None => 0u32,
+        }
+    }
+    let (head, start) = build_log(tx, h, caller, ask) ?=> no_room
+    let mut c = runner.covers()
+    runner.cover(mut c, "chunks", h.log_chunks, Included((ask.run, ask.step, ask.attempt,
+        ask.stream, start)), Excluded((ask.run, ask.step, ask.attempt, ask.stream + 1u8,
+        0u64))) ?=> no_room
+    Ok(runner.Answer(value: take head, covers: take c))
+}
+
+fn build_log(tx: store.Tx, h: Tables, caller: runner.Caller, ask: LogAsk) -> Result[(LogHead, u64),
+    store.Error] {
+    let lo = (ask.run, ask.step, ask.attempt, ask.stream, 0u64)
+    let hi = (ask.run, ask.step, ask.attempt, ask.stream + 1u8, 0u64)
+    // The newest row's end is the stream's committed length.
+    let mut end = 0u64
+    let mut back = store.range_reverse(tx, h.log_chunks, Included(lo), Excluded(hi))?
+    let mut start = 0u64
+    let mut lines = 0u64
+    let mut clipped = false
+    let mut first = true
+    while let Some(((_, _, _, _, offset), chunk)) = store.next_in(tx, mut back)? {
+        if first {
+            end = offset + list.len(chunk.data)
+            first = false
+        }
+        match ask.from {
+            // Resume: the row with the greatest key offset ≤ the request.
+            Some(want) => {
+                start = offset
+                if offset <= want {
+                    clipped = offset > 0u64
+                    break
+                }
+            },
+            None => {
+                start = offset
+                for b in chunk.data {
+                    if b == b'\n' {
+                        lines += 1u64
+                    }
+                }
+                if lines >= TAIL_LINES {
+                    clipped = offset > 0u64
+                    break
+                }
+            },
+        }
+    }
+    let step = store.fetch(tx, h.steps, (ask.run, ask.step))?
+    let attempt = store.fetch(tx, h.attempts, (ask.run, ask.step, ask.attempt))?
+    let (name, cache_key) = match step {
+        Some(s) => {
+            let n: String = clone(s.name)
+            let k: Option[String] = clone(s.cache_key)
+            (take n, take k)
+        },
+        None => (string.from("?"), None),
+    }
+    let (live, cache_hit) = match attempt {
+        Some(a) => (match a.state {
+            Started(_) => true,
+            Offered => true,
+            Queued(_) => true,
+            _ => false,
+        }, a.cache_hit),
+        None => (false, false),
+    }
+    Ok((LogHead(run: ask.run, step: ask.step, attempt: ask.attempt, stream: ask.stream, name, start,
+        end, clipped, live, cache_key, cache_hit, signed_in: signed_in(caller)), start))
+}
+
+fn chunk_rows(h: Tables) -> store.Table[(u64, u32, u32, u8, u64), LogChunk] {
+    clone(h.log_chunks)
+}
+
+pub fn log_slots() -> runner.Slots[Tables] {
+    let mut s: runner.Slots[Tables] = runner.slots()
+    result.unwrap(runner.slot(mut s, "chunks", code.describe(chunk_rows)))
+    take s
+}
+
+// ---------------------------------------------------------------- quota and hosts (§3.6, §6.3)
+/// The four Boat windows of §3.6, derived from `boat_starts` and `slots`.
+pub const DAY_LIMIT: u64 = 200u64
+
+pub const HOUR_LIMIT: u64 = 60u64
+
+pub const MINUTE_LIMIT: u64 = 12u64
+
+pub const ACTIVE_LIMIT: u64 = 100u64
+
+pub const RESERVE: u64 = 40u64
+
+pub const BOAT: String = "boat"
+
+fn gauges(tx: store.Tx, h: Tables, clock: u64) -> Result[List[Gauge], store.Error] {
+    let day = store.count(tx, h.boat_starts, Excluded(after(clock, DAY_MS)), Unbounded)?
+    let hour = store.count(tx, h.boat_starts, Excluded(after(clock, HOUR_MS)), Unbounded)?
+    let minute = store.count(tx, h.boat_starts, Excluded(after(clock, MINUTE_MS)), Unbounded)?
+    let active = store.count(tx, h.slots, Included((string.from(BOAT), 0u64)), Excluded((
+        string.from("boat\x00"), 0u64)))?
+    let mut out: List[Gauge] = list.new()
+    list.push(mut out, Gauge(window: string.from("day"), used: day, limit: DAY_LIMIT,
+        reserve: RESERVE))
+    list.push(mut out, Gauge(window: string.from("hour"), used: hour, limit: HOUR_LIMIT,
+        reserve: 0u64))
+    list.push(mut out, Gauge(window: string.from("minute"), used: minute, limit: MINUTE_LIMIT,
+        reserve: 0u64))
+    list.push(mut out, Gauge(window: string.from("active"), used: active, limit: ACTIVE_LIMIT,
+        reserve: 0u64))
+    Ok(take out)
+}
+
+fn host_label(s: HostState) -> String {
+    match s {
+        Active => string.from("active"),
+        Draining => string.from("draining"),
+        Gone => string.from("gone"),
+    }
+}
+
+/// Utilisation over the window `[clock - window_ms, clock)`: Σ(vCPU × overlap) over
+/// `slot_spans` and live slots, divided by vCPU × window (§6.3).
+fn hosts(tx: store.Tx, h: Tables, clock: u64, window_ms: u64) -> Result[List[HostUse],
+    store.Error] {
+    let since = after(clock, window_ms)
+    let mut out: List[HostUse] = list.new()
+    let mut all = store.range(tx, h.hosts, Unbounded, Unbounded)?
+    while let Some((name, host)) = store.next_in(tx, mut all)? {
+        let mut used_vcpus = 0u64
+        let mut used_mib = 0u64
+        let mut n = 0u64
+        let mut busy = 0u64
+        let mut live = store.range(tx, h.slots, Included((clone(name), 0u64)), Excluded((clone(
+            name), 18446744073709551615u64)))?
+        while let Some((_, slot)) = store.next_in(tx, mut live)? {
+            let v: u64 = int.widen(slot.vcpus)
+            used_vcpus += v
+            used_mib += slot.mem_mib
+            n += 1u64
+            let from = if slot.up_ms > since {
+                slot.up_ms
+            } else {
+                since
+            }
+            busy += v * after(clock, from)
+        }
+        let mut spans = store.range(tx, h.slot_spans, Included((clone(name), 0u64, 0u64)), Excluded(
+            (clone(name), 18446744073709551615u64, 0u64)))?
+        while let Some(((_, up, _), span)) = store.next_in(tx, mut spans)? {
+            let from = if up > since {
+                up
+            } else {
+                since
+            }
+            if span.down_ms > from {
+                let v: u64 = int.widen(span.vcpus)
+                busy += v * (span.down_ms - from)
+            }
+        }
+        let cores: u64 = int.widen(host.vcpus)
+        let capacity = cores * window_ms
+        list.push(mut out, HostUse(name: clone(host.name), state: host_label(host.state),
+            vcpus: cores, used_vcpus, mem_mib: host.mem_mib, used_mib, slots: n, day_bp: ratio_bp(
+            busy, capacity)))
+    }
+    Ok(take out)
+}
+
+// ---------------------------------------------------------------- repository stats (§6.3)
+/// One repository's aggregates over the last `days` days, computed exactly from `timings` and
+/// `runs` by range reads.
+pub fn repo_stats(tx: store.Tx, h: Tables, _caller: runner.Caller, take days: u64) -> Result[
+    runner.Answer[StatsView], Capacity] {
+    let made = build_stats(tx, h, days) ?=> no_room
+    Ok(runner.Answer(value: take made, covers: runner.covers()))
+}
+
+fn build_stats(tx: store.Tx, h: Tables, asked: u64) -> Result[StatsView, store.Error] {
+    let days = if asked == 1u64 || asked == 7u64 {
+        asked
+    } else {
+        30u64
+    }
+    let clock = now(tx, h)?
+    let since = after(clock, days * DAY_MS)
+    let mut steps: List[StepStat] = list.new()
+    let mut execs: List[u64] = list.new()
+    let mut queues: List[u64] = list.new()
+    let mut all_queues: List[u64] = list.new()
+    let mut cur: Option[StepStat] = None
+    let mut cached_all = 0u64
+    let mut terminal_all = 0u64
+    let mut flaky_all = 0u64
+    let mut failed_all = 0u64
+    let mut rows = store.range(tx, h.timings, Unbounded, Unbounded)?
+    while let Some(((name, finished, _, _, _), t)) = store.next_in(tx, mut rows)? {
+        if finished <= since || finished > clock {
+            continue
+        }
+        let fresh = match cur {
+            Some(c) => c.name != name,
+            None => true,
+        }
+        if fresh {
+            close_step(mut steps, mut cur, mut execs, mut queues)
+            cur = Some(StepStat(name: clone(name), runs: 0u64, pass: 0u64, fail: 0u64, flaky: 0u64,
+                cached: 0u64, p50_exec: 0u64, p95_exec: 0u64, p95_queue: 0u64, total_exec: 0u64))
+        }
+        let Some(take found) = replace(mut cur, None) else {
+            continue
+        }
+        let mut s = take found
+        s.runs += 1u64
+        terminal_all += 1u64
+        match t.outcome {
+            Pass => {
+                s.pass += 1u64
+            },
+            Fail => {
+                s.fail += 1u64
+                failed_all += 1u64
+            },
+            Cancel => {},
+            CacheHit => {
+                s.cached += 1u64
+                cached_all += 1u64
+            },
+        }
+        if t.flaky {
+            s.flaky += 1u64
+            flaky_all += 1u64
+        }
+        match t.outcome {
+            CacheHit => {},
+            _ => {
+                s.total_exec += t.exec_ms
+                list.push(mut execs, t.exec_ms)
+                list.push(mut queues, t.queue_ms)
+                list.push(mut all_queues, t.queue_ms)
+            },
+        }
+        cur = Some(take s)
+    }
+    close_step(mut steps, mut cur, mut execs, mut queues)
+    // Runs: durations and the per-day pass/fail columns.
+    let mut durations: List[u64] = list.new()
+    let mut pass_days: List[u64] = list.new()
+    let mut fail_days: List[u64] = list.new()
+    let first_day = (since / DAY_MS) * DAY_MS
+    let mut d = first_day
+    while d <= clock {
+        list.push(mut pass_days, 0u64)
+        list.push(mut fail_days, 0u64)
+        d += DAY_MS
+    }
+    let mut runs = 0u64
+    let mut passed = 0u64
+    let mut failed = 0u64
+    let mut all = store.range(tx, h.runs, Unbounded, Unbounded)?
+    while let Some((_, r)) = store.next_in(tx, mut all)? {
+        if r.ended_ms <= since || r.ended_ms > clock {
+            continue
+        }
+        let outcome = match r.state {
+            Done(o) => o,
+            _ => continue,
+        }
+        runs += 1u64
+        list.push(mut durations, after(r.ended_ms, r.created_ms))
+        let slot = (r.ended_ms - first_day) / DAY_MS
+        match outcome {
+            Success => {
+                passed += 1u64
+                pass_days[slot] = pass_days[slot] + 1u64
+            },
+            Failure => {
+                failed += 1u64
+                fail_days[slot] = fail_days[slot] + 1u64
+            },
+            TimedOut => {
+                failed += 1u64
+                fail_days[slot] = fail_days[slot] + 1u64
+            },
+            _ => {},
+        }
+    }
+    let mut daily: List[Day] = list.new()
+    for i in 0u64 .. list.len(pass_days) {
+        list.push(mut daily, Day(start_ms: first_day + i * DAY_MS, pass: pass_days[i],
+            fail: fail_days[i]))
+    }
+    let mut by_time: List[u32] = list.new()
+    let mut by_fail: List[u32] = list.new()
+    for i in 0u64 .. list.len(steps) {
+        list.push(mut by_time, int.narrow(i))
+        if steps[i].fail > 0u64 {
+            list.push(mut by_fail, int.narrow(i))
+        }
+    }
+    list.sort(mut by_time, scoped fn(a: u32, b: u32) -> Order {
+        let ia: u64 = int.widen(a)
+        let ib: u64 = int.widen(b)
+        order.compare(steps[ib].total_exec, steps[ia].total_exec)
+    })
+    list.sort(mut by_fail, scoped fn(a: u32, b: u32) -> Order {
+        let ia: u64 = int.widen(a)
+        let ib: u64 = int.widen(b)
+        // failure share: fail / runs, compared exactly by cross-multiplying.
+        order.compare(steps[ib].fail * steps[ia].runs, steps[ia].fail * steps[ib].runs)
+    })
+    let p50_run = percentile(clone(durations), 50u64)
+    let p95_run = percentile(take durations, 95u64)
+    let p95_queue = percentile(take all_queues, 95u64)
+    let used = hosts(tx, h, clock, DAY_MS)?
+    let quota = gauges(tx, h, clock)?
+    Ok(StatsView(days, now_ms: clock, runs, passed, failed, p50_run, p95_run, p95_queue,
+        cache_bp: ratio_bp(cached_all, terminal_all), flake_bp: ratio_bp(flaky_all, failed_all +
+        flaky_all), steps: take steps, by_time: take by_time, by_fail: take by_fail,
+        daily: take daily, hosts: take used, gauges: take quota))
+}
+
+fn close_step(mut steps: List[StepStat], mut cur: Option[StepStat], mut execs: List[u64],
+    mut queues: List[u64]) {
+    let Some(take found) = replace(mut cur, None) else {
+        return
+    }
+    let mut s = take found
+    s.p50_exec = percentile(clone(execs), 50u64)
+    s.p95_exec = percentile(clone(execs), 95u64)
+    s.p95_queue = percentile(clone(queues), 95u64)
+    list.push(mut steps, take s)
+    list.clear(mut execs)
+    list.clear(mut queues)
+}
+
+// ---------------------------------------------------------------- fleet (§6.1 `/`)
+pub fn fleet(tx: store.Tx, h: Tables, _caller: runner.Caller, take _arg: ()) -> Result[
+    runner.Answer[FleetView], Capacity] {
+    let made = build_fleet(tx, h) ?=> no_room
+    Ok(runner.Answer(value: take made, covers: runner.covers()))
+}
+
+fn build_fleet(tx: store.Tx, h: Tables) -> Result[FleetView, store.Error] {
+    let clock = now(tx, h)?
+    let mut running: List[Head] = list.new()
+    let mut person: List[Head] = list.new()
+    let mut heads = store.range(tx, h.run_heads, Unbounded, Unbounded)?
+    while let Some(((repo, run), head)) = store.next_in(tx, mut heads)? {
+        if terminal(head.state) {
+            continue
+        }
+        let waiting_on_person = match head.state {
+            NeedsApproval(_) => true,
+            _ => false,
+        }
+        let mut short: String = clone(head.sha)
+        string.truncate(mut short, 7u64)
+        let shown = Head(repo: clone(repo), run, ref_name: clone(head.ref_name), sha: take short,
+            state: run_label(head.state), tone: run_tone(head.state), waiting: clone(head.waiting),
+            updated_ms: head.updated_ms)
+        if waiting_on_person {
+            list.push(mut person, take shown)
+        } else {
+            list.push(mut running, take shown)
+        }
+    }
+    // Steps held or undecided wait on a person too.
+    let mut steps = store.range(tx, h.steps, Unbounded, Unbounded)?
+    while let Some(((run, _), s)) = store.next_in(tx, mut steps)? {
+        let why = match s.state {
+            Held(until) => {
+                let mut w = string.from(s.name)
+                string.push(mut w, " held for attach until ")
+                push_clock(mut w, until)
+                Some(take w)
+            },
+            Undecided(_) => {
+                let mut w = string.from(s.name)
+                string.push(mut w, " is undecided")
+                Some(take w)
+            },
+            _ => None,
+        }
+        if let Some(take w) = why {
+            if let Some(r) = store.fetch(tx, h.runs, run)? {
+                let mut short: String = clone(r.sha)
+                string.truncate(mut short, 7u64)
+                let repo: String = string.from("hirsel-lang/fank")
+                list.push(mut person, Head(repo: take repo, run, ref_name: clone(r.ref_name),
+                    sha: take short, state: run_label(r.state), tone: Wait, waiting: take w,
+                    updated_ms: clock))
+            }
+        }
+    }
+    let mut today: List[u64] = list.new()
+    let mut fortnight: List[u64] = list.new()
+    let mut pass_today = 0u64
+    let mut pass_14 = 0u64
+    let day_start = (clock / DAY_MS) * DAY_MS
+    let since = after(clock, 14u64 * DAY_MS)
+    let mut all = store.range(tx, h.runs, Unbounded, Unbounded)?
+    while let Some((_, r)) = store.next_in(tx, mut all)? {
+        let outcome = match r.state {
+            Done(o) => o,
+            _ => continue,
+        }
+        let ok = match outcome {
+            Success => true,
+            _ => false,
+        }
+        let took = after(r.ended_ms, r.created_ms)
+        if r.ended_ms >= day_start && r.ended_ms <= clock {
+            list.push(mut today, took)
+            if ok {
+                pass_today += 1u64
+            }
+        } else if r.ended_ms > since && r.ended_ms < day_start {
+            list.push(mut fortnight, took)
+            if ok {
+                pass_14 += 1u64
+            }
+        }
+    }
+    let runs_today = list.len(today)
+    let runs_14 = list.len(fortnight)
+    Ok(FleetView(now_ms: clock, gauges: gauges(tx, h, clock)?, hosts: hosts(tx, h, clock, DAY_MS)?,
+        running: take running, person: take person, p50_today: percentile(clone(today), 50u64),
+        p95_today: percentile(take today, 95u64), pass_today_bp: ratio_bp(pass_today, runs_today),
+        runs_today, p50_14d: percentile(clone(fortnight), 50u64), p95_14d: percentile(
+        take fortnight, 95u64), pass_14d_bp: ratio_bp(pass_14, runs_14), runs_14d: runs_14))
+}

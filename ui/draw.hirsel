@@ -1,0 +1,1527 @@
+// The live regions' markup (docs/SPEC.md §6.2–§6.4). Each `draw_*` turns one part of a query
+// answer (views.hirsel) into the element datastar@2 patches by id. Every figure is drawn from
+// the decoded view; nothing here reads the Store.
+const CLICK: html.Name = option.unwrap(html.name("click"))
+
+const DAYS_Q: html.Name = option.unwrap(html.name("days"))
+
+const FROM_Q: html.Name = option.unwrap(html.name("from"))
+
+const CURRENT: html.Name = option.unwrap(html.name("current"))
+
+// ---------------------------------------------------------------- shared pieces
+fn tone_word(t: Tone) -> String {
+    match t {
+        Idle => string.from("idle"),
+        Live => string.from("live"),
+        Good => string.from("good"),
+        Bad => string.from("bad"),
+        Wait => string.from("wait"),
+        Muted => string.from("muted"),
+    }
+}
+
+fn with_prefix(prefix: String, t: Tone) -> String {
+    let mut s = string.from(prefix)
+    string.push(mut s, tone_word(t))
+    take s
+}
+
+/// A state with its colour dot.
+fn dot(mut h: html.Writer, t: Tone, label: String) {
+    html.span_text(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, with_prefix("tone t-", t))
+    }, label)
+}
+
+/// `93.4%` from basis points.
+pub fn percent(bp: u64) -> String {
+    let mut s = string.new()
+    string.push_u64(mut s, bp / 100u64)
+    string.push(mut s, ".")
+    string.push_u64(mut s, (bp % 100u64) / 10u64)
+    string.push(mut s, "%")
+    take s
+}
+
+fn share_bp(part: u64, whole: u64) -> u64 {
+    if whole == 0u64 {
+        0u64
+    } else if part >= whole {
+        10000u64
+    } else {
+        part * 10000u64 / whole
+    }
+}
+
+fn number(n: u64) -> String {
+    let mut s = string.new()
+    string.push_u64(mut s, n)
+    take s
+}
+
+/// One figure of a `.facts` strip.
+fn fact(mut h: html.Writer, label: String, value: String, note: String) {
+    html.div(mut h, html.plain, scoped fn(mut d: html.Writer) {
+        html.dt_text(mut d, html.plain, label)
+        html.dd(mut d, html.plain, scoped fn(mut v: html.Writer) {
+            html.text(mut v, value)
+            if note != "" {
+                html.small_text(mut v, html.plain, note)
+            }
+        })
+    })
+}
+
+fn panel_head(mut h: html.Writer, kicker: String, aside: String) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "panel-head")
+    }, scoped fn(mut p: html.Writer) {
+        html.h2_text(mut p, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "kicker")
+        }, kicker)
+        if aside != "" {
+            html.span_text(mut p, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "aside")
+            }, aside)
+        }
+    })
+}
+
+/// `left:<bp/100>%;width:<bp/100>%` for a segment on a 0..10000 axis.
+fn span_style(mut c: html.Css, left_bp: u64, width_bp: u64) {
+    html.css(mut c, b"left:calc(")
+    html.css_u64(mut c, left_bp)
+    html.css(mut c, b"% / 100);width:calc(")
+    html.css_u64(mut c, width_bp)
+    html.css(mut c, b"% / 100)")
+}
+
+fn width_style(mut c: html.Css, bp: u64) {
+    html.css(mut c, b"width:calc(")
+    html.css_u64(mut c, bp)
+    html.css(mut c, b"% / 100)")
+}
+
+fn run_href(mut a: html.Attrs, run: u64) {
+    html.href_with(mut a, option.unwrap(html.url(string.from("/runs"))), scoped fn(
+        mut t: html.UrlTail) {
+        html.segment_u64(mut t, run)
+    })
+}
+
+fn step_href(mut a: html.Attrs, run: u64, step: u32) {
+    html.href_with(mut a, option.unwrap(html.url(string.from("/runs"))), scoped fn(
+        mut t: html.UrlTail) {
+        html.segment_u64(mut t, run)
+        html.segment(mut t, "steps")
+        html.segment_u64(mut t, int.widen(step))
+    })
+}
+
+/// A short calendar date, `Dec 1`, from epoch ms (UTC).
+pub fn push_date(mut s: String, ms: u64) {
+    // Howard Hinnant's civil_from_days, for days on or after 1970-01-01.
+    let z = ms / DAY_MS + 719468u64
+    let era = z / 146097u64
+    let doe = z - era * 146097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 {
+        mp + 3u64
+    } else {
+        mp - 9u64
+    }
+    string.push(mut s, month_name(m))
+    string.push(mut s, " ")
+    string.push_u64(mut s, d)
+}
+
+fn month_name(m: u64) -> String {
+    match m {
+        1u64 => string.from("Jan"),
+        2u64 => string.from("Feb"),
+        3u64 => string.from("Mar"),
+        4u64 => string.from("Apr"),
+        5u64 => string.from("May"),
+        6u64 => string.from("Jun"),
+        7u64 => string.from("Jul"),
+        8u64 => string.from("Aug"),
+        9u64 => string.from("Sep"),
+        10u64 => string.from("Oct"),
+        11u64 => string.from("Nov"),
+        _ => string.from("Dec"),
+    }
+}
+
+fn date(ms: u64) -> String {
+    let mut s = string.new()
+    push_date(mut s, ms)
+    take s
+}
+
+fn utc_clock(ms: u64) -> String {
+    let mut s = string.new()
+    push_clock(mut s, ms)
+    take s
+}
+
+// ---------------------------------------------------------------- run (§6.2)
+const NODE_W: u64 = 148u64
+
+const NODE_H: u64 = 58u64
+
+const COL_GAP: u64 = 40u64
+
+const ROW_GAP: u64 = 16u64
+
+fn wire(mut h: html.Writer, kind: String, cause: bool, x: u64, y: u64, w: u64, ht: u64) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        let mut c = string.from("wire ")
+        string.push(mut c, kind)
+        if cause {
+            string.push(mut c, " cause")
+        }
+        html.class(mut a, c)
+        html.style(mut a, scoped fn(mut s: html.Css) {
+            html.css(mut s, b"left:")
+            html.css_u64(mut s, x)
+            html.css(mut s, b"px;top:")
+            html.css_u64(mut s, y)
+            html.css(mut s, b"px;width:")
+            html.css_u64(mut s, w)
+            html.css(mut s, b"px;height:")
+            html.css_u64(mut s, ht)
+            html.css(mut s, b"px")
+        })
+    }, html.empty)
+}
+
+fn edge(mut h: html.Writer, v: RunView, e: Edge) {
+    let fi: u64 = int.widen(e.from)
+    let ti: u64 = int.widen(e.to)
+    if fi >= list.len(v.nodes) || ti >= list.len(v.nodes) {
+        return
+    }
+    let pitch = NODE_W + COL_GAP
+    let rp = NODE_H + ROW_GAP
+    let fc: u64 = int.widen(v.nodes[fi].col)
+    let fr: u64 = int.widen(v.nodes[fi].row)
+    let tc: u64 = int.widen(v.nodes[ti].col)
+    let tr: u64 = int.widen(v.nodes[ti].row)
+    let x1 = fc * pitch + NODE_W
+    let y1 = fr * rp + NODE_H / 2u64
+    let x2 = tc * pitch
+    let y2 = tr * rp + NODE_H / 2u64
+    if x2 <= x1 {
+        return
+    }
+    let xm = x2 - COL_GAP / 2u64
+    wire(mut h, "h", e.cause, x1, y1, xm - x1, 2u64)
+    let (top, tall) = if y1 < y2 {
+        (y1, y2 - y1 + 2u64)
+    } else {
+        (y2, y1 - y2 + 2u64)
+    }
+    if tall > 2u64 {
+        wire(mut h, "v", e.cause, xm, top, 2u64, tall)
+    }
+    wire(mut h, "h", e.cause, xm, y2, x2 - xm, 2u64)
+}
+
+fn dag(mut h: html.Writer, v: RunView) {
+    let pitch = NODE_W + COL_GAP
+    let rp = NODE_H + ROW_GAP
+    let cols: u64 = int.widen(v.cols)
+    let rows: u64 = int.widen(v.rows)
+    let width = if cols == 0u64 {
+        0u64
+    } else {
+        cols * pitch - COL_GAP
+    }
+    let height = if rows == 0u64 {
+        0u64
+    } else {
+        rows * rp - ROW_GAP
+    }
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "dag-scroll")
+    }, scoped fn(mut sc: html.Writer) {
+        html.div(mut sc, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "dag")
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"width:")
+                html.css_u64(mut s, width)
+                html.css(mut s, b"px;height:")
+                html.css_u64(mut s, height)
+                html.css(mut s, b"px")
+            })
+        }, scoped fn(mut d: html.Writer) {
+            // Ordinary edges first, then the edges that explain a skip, so red is on top.
+            for e in v.edges {
+                if !e.cause {
+                    edge(mut d, v, e)
+                }
+            }
+            for e in v.edges {
+                if e.cause {
+                    edge(mut d, v, e)
+                }
+            }
+            for n in v.nodes {
+                let col: u64 = int.widen(n.col)
+                let row: u64 = int.widen(n.row)
+                let left = col * pitch
+                let top = row * rp
+                html.a(mut d, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, with_prefix("node n-", n.tone))
+                    step_href(mut a, v.run, n.step)
+                    if n.note != "" {
+                        html.attr(mut a, Title, n.note)
+                    }
+                    html.style(mut a, scoped fn(mut s: html.Css) {
+                        html.css(mut s, b"left:")
+                        html.css_u64(mut s, left)
+                        html.css(mut s, b"px;top:")
+                        html.css_u64(mut s, top)
+                        html.css(mut s, b"px")
+                    })
+                }, scoped fn(mut c: html.Writer) {
+                    html.b_text(mut c, html.plain, n.name)
+                    if n.effectful {
+                        html.span_text(mut c, scoped fn(mut a: html.Attrs) {
+                            html.class(mut a, "fx")
+                        }, "effect")
+                    }
+                    dot(mut c, n.tone, n.label)
+                })
+            }
+        })
+    })
+    let mut waiting = 0u64
+    for n in v.nodes {
+        if n.note != "" {
+            waiting += 1u64
+        }
+    }
+    if waiting > 0u64 {
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "dag-note")
+        }, scoped fn(mut w: html.Writer) {
+            for n in v.nodes {
+                if n.note != "" {
+                    html.div(mut w, html.plain, scoped fn(mut line: html.Writer) {
+                        html.strong_text(mut line, html.plain, n.name)
+                        html.text(mut line, " waits: ")
+                        html.text(mut line, n.note)
+                    })
+                }
+            }
+        })
+    }
+}
+
+fn segment(mut h: html.Writer, class: String, from: u64, to: u64, span: u64) {
+    if to <= from || span == 0u64 {
+        return
+    }
+    let left = share_bp(from, span)
+    let width = share_bp(to - from, span)
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, class)
+        html.style(mut a, scoped fn(mut s: html.Css) {
+            span_style(mut s, left, width)
+        })
+    }, html.empty)
+}
+
+fn marker(mut h: html.Writer, class: String, at: u64, span: u64, title: String) {
+    let left = share_bp(at, span)
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, class)
+        html.attr(mut a, Title, title)
+        html.style(mut a, scoped fn(mut s: html.Css) {
+            html.css(mut s, b"left:calc(")
+            html.css_u64(mut s, left)
+            html.css(mut s, b"% / 100)")
+        })
+    }, html.empty)
+}
+
+fn waterfall(mut h: html.Writer, v: RunView) {
+    let span = if v.span_ms == 0u64 {
+        1u64
+    } else {
+        v.span_ms
+    }
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "wf")
+    }, scoped fn(mut g: html.Writer) {
+        html.div(mut g, html.plain, html.empty)
+        html.div(mut g, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "axis")
+        }, scoped fn(mut ax: html.Writer) {
+            for q in 0u64 .. 5u64 {
+                html.span_text(mut ax, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "tick")
+                    html.style(mut a, scoped fn(mut s: html.Css) {
+                        html.css(mut s, b"left:")
+                        html.css_u64(mut s, q * 25u64)
+                        html.css(mut s, b"%")
+                        if q == 4u64 {
+                            html.css(mut s, b";transform:translateX(-100%)")
+                        }
+                    })
+                }, duration(span * q / 4u64))
+            }
+        })
+        // The plan row: fetch, evaluation and any approval wait.
+        html.div_text(mut g, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "lbl")
+        }, "plan")
+        html.div(mut g, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "track")
+        }, scoped fn(mut t: html.Writer) {
+            segment(mut t, string.from("seg plan"), 0u64, if v.plan_ms == 0u64 && v.live {
+                span
+            } else {
+                v.plan_ms
+            }, span)
+        })
+        for b in v.bars {
+            html.div(mut g, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "lbl")
+                if b.note != "" {
+                    html.attr(mut a, Title, b.note)
+                }
+            }, scoped fn(mut l: html.Writer) {
+                html.text(mut l, b.name)
+                if b.attempt > 0u32 {
+                    html.small(mut l, html.plain, scoped fn(mut k: html.Writer) {
+                        html.text(mut k, " #")
+                        html.text_u64(mut k, int.widen(b.attempt))
+                    })
+                }
+            })
+            html.div(mut g, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "track")
+            }, scoped fn(mut t: html.Writer) {
+                if b.cached {
+                    marker(mut t, string.from("mark hit"), b.queue_from, span, string.from(
+                        "cache hit"))
+                    return
+                }
+                let queue_end = if b.boot_from != 0u64 {
+                    b.boot_from
+                } else if b.exec_from != 0u64 {
+                    b.exec_from
+                } else {
+                    span
+                }
+                segment(mut t, string.from("seg queue"), b.queue_from, queue_end, span)
+                if b.boot_from != 0u64 {
+                    let boot_end = if b.exec_from != 0u64 {
+                        b.exec_from
+                    } else {
+                        span
+                    }
+                    segment(mut t, string.from("seg boot"), b.boot_from, boot_end, span)
+                }
+                if b.exec_from != 0u64 {
+                    let exec_end = if b.exec_to != 0u64 {
+                        b.exec_to
+                    } else {
+                        span
+                    }
+                    segment(mut t, with_prefix("seg exec s-", b.tone), b.exec_from, exec_end, span)
+                }
+                if b.lost {
+                    marker(mut t, string.from("mark lost"), b.exec_to, span, string.from("VM lost"))
+                }
+            })
+        }
+    })
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "wf-legend")
+    }, scoped fn(mut l: html.Writer) {
+        legend(mut l, "seg plan", "plan")
+        legend(mut l, "seg queue", "queue")
+        legend(mut l, "seg boot", "boot")
+        legend(mut l, "seg exec", "exec")
+        html.span(mut l, html.plain, scoped fn(mut x: html.Writer) {
+            html.i(mut x, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "mark hit")
+                html.style(mut a, scoped fn(mut s: html.Css) {
+                    html.css(mut s, b"position:static;margin:0;width:11px;height:11px")
+                })
+            }, html.empty)
+            html.text(mut x, "cache hit")
+        })
+    })
+}
+
+fn legend(mut h: html.Writer, class: String, label: String) {
+    html.span(mut h, html.plain, scoped fn(mut x: html.Writer) {
+        html.i(mut x, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, class)
+        }, html.empty)
+        html.text(mut x, label)
+    })
+}
+
+fn authority(mut h: html.Writer, v: RunView) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "panel")
+    }, scoped fn(mut p: html.Writer) {
+        let mut aside = string.from(v.class)
+        string.push(mut aside, " trigger")
+        panel_head(mut p, "Authority diff", aside)
+        if list.len(v.grown) == 0u64 {
+            html.p_text(mut p, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "ok-note")
+            }, "No new authority: the head's plan grants nothing the base's does not.")
+        } else {
+            html.p(mut p, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "lede")
+            }, scoped fn(mut t: html.Writer) {
+                html.text_u64(mut t, list.len(v.grown))
+                html.text(mut t,
+                    " atoms the head's plan grants that the base's does not. A Maintainer approves them before any step runs.")
+            })
+            html.ul(mut p, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "atoms")
+            }, scoped fn(mut l: html.Writer) {
+                for atom in v.grown {
+                    html.li_text(mut l, html.plain, atom)
+                }
+            })
+        }
+    })
+}
+
+fn action(mut h: html.Writer, label: String, path: FrozenBytes, run: u64, allowed: bool,
+    primary: bool) {
+    html.button_text(mut h, scoped fn(mut a: html.Attrs) {
+        html.button_type(mut a, Button)
+        html.class(mut a, if primary {
+            string.from("btn primary")
+        } else {
+            string.from("btn")
+        })
+        if allowed {
+            html.on(mut a, CLICK, scoped fn(mut e: html.Expr) {
+                html.js(mut e, b"@post('")
+                html.js(mut e, path)
+                html.js(mut e, b"?run=")
+                html.js_u64(mut e, run)
+                html.js(mut e, b"', act())")
+            })
+        } else {
+            html.flag(mut a, Disabled, true)
+            html.attr(mut a, Title, "Sign in with Write permission to act on this run")
+        }
+    }, label)
+}
+
+/// The run page's live region value: header, actions, DAG, authority diff and waterfall.
+pub fn draw_run(part: datastar.Part, mut el: datastar.Element) {
+    let Value(raw) = part else {
+        return
+    }
+    if list.len(raw) == 0u64 {
+        return
+    }
+    let codec: std.codec.Codec[RunView] = std.codec.of()
+    let v = result.unwrap(std.codec.decode(codec, raw))
+    datastar.div(mut el, html.plain, scoped fn(mut h: html.Writer) {
+        if !v.found {
+            html.p_text(mut h, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "empty")
+            }, "There is no such run.")
+            return
+        }
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "page-head")
+        }, scoped fn(mut head: html.Writer) {
+            html.div(mut head, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "title")
+            }, scoped fn(mut t: html.Writer) {
+                html.div(mut t, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "kicker")
+                }, scoped fn(mut k: html.Writer) {
+                    html.text(mut k, "Run #")
+                    html.text_u64(mut k, v.run)
+                    html.text(mut k, " · hirsel-lang/fank")
+                })
+                html.h1(mut t, html.plain, scoped fn(mut t1: html.Writer) {
+                    html.text(mut t1, v.ref_name)
+                    html.span(mut t1, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "sub")
+                    }, scoped fn(mut s: html.Writer) {
+                        html.text(mut s, " @ ")
+                        let mut short: String = clone(v.sha)
+                        string.truncate(mut short, 7u64)
+                        html.text(mut s, short)
+                    })
+                })
+                html.p(mut t, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "lede")
+                }, scoped fn(mut l: html.Writer) {
+                    html.text(mut l, v.trigger)
+                    if let Some(pr) = v.pr {
+                        html.text(mut l, " #")
+                        html.text_u64(mut l, int.widen(pr))
+                    }
+                    html.text(mut l, " by ")
+                    html.text(mut l, v.author)
+                    html.text(mut l, " · ")
+                    html.text(mut l, v.class)
+                    html.text(mut l, " · created ")
+                    html.text(mut l, utc_clock(v.created_ms))
+                    html.text(mut l, " UTC")
+                })
+            })
+            html.div(mut head, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "actions")
+            }, scoped fn(mut b: html.Writer) {
+                action(mut b, string.from("Cancel run"), b"/runs/cancel", v.run, v.can_act &&
+                    v.live, false)
+                action(mut b, string.from("Rerun all"), b"/runs/rerun", v.run, v.can_act, true)
+                html.span(mut b, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "status-line")
+                    html.ds(mut a, Text, scoped fn(mut e: html.Expr) {
+                        html.js(mut e, b"$_status")
+                    })
+                }, html.empty)
+            })
+        })
+        html.dl(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "facts")
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"margin-bottom:18px")
+            })
+        }, scoped fn(mut f: html.Writer) {
+            html.div(mut f, html.plain, scoped fn(mut d: html.Writer) {
+                html.dt_text(mut d, html.plain, "State")
+                html.dd(mut d, html.plain, scoped fn(mut x: html.Writer) {
+                    dot(mut x, v.tone, v.state)
+                })
+            })
+            fact(mut f, string.from("Elapsed"), duration(v.span_ms), if v.live {
+                string.from("live")
+            } else {
+                string.new()
+            })
+            fact(mut f, string.from("Plan"), duration(v.plan_ms), string.new())
+            let mut steps = string.new()
+            string.push_u64(mut steps, int.widen(v.steps_done))
+            string.push(mut steps, " / ")
+            string.push_u64(mut steps, int.widen(v.steps_total))
+            fact(mut f, string.from("Steps done"), steps, string.new())
+            fact(mut f, string.from("Grown atoms"), number(list.len(v.grown)), if list.len(
+                v.grown) == 0u64 {
+                string.new()
+            } else {
+                string.from("needs approval")
+            })
+        })
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "panel")
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"margin-bottom:18px")
+            })
+        }, scoped fn(mut p: html.Writer) {
+            panel_head(mut p, "Pipeline", "laid out from needs")
+            dag(mut p, v)
+        })
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "grid g2")
+        }, scoped fn(mut g: html.Writer) {
+            html.div(mut g, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "panel")
+            }, scoped fn(mut p: html.Writer) {
+                panel_head(mut p, "Where the time went", "per attempt, from created")
+                waterfall(mut p, v)
+            })
+            authority(mut g, v)
+        })
+    })
+}
+
+// ---------------------------------------------------------------- gauges and hosts (§6.3)
+fn gauges_panel(mut h: html.Writer, windows: List[Gauge]) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "panel")
+    }, scoped fn(mut p: html.Writer) {
+        panel_head(mut p, "Boat quota", "the four windows of §3.6")
+        html.div(mut p, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "gauges")
+        }, scoped fn(mut g: html.Writer) {
+            for q in windows {
+                gauge(mut g, q)
+            }
+        })
+    })
+}
+
+fn gauge(mut h: html.Writer, q: Gauge) {
+    let open = if q.limit > q.reserve {
+        q.limit - q.reserve
+    } else {
+        q.limit
+    }
+    let level = if q.used >= q.limit {
+        string.from("gauge full")
+    } else if q.used >= open || q.used * 10u64 >= q.limit * 8u64 {
+        string.from("gauge high")
+    } else {
+        string.from("gauge")
+    }
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, level)
+    }, scoped fn(mut g: html.Writer) {
+        html.div_text(mut g, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "kicker")
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"color:var(--mute)")
+            })
+        }, q.window)
+        html.div(mut g, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "gauge-fig")
+        }, scoped fn(mut f: html.Writer) {
+            html.text_u64(mut f, q.used)
+            html.small(mut f, html.plain, scoped fn(mut t: html.Writer) {
+                html.text(mut t, "/ ")
+                html.text_u64(mut t, q.limit)
+            })
+        })
+        html.div(mut g, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "meter")
+            html.role(mut a, option.unwrap(html.name("meter")))
+            let mut label = string.from(q.window)
+            string.push(mut label, " window")
+            html.aria(mut a, option.unwrap(html.name("label")), label)
+        }, scoped fn(mut m: html.Writer) {
+            html.i(mut m, scoped fn(mut a: html.Attrs) {
+                html.style(mut a, scoped fn(mut s: html.Css) {
+                    width_style(mut s, share_bp(q.used, q.limit))
+                })
+            }, html.empty)
+            if q.reserve > 0u64 {
+                html.span(mut m, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "reserve")
+                    html.attr(mut a, Title, "Trusted reserve")
+                    html.style(mut a, scoped fn(mut s: html.Css) {
+                        width_style(mut s, share_bp(q.reserve, q.limit))
+                    })
+                }, html.empty)
+            }
+        })
+        html.div(mut g, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "foot")
+        }, scoped fn(mut t: html.Writer) {
+            if q.reserve > 0u64 {
+                html.text_u64(mut t, q.reserve)
+                html.text(mut t, " held for Trusted; others stop at ")
+                html.text_u64(mut t, open)
+            } else if q.used >= q.limit {
+                html.text(mut t, "full: new slots wait")
+            } else {
+                html.text_u64(mut t, q.limit - q.used)
+                html.text(mut t, " left")
+            }
+        })
+    })
+}
+
+fn hosts_panel(mut h: html.Writer, machines: List[HostUse]) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "panel")
+    }, scoped fn(mut p: html.Writer) {
+        panel_head(mut p, "Enrolled hosts", "utilisation over 24 h")
+        html.table(mut p, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "data")
+        }, scoped fn(mut t: html.Writer) {
+            html.tr(mut t, html.plain, scoped fn(mut r: html.Writer) {
+                html.th_text(mut r, html.plain, "Host")
+                html.th_text(mut r, html.plain, "State")
+                html.th_text(mut r, num_class, "Slots")
+                html.th_text(mut r, num_class, "vCPU")
+                html.th_text(mut r, num_class, "RAM GiB")
+                html.th_text(mut r, html.plain, "24 h")
+            })
+            for u in machines {
+                html.tr(mut t, html.plain, scoped fn(mut r: html.Writer) {
+                    html.td(mut r, html.plain, scoped fn(mut c: html.Writer) {
+                        html.code_text(mut c, html.plain, u.name)
+                    })
+                    html.td(mut r, html.plain, scoped fn(mut c: html.Writer) {
+                        let state_tone = if u.state == "active" {
+                            Live
+                        } else if u.state == "draining" {
+                            Wait
+                        } else {
+                            Muted
+                        }
+                        dot(mut c, state_tone, u.state)
+                    })
+                    html.td_text(mut r, num_class, number(u.slots))
+                    html.td(mut r, num_class, scoped fn(mut c: html.Writer) {
+                        html.text_u64(mut c, u.used_vcpus)
+                        html.text(mut c, " / ")
+                        html.text_u64(mut c, u.vcpus)
+                    })
+                    html.td(mut r, num_class, scoped fn(mut c: html.Writer) {
+                        html.text_u64(mut c, u.used_mib / 1024u64)
+                        html.text(mut c, " / ")
+                        html.text_u64(mut c, u.mem_mib / 1024u64)
+                    })
+                    html.td(mut r, html.plain, scoped fn(mut c: html.Writer) {
+                        meter_cell(mut c, string.from("bar moss"), u.day_bp, percent(u.day_bp))
+                    })
+                })
+            }
+        })
+    })
+}
+
+fn num_class(mut a: html.Attrs) {
+    html.class(mut a, "n")
+}
+
+/// A thin bar with its figure beside it.
+fn meter_cell(mut h: html.Writer, class: String, bp: u64, figure: String) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.style(mut a, scoped fn(mut s: html.Css) {
+            html.css(mut s, b"display:flex;align-items:center;gap:10px")
+        })
+    }, scoped fn(mut row: html.Writer) {
+        html.div(mut row, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, class)
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"flex:1")
+            })
+        }, scoped fn(mut b: html.Writer) {
+            html.i(mut b, scoped fn(mut a: html.Attrs) {
+                html.style(mut a, scoped fn(mut s: html.Css) {
+                    width_style(mut s, bp)
+                })
+            }, html.empty)
+        })
+        html.span_text(mut row, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "mono")
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"min-width:52px;text-align:right;color:var(--ink)")
+            })
+        }, figure)
+    })
+}
+
+// ---------------------------------------------------------------- repository stats (§6.3)
+fn window_link(mut h: html.Writer, days: u64, current: u64, label: String) {
+    html.a_text(mut h, scoped fn(mut a: html.Attrs) {
+        html.href_with(mut a, option.unwrap(html.url(string.from("/stats"))), scoped fn(
+            mut t: html.UrlTail) {
+            html.query_u64(mut t, DAYS_Q, days)
+        })
+        if days == current {
+            html.aria(mut a, CURRENT, "page")
+        }
+    }, label)
+}
+
+fn daily_chart(mut h: html.Writer, v: StatsView) {
+    let mut most = 1u64
+    for d in v.daily {
+        if d.pass + d.fail > most {
+            most = d.pass + d.fail
+        }
+    }
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "days")
+    }, scoped fn(mut c: html.Writer) {
+        for d in v.daily {
+            html.div(mut c, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "day")
+                let mut title = date(d.start_ms)
+                string.push(mut title, ": ")
+                string.push_u64(mut title, d.pass)
+                string.push(mut title, " passed, ")
+                string.push_u64(mut title, d.fail)
+                string.push(mut title, " failed")
+                html.attr(mut a, Title, title)
+            }, scoped fn(mut col: html.Writer) {
+                bar_part(mut col, string.from("p"), share_bp(d.pass, most))
+                bar_part(mut col, string.from("f"), share_bp(d.fail, most))
+            })
+        }
+    })
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "days-axis")
+    }, scoped fn(mut x: html.Writer) {
+        let n = list.len(v.daily)
+        if n > 0u64 {
+            html.span_text(mut x, html.plain, date(v.daily[0].start_ms))
+            html.span_text(mut x, html.plain, date(v.daily[n - 1u64].start_ms))
+        }
+    })
+}
+
+fn bar_part(mut h: html.Writer, class: String, bp: u64) {
+    if bp == 0u64 {
+        return
+    }
+    html.i(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, class)
+        html.style(mut a, scoped fn(mut s: html.Css) {
+            html.css(mut s, b"height:calc(")
+            html.css_u64(mut s, bp)
+            html.css(mut s, b"% / 100)")
+        })
+    }, html.empty)
+}
+
+fn hotspots(mut h: html.Writer, v: StatsView, by_failure: bool) {
+    let order: List[u32] = if by_failure {
+        clone(v.by_fail)
+    } else {
+        clone(v.by_time)
+    }
+    let mut top = 0u64
+    for i in order {
+        let s = v.steps[int.widen(i)]
+        if s.total_exec > top {
+            top = s.total_exec
+        }
+    }
+    html.table(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "data")
+    }, scoped fn(mut t: html.Writer) {
+        let mut shown = 0u64
+        for i in order {
+            if shown == 6u64 {
+                break
+            }
+            shown += 1u64
+            let k: u64 = int.widen(i)
+            let s = v.steps[k]
+            html.tr(mut t, html.plain, scoped fn(mut r: html.Writer) {
+                html.td(mut r, scoped fn(mut a: html.Attrs) {
+                    html.style(mut a, scoped fn(mut c: html.Css) {
+                        html.css(mut c, b"width:30%")
+                    })
+                }, scoped fn(mut c: html.Writer) {
+                    html.code_text(mut c, html.plain, s.name)
+                })
+                html.td(mut r, html.plain, scoped fn(mut c: html.Writer) {
+                    if by_failure {
+                        let bp = share_bp(s.fail, s.runs)
+                        let mut fig = percent(bp)
+                        meter_cell(mut c, string.from("bar red"), bp, take fig)
+                    } else {
+                        meter_cell(mut c, string.from("bar"), share_bp(s.total_exec, top), duration(
+                            s.total_exec))
+                    }
+                })
+            })
+        }
+        if shown == 0u64 {
+            html.tr(mut t, html.plain, scoped fn(mut r: html.Writer) {
+                html.td_text(mut r, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "wrap")
+                }, "No failures in this window.")
+            })
+        }
+    })
+}
+
+fn step_table(mut h: html.Writer, v: StatsView) {
+    html.table(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "data")
+    }, scoped fn(mut t: html.Writer) {
+        html.tr(mut t, html.plain, scoped fn(mut r: html.Writer) {
+            html.th_text(mut r, html.plain, "Step")
+            html.th_text(mut r, num_class, "Runs")
+            html.th_text(mut r, html.plain, "Pass rate")
+            html.th_text(mut r, num_class, "Failed")
+            html.th_text(mut r, num_class, "Flaky")
+            html.th_text(mut r, num_class, "Cached")
+            html.th_text(mut r, num_class, "p50")
+            html.th_text(mut r, num_class, "p95")
+            html.th_text(mut r, num_class, "Queue p95")
+        })
+        for s in v.steps {
+            html.tr(mut t, html.plain, scoped fn(mut r: html.Writer) {
+                html.td(mut r, html.plain, scoped fn(mut c: html.Writer) {
+                    html.code_text(mut c, html.plain, s.name)
+                })
+                html.td_text(mut r, num_class, number(s.runs))
+                html.td(mut r, scoped fn(mut a: html.Attrs) {
+                    html.style(mut a, scoped fn(mut c: html.Css) {
+                        html.css(mut c, b"width:22%")
+                    })
+                }, scoped fn(mut c: html.Writer) {
+                    let decided = s.pass + s.fail
+                    let bp = share_bp(s.pass, decided)
+                    meter_cell(mut c, if bp < 9000u64 {
+                        string.from("bar umber")
+                    } else {
+                        string.from("bar moss")
+                    }, bp, percent(bp))
+                })
+                html.td_text(mut r, num_class, number(s.fail))
+                html.td_text(mut r, num_class, number(s.flaky))
+                html.td_text(mut r, num_class, number(s.cached))
+                html.td_text(mut r, num_class, duration(s.p50_exec))
+                html.td_text(mut r, num_class, duration(s.p95_exec))
+                html.td_text(mut r, num_class, duration(s.p95_queue))
+            })
+        }
+    })
+}
+
+/// The repository stats page's region value.
+pub fn draw_stats(part: datastar.Part, mut el: datastar.Element) {
+    let Value(raw) = part else {
+        return
+    }
+    if list.len(raw) == 0u64 {
+        return
+    }
+    let codec: std.codec.Codec[StatsView] = std.codec.of()
+    let v = result.unwrap(std.codec.decode(codec, raw))
+    datastar.div(mut el, html.plain, scoped fn(mut h: html.Writer) {
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "page-head")
+        }, scoped fn(mut head: html.Writer) {
+            html.div(mut head, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "title")
+            }, scoped fn(mut t: html.Writer) {
+                html.div_text(mut t, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "kicker")
+                }, "Stats · hirsel-lang/fank")
+                html.h1_text(mut t, html.plain, "Is it getting slower or flakier?")
+                html.p(mut t, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "lede")
+                }, scoped fn(mut l: html.Writer) {
+                    html.text(mut l, "Exact figures from every terminal attempt over the last ")
+                    html.text_u64(mut l, v.days)
+                    html.text(mut l, if v.days == 1u64 {
+                        " day"
+                    } else {
+                        " days"
+                    })
+                    html.text(mut l, ", up to ")
+                    html.text(mut l, utc_clock(v.now_ms))
+                    html.text(mut l, " UTC.")
+                })
+            })
+            html.nav(mut head, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "windows")
+                html.aria(mut a, option.unwrap(html.name("label")), "Window")
+            }, scoped fn(mut w: html.Writer) {
+                window_link(mut w, 1u64, v.days, string.from("24 h"))
+                window_link(mut w, 7u64, v.days, string.from("7 days"))
+                window_link(mut w, 30u64, v.days, string.from("30 days"))
+            })
+        })
+        html.dl(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "facts")
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"margin-bottom:18px")
+            })
+        }, scoped fn(mut f: html.Writer) {
+            fact(mut f, string.from("Runs"), number(v.runs), string.new())
+            let mut failed = number(v.failed)
+            string.push(mut failed, " failed")
+            fact(mut f, string.from("Pass rate"), percent(share_bp(v.passed, v.passed + v.failed)),
+                take failed)
+            fact(mut f, string.from("p50 run"), duration(v.p50_run), string.new())
+            fact(mut f, string.from("p95 run"), duration(v.p95_run), string.new())
+            fact(mut f, string.from("Queue p95"), duration(v.p95_queue), string.new())
+            fact(mut f, string.from("Cache hits"), percent(v.cache_bp), string.new())
+            fact(mut f, string.from("Flake rate"), percent(v.flake_bp), string.from("of red"))
+        })
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "grid g2")
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"margin-bottom:18px")
+            })
+        }, scoped fn(mut g: html.Writer) {
+            html.div(mut g, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "panel")
+            }, scoped fn(mut p: html.Writer) {
+                panel_head(mut p, "Runs per day", "passed and failed")
+                daily_chart(mut p, v)
+            })
+            html.div(mut g, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "panel")
+            }, scoped fn(mut p: html.Writer) {
+                panel_head(mut p, "Hotspots", "by total exec time")
+                hotspots(mut p, v, false)
+            })
+        })
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "grid g2")
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"margin-bottom:18px")
+            })
+        }, scoped fn(mut g: html.Writer) {
+            html.div(mut g, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "panel")
+            }, scoped fn(mut p: html.Writer) {
+                panel_head(mut p, "Per step", "exec time; queue is wait for a slot")
+                step_table(mut p, v)
+            })
+            html.div(mut g, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "panel")
+            }, scoped fn(mut p: html.Writer) {
+                panel_head(mut p, "Failure share", "failed attempts / runs")
+                hotspots(mut p, v, true)
+            })
+        })
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "grid g2")
+        }, scoped fn(mut g: html.Writer) {
+            hosts_panel(mut g, v.hosts)
+            gauges_panel(mut g, v.gauges)
+        })
+    })
+}
+
+// ---------------------------------------------------------------- fleet (§6.1 `/`)
+fn heads_table(mut h: html.Writer, heads: List[Head], empty: String) {
+    if list.len(heads) == 0u64 {
+        html.p_text(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "empty")
+        }, empty)
+        return
+    }
+    html.table(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "data")
+    }, scoped fn(mut t: html.Writer) {
+        html.tr(mut t, html.plain, scoped fn(mut r: html.Writer) {
+            html.th_text(mut r, html.plain, "Run")
+            html.th_text(mut r, html.plain, "Ref")
+            html.th_text(mut r, html.plain, "State")
+            html.th_text(mut r, html.plain, "Why")
+        })
+        for x in heads {
+            html.tr(mut t, html.plain, scoped fn(mut r: html.Writer) {
+                html.td(mut r, html.plain, scoped fn(mut c: html.Writer) {
+                    if x.repo == "hirsel-lang/fank" {
+                        html.a(mut c, scoped fn(mut a: html.Attrs) {
+                            run_href(mut a, x.run)
+                        }, scoped fn(mut l: html.Writer) {
+                            html.text(mut l, "#")
+                            html.text_u64(mut l, x.run)
+                        })
+                    } else {
+                        html.text(mut c, "#")
+                        html.text_u64(mut c, x.run)
+                    }
+                    html.div_text(mut c, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "mono")
+                        html.style(mut a, scoped fn(mut s: html.Css) {
+                            html.css(mut s, b"color:var(--mute);font-size:11.5px")
+                        })
+                    }, x.repo)
+                })
+                html.td(mut r, html.plain, scoped fn(mut c: html.Writer) {
+                    html.text(mut c, x.ref_name)
+                    html.text(mut c, " ")
+                    html.code_text(mut c, scoped fn(mut a: html.Attrs) {
+                        html.style(mut a, scoped fn(mut s: html.Css) {
+                            html.css(mut s, b"color:var(--mute)")
+                        })
+                    }, x.sha)
+                })
+                html.td(mut r, html.plain, scoped fn(mut c: html.Writer) {
+                    dot(mut c, x.tone, x.state)
+                })
+                html.td_text(mut r, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "wrap why")
+                }, x.waiting)
+            })
+        }
+    })
+}
+
+/// The fleet page's region value.
+pub fn draw_fleet(part: datastar.Part, mut el: datastar.Element) {
+    let Value(raw) = part else {
+        return
+    }
+    if list.len(raw) == 0u64 {
+        return
+    }
+    let codec: std.codec.Codec[FleetView] = std.codec.of()
+    let v = result.unwrap(std.codec.decode(codec, raw))
+    datastar.div(mut el, html.plain, scoped fn(mut h: html.Writer) {
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "page-head")
+        }, scoped fn(mut head: html.Writer) {
+            html.div(mut head, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "title")
+            }, scoped fn(mut t: html.Writer) {
+                html.div_text(mut t, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "kicker")
+                }, "Fleet")
+                html.h1_text(mut t, html.plain, "What is running, and why it waits")
+                html.p(mut t, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "lede")
+                }, scoped fn(mut l: html.Writer) {
+                    html.text_u64(mut l, list.len(v.running))
+                    html.text(mut l, " running or queued, ")
+                    html.text_u64(mut l, list.len(v.person))
+                    html.text(mut l, " waiting on a person · ")
+                    html.text(mut l, utc_clock(v.now_ms))
+                    html.text(mut l, " UTC")
+                })
+            })
+        })
+        html.dl(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "facts")
+            html.style(mut a, scoped fn(mut s: html.Css) {
+                html.css(mut s, b"margin-bottom:18px")
+            })
+        }, scoped fn(mut f: html.Writer) {
+            let mut runs = string.from("14 d: ")
+            string.push_u64(mut runs, v.runs_14d)
+            fact(mut f, string.from("Runs today"), number(v.runs_today), take runs)
+            let mut pass = string.from("14 d: ")
+            string.push(mut pass, percent(v.pass_14d_bp))
+            fact(mut f, string.from("Pass rate today"), percent(v.pass_today_bp), take pass)
+            let mut p50 = string.from("14 d: ")
+            string.push(mut p50, duration(v.p50_14d))
+            fact(mut f, string.from("p50 today"), duration(v.p50_today), take p50)
+            let mut p95 = string.from("14 d: ")
+            string.push(mut p95, duration(v.p95_14d))
+            fact(mut f, string.from("p95 today"), duration(v.p95_today), take p95)
+        })
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "stack")
+        }, scoped fn(mut st: html.Writer) {
+            gauges_panel(mut st, v.gauges)
+            html.div(mut st, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "grid g2")
+            }, scoped fn(mut g: html.Writer) {
+                html.div(mut g, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "panel")
+                }, scoped fn(mut p: html.Writer) {
+                    panel_head(mut p, "Running and queued", "across repositories")
+                    heads_table(mut p, v.running, string.from("Nothing is running."))
+                })
+                html.div(mut g, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "panel")
+                }, scoped fn(mut p: html.Writer) {
+                    panel_head(mut p, "Waiting on a person", "approve, resolve or attach")
+                    heads_table(mut p, v.person, string.from("Nobody is needed."))
+                })
+            })
+            hosts_panel(mut st, v.hosts)
+        })
+    })
+}
+
+// ---------------------------------------------------------------- runs list (§6.4)
+/// The runs list: the value is the count, each row one run (newest first by CSS order).
+pub fn draw_runs(part: datastar.Part, mut el: datastar.Element) {
+    match part {
+        Value(raw) => {
+            if list.len(raw) == 0u64 {
+                return
+            }
+            let codec: std.codec.Codec[RunsHead] = std.codec.of()
+            let v = result.unwrap(std.codec.decode(codec, raw))
+            datastar.div(mut el, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "panel-head")
+            }, scoped fn(mut h: html.Writer) {
+                html.h2_text(mut h, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "kicker")
+                }, "Newest runs")
+                html.span(mut h, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "aside")
+                }, scoped fn(mut t: html.Writer) {
+                    html.text_u64(mut t, v.total)
+                    html.text(mut t, " in all")
+                })
+            })
+        },
+        Row(key, value, ..) => {
+            let run = result.unwrap(std.codec.decode_key(std.codec.key_u64(), key))
+            let codec: std.codec.Codec[RunRow] = std.codec.of()
+            let r = result.unwrap(std.codec.decode(codec, value))
+            datastar.div(mut el, html.plain, scoped fn(mut h: html.Writer) {
+                html.a(mut h, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "run-row")
+                    run_href(mut a, run)
+                }, scoped fn(mut row: html.Writer) {
+                    html.span(mut row, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "id")
+                    }, scoped fn(mut t: html.Writer) {
+                        html.text(mut t, "#")
+                        html.text_u64(mut t, run)
+                    })
+                    html.span(mut row, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "what")
+                    }, scoped fn(mut t: html.Writer) {
+                        html.strong_text(mut t, html.plain, r.ref_name)
+                        html.text(mut t, " ")
+                        let mut short: String = clone(r.sha)
+                        string.truncate(mut short, 7u64)
+                        html.code_text(mut t, html.plain, short)
+                        html.text(mut t, " · ")
+                        html.text(mut t, r.trigger)
+                        html.text(mut t, " by ")
+                        html.text(mut t, r.author)
+                    })
+                    dot(mut row, run_tone(r.state), run_label(r.state))
+                    html.span_text(mut row, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "dur")
+                    }, if r.ended_ms == 0u64 {
+                        string.from("–")
+                    } else {
+                        duration(r.ended_ms - r.created_ms)
+                    })
+                })
+            })
+        },
+    }
+}
+
+// ---------------------------------------------------------------- log tail (§5.1, §6.4)
+fn sgr_class(bold: bool, faint: bool, italic: bool, under: bool, fg: u8, bg: u8) -> String {
+    let mut c = string.new()
+    if bold {
+        string.push(mut c, "sgr-b ")
+    }
+    if faint {
+        string.push(mut c, "sgr-d ")
+    }
+    if italic {
+        string.push(mut c, "sgr-i ")
+    }
+    if under {
+        string.push(mut c, "sgr-u ")
+    }
+    if fg != 255u8 {
+        string.push(mut c, "fg-")
+        string.push_u64(mut c, int.widen(fg))
+        string.push(mut c, " ")
+    }
+    if bg != 255u8 {
+        string.push(mut c, "bg-")
+        string.push_u64(mut c, int.widen(bg))
+        string.push(mut c, " ")
+    }
+    take c
+}
+
+fn flush_run(mut h: html.Writer, mut run: Bytes, class: String) {
+    if list.len(run) == 0u64 {
+        return
+    }
+    let raw = replace(mut run, list.new())
+    let text = match string.from_utf8(take raw) {
+        Ok(take t) => take t,
+        Error(take b) => {
+            // Invalid UTF-8 is shown byte by byte as U+FFFD.
+            let mut t = string.new()
+            for _ in b {
+                string.push(mut t, "\u{fffd}")
+            }
+            take t
+        },
+    }
+    if class == "" {
+        html.text(mut h, text)
+    } else {
+        html.span_text(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, class)
+        }, text)
+    }
+}
+
+/// Renders one log chunk, turning SGR escapes (`ESC [ … m`) into classed spans on the server.
+/// Each chunk starts from the default style, so a chunk renders the same alone or in a page.
+/// Other control sequences are dropped.
+pub fn sgr_spans(mut h: html.Writer, data: Bytes) {
+    let mut bold = false
+    let mut faint = false
+    let mut italic = false
+    let mut under = false
+    let mut fg = 255u8
+    let mut bg = 255u8
+    let mut run: Bytes = list.new()
+    let n = list.len(data)
+    let mut i = 0u64
+    while i < n {
+        let c = data[i]
+        if c == 27u8 {
+            flush_run(mut h, mut run, sgr_class(bold, faint, italic, under, fg, bg))
+            if i + 1u64 < n && data[i + 1u64] == b'[' {
+                let mut j = i + 2u64
+                while j < n && !(data[j] >= 64u8 && data[j] <= 126u8) {
+                    j += 1u64
+                }
+                if j < n && data[j] == b'm' {
+                    // Parameters are `;`-separated decimals; an empty one is 0.
+                    let mut p = 0u64
+                    let mut k = i + 2u64
+                    let mut extended = 0u8
+                    while k <= j {
+                        if k == j || data[k] == b';' {
+                            if extended == 1u8 {
+                                // `38;5;n`, `48;5;n`, `38;2;r;g;b`: skip, keep the default.
+                                extended = if p == 5u64 {
+                                    3u8
+                                } else {
+                                    4u8
+                                }
+                            } else if extended >= 2u8 {
+                                extended = if extended == 2u8 || extended == 3u8 {
+                                    0u8
+                                } else {
+                                    extended - 1u8
+                                }
+                            } else if p == 0u64 {
+                                bold = false
+                                faint = false
+                                italic = false
+                                under = false
+                                fg = 255u8
+                                bg = 255u8
+                            } else if p == 1u64 {
+                                bold = true
+                            } else if p == 2u64 {
+                                faint = true
+                            } else if p == 3u64 {
+                                italic = true
+                            } else if p == 4u64 {
+                                under = true
+                            } else if p == 22u64 {
+                                bold = false
+                                faint = false
+                            } else if p == 23u64 {
+                                italic = false
+                            } else if p == 24u64 {
+                                under = false
+                            } else if p >= 30u64 && p <= 37u64 {
+                                fg = int.narrow(p - 30u64)
+                            } else if p >= 90u64 && p <= 97u64 {
+                                fg = int.narrow(p - 90u64)
+                            } else if p == 39u64 {
+                                fg = 255u8
+                            } else if p >= 40u64 && p <= 47u64 {
+                                bg = int.narrow(p - 40u64)
+                            } else if p == 49u64 {
+                                bg = 255u8
+                            } else if p == 38u64 || p == 48u64 {
+                                extended = 1u8
+                            }
+                            p = 0u64
+                        } else if int.is_ascii_digit(data[k]) && p < 1000u64 {
+                            let digit: u64 = int.widen(data[k] - b'0')
+                            p = p * 10u64 + digit
+                        }
+                        k += 1u64
+                    }
+                }
+                i = j + 1u64
+            } else {
+                i += 2u64
+            }
+            continue
+        }
+        if c == b'\r' {
+            i += 1u64
+            continue
+        }
+        list.push(mut run, c)
+        i += 1u64
+    }
+    flush_run(mut h, mut run, sgr_class(bold, faint, italic, under, fg, bg))
+}
+
+fn full_href(mut a: html.Attrs, v: LogHead, from: u64) {
+    html.href_with(mut a, option.unwrap(html.url(string.from("/runs"))), scoped fn(
+        mut t: html.UrlTail) {
+        html.segment_u64(mut t, v.run)
+        html.segment(mut t, "steps")
+        html.segment_u64(mut t, int.widen(v.step))
+        html.segment(mut t, "a")
+        html.segment_u64(mut t, int.widen(v.attempt))
+        html.segment(mut t, "log")
+        html.query_u64(mut t, FROM_Q, from)
+    })
+}
+
+/// The log region: the value is the head (step, attempt, byte range, cache), each row one
+/// chunk at its byte offset.
+pub fn draw_log(part: datastar.Part, mut el: datastar.Element) {
+    match part {
+        Value(raw) => {
+            if list.len(raw) == 0u64 {
+                return
+            }
+            let codec: std.codec.Codec[LogHead] = std.codec.of()
+            let v = result.unwrap(std.codec.decode(codec, raw))
+            datastar.div(mut el, html.plain, scoped fn(mut h: html.Writer) {
+                html.div(mut h, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "log-head")
+                }, scoped fn(mut l: html.Writer) {
+                    html.span(mut l, html.plain, scoped fn(mut t: html.Writer) {
+                        html.b_text(mut t, html.plain, v.name)
+                        html.text(mut t, " · attempt ")
+                        html.text_u64(mut t, int.widen(v.attempt))
+                    })
+                    html.span(mut l, html.plain, scoped fn(mut t: html.Writer) {
+                        html.text(mut t, "bytes ")
+                        html.text_u64(mut t, v.start)
+                        html.text(mut t, "–")
+                        html.text_u64(mut t, v.end)
+                    })
+                    if v.live {
+                        dot(mut l, Live, string.from("streaming"))
+                    }
+                    html.span(mut l, html.plain, scoped fn(mut t: html.Writer) {
+                        if v.cache_hit {
+                            html.text(mut t, "cache hit")
+                        } else {
+                            html.text(mut t, "cache miss")
+                        }
+                        if let Some(k) = v.cache_key {
+                            html.text(mut t, " · key ")
+                            html.code_text(mut t, html.plain, k)
+                        }
+                    })
+                })
+                if v.clipped {
+                    html.div(mut h, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "clip")
+                    }, scoped fn(mut c: html.Writer) {
+                        html.text(mut c, "Showing the last 2,000 lines, from byte ")
+                        html.text_u64(mut c, v.start)
+                        html.text(mut c, ". ")
+                        html.a_text(mut c, scoped fn(mut a: html.Attrs) {
+                            full_href(mut a, v, 0u64)
+                        }, "Open the full log")
+                    })
+                }
+            })
+        },
+        Row(key, value, ..) => {
+            let codec: std.codec.Codec[LogChunk] = std.codec.of()
+            let chunk = result.unwrap(std.codec.decode(codec, value))
+            let _ = key
+            datastar.div(mut el, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "chunk")
+            }, scoped fn(mut h: html.Writer) {
+                sgr_spans(mut h, chunk.data)
+            })
+        },
+    }
+}
