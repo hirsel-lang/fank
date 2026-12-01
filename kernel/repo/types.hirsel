@@ -108,9 +108,12 @@ pub type SkipCause: codec + send = Dep(u32) | TaintedUpstream | RunEnded
 pub type StepState: codec + send = Blocked(u32) | Ready | Active(u32) | Done(iface.Exit) |
     Cached(u64, u32) | Skipped(SkipCause) | Undecided(u32) | Held(u64) | Failed(String)
 
+/// `first` is the attempt that admission or a person started; every attempt after it up to
+/// `attempt` is an automatic retry of a lost one (§3.4 rule 6).
 pub type StepRow: codec + send {
     pack: u32,
     attempt: u32,
+    first: u32,
     state: StepState,
     cache_key: Option[plan.Digest]
 }

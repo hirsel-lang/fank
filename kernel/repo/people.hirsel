@@ -126,6 +126,7 @@ pub fn resolve(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u6
                 return Error(Denied("the old VM is not confirmed destroyed"))
             }
             s.attempt = s.attempt + 1
+            s.first = s.attempt
             s.state = Ready
             st(store.put(mut tx, t.attempts, (run, at, s.attempt), new_attempt(now, Requested)))?
         },
@@ -215,6 +216,7 @@ pub fn rerun_failed(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, ru
         if again {
             any = true
             s.attempt = s.attempt + 1
+            s.first = s.attempt
             s.state = Ready
             st(store.put(mut tx, t.attempts, (run, i, s.attempt), new_attempt(now, Requested)))?
             st(store.put(mut tx, t.steps, (run, i), take s))?
@@ -263,7 +265,7 @@ pub fn rerun_all(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: 
             Some(d) => Blocked(d),
             None => Ready,
         }
-        st(store.put(mut tx, t.steps, (next, i), StepRow(pack: old.pack, attempt: 0,
+        st(store.put(mut tx, t.steps, (next, i), StepRow(pack: old.pack, attempt: 0, first: 0,
             state: take state, cache_key: clone(old.cache_key))))?
         st(store.put(mut tx, t.attempts, (next, i, 0u32), new_attempt(now, Approval)))?
         i += 1

@@ -118,28 +118,63 @@ pkg fn record(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32, at
     timed(mut tx, t, name, a.finished_ms)
 }
 
-/// A later attempt passed: every earlier attempt of the step that failed or was lost is flaky
-/// (§6.3). One that was cancelled or skipped is not.
-pkg fn mark_flaky(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32, attempt: u32) ->
-    Result[(), Refusal] {
-    let mut k: u32 = 0
-    while k < attempt {
-        let prior = need_attempt(tx, t, run, step, k)?
-        let key = (string.from(name), prior.finished_ms, run, step, k)
-        if let Some(take row) = st(store.fetch(tx, t.timings, key))? {
-            let failed = match row.outcome {
-                Fail => true,
-                Gone => true,
-                _ => false,
+/// An attempt ran and passed: every attempt of the same step that has already failed or been
+/// lost is flaky (§6.3), in this run and in every other run on the same commit and frozen plan
+/// (a rerun all, or a second event for the commit). One that was cancelled or skipped is not.
+/// Each marked row's day is rolled again if it has closed.
+pkg fn mark_flaky(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32) -> Result[(),
+    Refusal] {
+    let r = need_run(tx, t, run)?
+    let sha: plan.Sha = match r.sha {
+        Some(x) => clone(x),
+        None => return Ok(()),
+    }
+    let digest: plan.Digest = match r.plan {
+        Some(x) => clone(x),
+        None => return Ok(()),
+    }
+    let lo: String = string.from(plan.sha_hex(sha))
+    let hi: String = string.from(plan.sha_hex(sha))
+    let mut family: List[u64] = list.new()
+    {
+        let mut rows = store.lookup(tx, t.by_sha, Included(take lo), Included(take hi)) ?=> |e| Store(
+            take e)
+        while let Some((k, _)) = st(store.next_indexed(mut rows))? {
+            list.push(mut family, k)
+        }
+    }
+    for other in family {
+        let o = need_run(tx, t, other)?
+        let same = match o.plan {
+            Some(d) => d.sha256 == digest.sha256,
+            None => false,
+        }
+        if same {
+            let mut ends: List[(u32, u64)] = list.new()
+            {
+                let mut attempts = store.range(tx, t.attempts, Included((other, step, 0u32)),
+                    Included((other, step, 4294967295u32))) ?=> |e| Store(take e)
+                while let Some((k, a)) = st(store.next_in(tx, mut attempts))? {
+                    list.push(mut ends, (k.2, a.finished_ms))
+                }
             }
-            if failed && !row.flaky {
-                let mut next = take row
-                next.flaky = true
-                st(store.put(mut tx, t.timings, key, take next))?
-                timed(mut tx, t, name, prior.finished_ms)?
+            for e in ends {
+                let key = (string.from(name), e.1, other, step, e.0)
+                if let Some(take row) = st(store.fetch(tx, t.timings, key))? {
+                    let failed = match row.outcome {
+                        Fail => true,
+                        Gone => true,
+                        _ => false,
+                    }
+                    if failed && !row.flaky {
+                        let mut next = take row
+                        next.flaky = true
+                        st(store.put(mut tx, t.timings, key, take next))?
+                        timed(mut tx, t, name, e.1)?
+                    }
+                }
             }
         }
-        k += 1
     }
     Ok(())
 }
@@ -761,7 +796,8 @@ pkg fn settle(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[ifac
 }
 
 /// Stops a live run (§3.4 rule 8, §3.6 `Supersede`). A superseded run's attempts end at this
-/// commit and its packs are released; a cancelled run's started attempts get their grace period.
+/// commit, which leaves every one of its packs idle, so `drain` releases them all; a cancelled
+/// run's started attempts get their grace period and keep their packs until they end.
 pkg fn stop_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, how: Halt, mut fx: List[
     iface.Effect]) -> Result[(), Refusal] {
     let r = need_run(tx, t, run)?
@@ -833,12 +869,6 @@ pkg fn stop_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, how: Halt, mut 
             }
             i += 1
         }
-        if hard {
-            let packs = run_packs(tx, t, run)?
-            for entry in packs {
-                release(mut tx, t, run, entry.0, clone(entry.1), Superseded, Draining, mut fx)?
-            }
-        }
     }
     let state: RunState = match how {
         Super(by) => Superseded(by),
@@ -889,7 +919,7 @@ pkg fn lose_pack(mut tx: store.Tx, t: Tables, now: u64, run: u64, pack: u32, cau
             st(store.put(mut tx, t.attempts, (run, i, s.attempt), take a))?
             if started && f.derived[wide(i)].effectful {
                 s.state = Undecided(s.attempt)
-            } else if lost_before(tx, t, run, i, s.attempt)? < AUTO_RETRIES {
+            } else if s.attempt - s.first < AUTO_RETRIES {
                 s.attempt = s.attempt + 1
                 s.state = Ready
                 st(store.put(mut tx, t.attempts, (run, i, s.attempt), new_attempt(now, Requested)))?
@@ -928,26 +958,6 @@ pkg fn lose_pack(mut tx: store.Tx, t: Tables, now: u64, run: u64, pack: u32, cau
         release(mut tx, t, run, pack, take q, reason, Lost, mut fx)?
     }
     settle(mut tx, t, now, run, mut fx)
-}
-
-/// How many attempts directly before `attempt` were lost: the automatic retries already spent
-/// (§3.4 rule 6). A person's rerun starts the count again.
-fn lost_before(tx: store.Tx, t: Tables, run: u64, step: u32, attempt: u32) -> Result[u32, Refusal] {
-    let mut n: u32 = 0
-    let mut k = attempt
-    while k > 0 {
-        let prior = need_attempt(tx, t, run, step, k - 1)?
-        let lost = match prior.state {
-            Lost(_) => true,
-            _ => false,
-        }
-        if !lost {
-            return Ok(n)
-        }
-        n += 1
-        k -= 1
-    }
-    Ok(n)
 }
 
 /// The exit an ended attempt recorded.

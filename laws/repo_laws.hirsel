@@ -50,12 +50,19 @@ fn supersede_stops(c: Clock, r: Random) -> Result[(), String] waits {
     reached(t.superseded, "supersede_stops")
 }
 
-/// Bug: a run that hangs silently; a rerun whose new attempts nothing schedules.
+/// Bug: a run that hangs silently; a rerun whose new attempts nothing schedules; a refused run
+/// that stays open; a rerun accepted while an attempt is still being stopped, which then ends
+/// cancelled with the rerun spent; a lost step retried without end, or failed with automatic
+/// retries left after a person reran it.
 @test
 fn waits_have_causes(c: Clock, r: Random) -> Result[(), String] waits {
     let t = sweep(c, r, 600, SEEDS, TURNS)?
     reached(t.waits, "waits_have_causes")?
-    reached(t.reran, "waits_have_causes, rerun failed")
+    reached(t.reran, "waits_have_causes, rerun failed")?
+    reached(t.refused, "waits_have_causes, a refused run")?
+    reached(t.still_stopping, "waits_have_causes, rerun failed of a run still stopping")?
+    reached(t.lost_out, "waits_have_causes, automatic retries spent")?
+    reached(t.fresh_lost, "waits_have_causes, a rerun attempt lost")
 }
 
 /// Bug: a shelled build is signed or deployed.
@@ -65,10 +72,12 @@ fn taint_blocks(c: Clock, r: Random) -> Result[(), String] waits {
     reached(t.tainted, "taint_blocks")
 }
 
-/// Bug: a rollup that drifts from the rows it summarises.
+/// Bug: a rollup that drifts from the rows it summarises; a failure that a rerun all of its
+/// commit later passed is never counted flaky.
 @test
 fn rollups_match_rows(c: Clock, r: Random) -> Result[(), String] waits {
     let t = sweep(c, r, 800, SEEDS, TURNS)?
     reached(t.rolled, "rollups_match_rows")?
-    reached(t.rerolled, "rollups_match_rows, after the day closed")
+    reached(t.rerolled, "rollups_match_rows, after the day closed")?
+    reached(t.flaky_across, "rollups_match_rows, flaky across runs")
 }

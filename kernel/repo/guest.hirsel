@@ -297,7 +297,7 @@ pub fn finish(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef, at: if
     } else if ok {
         a.state = Finished(clone(ended))
         record(mut tx, t, sp.name, at.run, at.step, at.attempt, a, Pass, false)?
-        mark_flaky(mut tx, t, sp.name, at.run, at.step, at.attempt)?
+        mark_flaky(mut tx, t, sp.name, at.run, at.step)?
     } else {
         a.state = Finished(clone(ended))
         record(mut tx, t, sp.name, at.run, at.step, at.attempt, a, Fail, false)?

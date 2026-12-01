@@ -42,6 +42,16 @@ pub type Call: send = Setup | Deliver(iface.ForgeEvent) | Answer(u64, repo_kerne
     Attach(u64, u32, u32) | Resolve(u64, u32, bool) | RerunFailed(u64) | RerunAll(u64,
     iface.EventKey) | Ack(u64) | Look
 
+/// One `timings` row with its key.
+pub type Timed: send {
+    name: String,
+    finished_ms: u64,
+    run: u64,
+    step: u32,
+    attempt: u32,
+    row: repo_kernel.TimingRow
+}
+
 /// Every row the laws read, taken in the commit that answered the call.
 pub type Rows: send {
     runs: List[(u64, repo_kernel.RunRow)],
@@ -52,7 +62,7 @@ pub type Rows: send {
     cached: List[(u64, u32, u32)],
     promotable: List[(u64, u32, u32)],
     outbox: List[(u64, iface.Effect)],
-    timings: List[(String, u64, repo_kernel.TimingRow)],
+    timings: List[Timed],
     daily: List[(u64, String, repo_kernel.DailyRow)],
     wake: Option[u64]
 }
@@ -167,7 +177,8 @@ fn look(tx: store.Tx, t: SimTables) -> Result[Rows, repo_kernel.Refusal] {
     }
     let mut timings = store.range(tx, t.k.timings, Unbounded, Unbounded) ?=> |e| Store(take e)
     while let Some((k, take v)) = sto(store.next_in(tx, mut timings))? {
-        list.push(mut rows.timings, (string.from(k.0), k.1, take v))
+        list.push(mut rows.timings, Timed(name: string.from(k.0), finished_ms: k.1, run: k.2,
+            step: k.3, attempt: k.4, row: take v))
     }
     let mut daily = store.range(tx, t.k.step_daily, Unbounded, Unbounded) ?=> |e| Store(take e)
     while let Some((k, take v)) = sto(store.next_in(tx, mut daily))? {
@@ -356,7 +367,20 @@ pub type Tally {
     reran: u64,
     reran_twice: u64,
     rolled: u64,
-    rerolled: u64
+    rerolled: u64,
+    refused: u64,
+    still_stopping: u64,
+    lost_out: u64,
+    fresh_lost: u64,
+    flaky_across: u64
+}
+
+/// The model's own record of an attempt's end: the commit in which its `timings` row appeared.
+pub type Ended {
+    run: u64,
+    step: u32,
+    attempt: u32,
+    commit: u64
 }
 
 pub type World {
@@ -374,12 +398,16 @@ pub type World {
     shapes: List[(u64, u64)],
     expected_runs: u64,
     applied: Option[u64],
+    commits: u64,
+    ended: List[Ended],
+    fresh: List[(u64, u32, u32)],
     tally: Tally
 }
 
 pub fn empty_tally() -> Tally {
     Tally(stale: 0, starts: 0, fenced: 0, superseded: 0, waits: 0, tainted: 0, replayed: 0,
-        reran: 0, reran_twice: 0, rolled: 0, rerolled: 0)
+        reran: 0, reran_twice: 0, rolled: 0, rerolled: 0, refused: 0, still_stopping: 0,
+        lost_out: 0, fresh_lost: 0, flaky_across: 0)
 }
 
 fn fault(law: String, what: String, run: u64, at: u32) -> String {
@@ -419,6 +447,31 @@ fn day_fault(what: String, day: u64, name: String) -> String {
     take m
 }
 
+/// Records the commit in which each attempt ended: the order the flaky oracle reads.
+fn note_ended(mut w: World) {
+    w.commits += 1
+    if list.len(w.last.rows.timings) == list.len(w.ended) {
+        return
+    }
+    let mut fresh: List[Ended] = list.new()
+    for t in w.last.rows.timings {
+        let mut known = false
+        for e in w.ended {
+            if e.run == t.run && e.step == t.step && e.attempt == t.attempt {
+                known = true
+            }
+        }
+        if !known {
+            list.push(mut fresh, Ended(run: t.run, step: t.step, attempt: t.attempt,
+                commit: w.commits))
+        }
+    }
+    for e in fresh {
+        list.push(mut w.ended, Ended(run: e.run, step: e.step, attempt: e.attempt,
+            commit: e.commit))
+    }
+}
+
 /// Runs one call as one commit and keeps its reply. A kernel refusal aborts the commit.
 fn act(mut db: store.Db, mut w: World, take call: Call) -> Result[(), String] waits {
     let env = Env(t: store.copy_env(w.t), now: w.now, call: take call)
@@ -436,6 +489,7 @@ fn act(mut db: store.Db, mut w: World, take call: Call) -> Result[(), String] wa
             w.aborted = false
             w.tally.rerolled += rewritten(w.last.rows.daily, d.value.rows.daily)
             w.last = replace(mut d.value, empty_reply())
+            note_ended(mut w)
             Ok(())
         },
         Aborted(_) => {
@@ -477,9 +531,17 @@ fn sha_n(n: u64) -> plan.Sha {
 ///   0: `build` (cached) then `test`, both pure.
 ///   1: `build` then `deploy`, which has declared egress and so is effectful.
 ///   2: `lint`, held on failure, then `deploy`; both effectful.
+///   3 (digit 9): `test` after a step that does not exist, which the evaluator refuses.
+///   4 (digit 8): no pipeline at the commit.
 fn shape_of(hex: String) -> u64 {
     let b = string.as_bytes(hex)
     let d: u64 = int.widen(b[39] - b'0')
+    if d == 9 {
+        return 3
+    }
+    if d == 8 {
+        return 4
+    }
     d % 3
 }
 
@@ -491,6 +553,13 @@ pub fn plan_of(shape: u64) -> plan.Plan {
     let mut p = plan.new()
     let on: plan.Driver = Firecracker(2, 2048)
     let image = digest(1)
+    if shape == 3 {
+        let mut test = plan.step("test", on, image, 600)
+        plan.cmd(mut test, "make test")
+        plan.after(mut test, "nowhere")
+        plan.add(mut p, take test)
+        return take p
+    }
     if shape == 2 {
         let mut lint = plan.step("lint", on, image, 600)
         plan.cmd(mut lint, "make lint")
@@ -614,6 +683,9 @@ pub fn deliver(mut w: World, e: iface.Effect) {
 fn call_of(x: Wire) -> Call {
     match x {
         FetchBack(run, hex, based) => {
+            if shape_of(hex) == 4 {
+                return Answer(run, Missing(string.from("no pipeline")))
+            }
             let base: Option[plan.Plan] = if based {
                 Some(plan_of(0))
             } else {
@@ -718,13 +790,156 @@ pub fn check(w: World) -> Result[(), String] {
             }
         }
     }
-    // rollups_match_rows: a rollup that exists equals its day's rows, counted here.
+    // rollups_match_rows: every flaky mark is the one the order of ends implies, and a rollup
+    // that exists equals its day's rows, counted here with those marks.
+    let marks = flaky_marks(w)
+    for i in 0u64 .. list.len(rows.timings) {
+        let t = view rows.timings[i]
+        if t.row.flaky && marks[i] == 0 {
+            return Error(day_fault("an attempt is marked flaky with no later pass",
+                t.finished_ms / DAY, t.name))
+        }
+        if !t.row.flaky && marks[i] == 1 {
+            return Error(day_fault("a failed attempt is not marked flaky after a pass in its run",
+                t.finished_ms / DAY, t.name))
+        }
+        if !t.row.flaky && marks[i] == 2 {
+            return Error(day_fault(
+                "a failed attempt is not marked flaky after a pass in another run of its commit and plan",
+                t.finished_ms / DAY, t.name))
+        }
+    }
     for d in rows.daily {
-        if !same_daily(d.2, naive_daily(rows.timings, d.0, d.1)) {
+        if !same_daily(d.2, naive_daily(rows.timings, marks, d.0, d.1)) {
             return Error(day_fault("a rollup differs from its day's timings", d.0, d.1))
         }
     }
+    check_lost(w)
+}
+
+/// The step attempt a person last started (rerun failed, or `Rerun` of an undecided step); 0
+/// when nobody has.
+fn fresh_of(w: World, run: u64, at: u32) -> u32 {
+    for f in w.fresh {
+        if f.0 == run && f.1 == at {
+            return f.2
+        }
+    }
+    0
+}
+
+/// §3.4 rule 6, when a lost attempt may be retried without a person: a step whose VM was lost
+/// before it released anything to the outside. An effectful step that had started waits for a
+/// person instead.
+fn retried_alone(w: World, run: u64, at: u32, a: repo_kernel.AttemptRow) -> bool {
+    !(effectful(shape_for(w, run), at) && a.started_ms > 0)
+}
+
+/// waits_have_causes, the retry allowance (§3.4 rule 6): since a person last started a step, it
+/// is lost at most three times in a row (the attempt and 2 automatic retries), and it fails for
+/// being lost only when those retries are spent.
+fn check_lost(w: World) -> Result[(), String] {
+    let rows = view w.last.rows
+    for s in rows.steps {
+        let from = fresh_of(w, s.0, s.1)
+        let mut row: u64 = 0
+        for a in rows.attempts {
+            if a.0 == s.0 && a.1 == s.1 && a.2 >= from {
+                let lost = match a.3.state {
+                    Lost(_) => true,
+                    _ => false,
+                }
+                if lost {
+                    row += 1
+                } else {
+                    row = 0
+                }
+                if row > 3 {
+                    return Error(fault("waits_have_causes", "a lost step was retried a third time",
+                        s.0, s.1))
+                }
+                let failed = match s.2.state {
+                    Failed(_) => true,
+                    _ => false,
+                }
+                if a.2 == s.2.attempt && lost && failed && retried_alone(w, s.0, s.1, a.3) && row
+                    < 3 {
+                    return Error(fault("waits_have_causes",
+                        "a lost step failed with automatic retries left", s.0, s.1))
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// The lowest run on the same commit and frozen plan as `run`.
+fn family(runs: List[(u64, repo_kernel.RunRow)], run: u64) -> u64 {
+    for r in runs {
+        if r.0 == run {
+            for o in runs {
+                let same = match (r.1.sha, o.1.sha, r.1.plan, o.1.plan) {
+                    (Some(a), Some(b), Some(p), Some(q)) => plan.sha_hex(a) == plan.sha_hex(b)
+                        && p.sha256 == q.sha256,
+                    _ => false,
+                }
+                if same {
+                    return o.0
+                }
+            }
+        }
+    }
+    run
+}
+
+/// The oracle of the flaky mark (§6.3), from the definition: an attempt that failed or was lost
+/// is flaky when a later attempt of the same step, on the same commit and frozen plan, ran and
+/// passed. "Later" is the model's own order of ends. One mark per `timings` row: 0 not flaky,
+/// 1 flaky by a pass in its own run, 2 flaky only by a pass in another run.
+fn flaky_marks(w: World) -> List[u8] {
+    let rows = view w.last.rows
+    let n = list.len(rows.timings)
+    let mut fam: List[u64] = list.new()
+    let mut ended: List[u64] = list.new()
+    for t in rows.timings {
+        list.push(mut fam, family(rows.runs, t.run))
+        let mut at: u64 = 0
+        for e in w.ended {
+            if e.run == t.run && e.step == t.step && e.attempt == t.attempt {
+                at = e.commit
+            }
+        }
+        list.push(mut ended, at)
+    }
+    let mut out: List[u8] = list.new()
+    for i in 0u64 .. n {
+        let t = view rows.timings[i]
+        let failed = match t.row.outcome {
+            Fail => true,
+            Gone => true,
+            _ => false,
+        }
+        let mut mark: u8 = 0
+        if failed {
+            for j in 0u64 .. n {
+                let p = view rows.timings[j]
+                let passed = match p.row.outcome {
+                    Pass => true,
+                    _ => false,
+                }
+                if passed && !p.row.cached && p.step == t.step && fam[j] == fam[i] && ended[j]
+                    > ended[i] {
+                    if p.run == t.run {
+                        mark = 1
+                    } else if mark == 0 {
+                        mark = 2
+                    }
+                }
+            }
+        }
+        list.push(mut out, mark)
+    }
+    take out
 }
 
 const DAY: u64 = 86400000
@@ -751,25 +966,26 @@ fn naive_rank(values: List[u64], p: u64) -> u64 {
 }
 
 /// The oracle of `rollups_match_rows`: one pass over the `timings` rows of a step name that
-/// finished on a day, then sort and index.
-fn naive_daily(timings: List[(String, u64, repo_kernel.TimingRow)], day: u64, name: String) ->
+/// finished on a day, then sort and index. Flakiness is the oracle's (`marks`), not the row's.
+fn naive_daily(timings: List[Timed], marks: List[u8], day: u64, name: String) ->
     repo_kernel.DailyRow {
     let mut out = repo_kernel.DailyRow(runs: 0, pass: 0, fail: 0, cancelled: 0, cached: 0,
         flaky: 0, p50_ms: 0, p95_ms: 0, queue_p95_ms: 0)
     let mut execs: List[u64] = list.new()
     let mut queues: List[u64] = list.new()
-    for row in timings {
-        if row.0 == name && row.1 / DAY == day {
+    for i in 0u64 .. list.len(timings) {
+        let row = view timings[i].row
+        if timings[i].name == name && timings[i].finished_ms / DAY == day {
             out.runs += 1
-            let passed = match row.2.outcome {
+            let passed = match row.outcome {
                 Pass => true,
                 _ => false,
             }
-            let failed = match row.2.outcome {
+            let failed = match row.outcome {
                 Fail => true,
                 _ => false,
             }
-            let stopped = match row.2.outcome {
+            let stopped = match row.outcome {
                 Stop => true,
                 _ => false,
             }
@@ -782,14 +998,14 @@ fn naive_daily(timings: List[(String, u64, repo_kernel.TimingRow)], day: u64, na
             if stopped {
                 out.cancelled += 1
             }
-            if row.2.cached {
+            if row.cached {
                 out.cached += 1
             }
-            if row.2.flaky {
+            if marks[i] != 0 {
                 out.flaky += 1
             }
-            list.push(mut execs, row.2.exec_ms)
-            list.push(mut queues, row.2.queue_ms)
+            list.push(mut execs, row.exec_ms)
+            list.push(mut queues, row.queue_ms)
         }
     }
     out.p50_ms = naive_rank(execs, 50)
@@ -888,6 +1104,16 @@ pub fn final_check(mut w: World) -> Result[(), String] {
         if fetching {
             return Error(fault("waits_have_causes", "a run is still evaluating", r.0, 0))
         }
+        if !live && !r.1.settled {
+            return Error(fault("waits_have_causes", "an ended run never settled", r.0, 0))
+        }
+        let turned_away = match r.1.state {
+            Refused(_) => true,
+            _ => false,
+        }
+        if turned_away {
+            w.tally.refused += 1
+        }
         let mut waiting: u64 = 0
         for s in w.last.rows.steps {
             if s.0 == r.0 && !terminal(s.2.state) {
@@ -920,15 +1146,43 @@ pub fn final_check(mut w: World) -> Result[(), String] {
     for row in w.last.rows.timings {
         let mut rolled = false
         for d in w.last.rows.daily {
-            if d.0 == row.1 / DAY && d.1 == row.0 {
+            if d.0 == row.finished_ms / DAY && d.1 == row.name {
                 rolled = true
             }
         }
         if !rolled {
-            return Error(day_fault("a day with timings has no rollup", row.1 / DAY, row.0))
+            return Error(day_fault("a day with timings has no rollup", row.finished_ms / DAY,
+                row.name))
         }
     }
     w.tally.rolled += list.len(w.last.rows.daily)
+    for m in flaky_marks(w) {
+        if m == 2 {
+            w.tally.flaky_across += 1
+        }
+    }
+    // How often the retry allowance was spent, and how often a person's new attempt was lost.
+    for s in w.last.rows.steps {
+        let from = fresh_of(w, s.0, s.1)
+        let failed = match s.2.state {
+            Failed(_) => true,
+            _ => false,
+        }
+        for a in w.last.rows.attempts {
+            let lost = match a.3.state {
+                Lost(_) => true,
+                _ => false,
+            }
+            if a.0 == s.0 && a.1 == s.1 && lost && retried_alone(w, s.0, s.1, a.3) {
+                if a.2 == s.2.attempt && failed {
+                    w.tally.lost_out += 1
+                }
+                if a.2 == from && from > 0 {
+                    w.tally.fresh_lost += 1
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1045,6 +1299,20 @@ fn ended_run(mut w: World, failed: bool) -> Option[u64] {
     Some(over[std.rand.below(mut w.rng, list.len(over))])
 }
 
+/// An ended run one of whose attempts is still on a VM.
+fn stopping_run(w: World) -> Option[u64] {
+    for r in w.last.rows.runs {
+        if !repo_kernel.run_live(r.1.state) {
+            for a in w.last.rows.attempts {
+                if a.0 == r.0 && running(a.3.state) {
+                    return Some(r.0)
+                }
+            }
+        }
+    }
+    None
+}
+
 /// A person reruns an ended run: its failed steps, the whole run under a new key, or a rerun
 /// all they already sent.
 fn rerun(mut db: store.Db, mut w: World) -> Result[(), String] waits {
@@ -1061,7 +1329,17 @@ fn rerun(mut db: store.Db, mut w: World) -> Result[(), String] waits {
         }
         return Ok(())
     }
-    let Some(run) = ended_run(mut w, op < 2) else {
+    let any = ended_run(mut w, op < 2)
+    // Rerun failed is aimed, when it can be, at a run that has ended and is still stopping.
+    let aimed = match stopping_run(w) {
+        Some(r) => if op == 0 {
+            Some(r)
+        } else {
+            any
+        },
+        None => any,
+    }
+    let Some(run) = aimed else {
         return Ok(())
     }
     if op == 2 {
@@ -1069,11 +1347,70 @@ fn rerun(mut db: store.Db, mut w: World) -> Result[(), String] waits {
         list.push(mut w.sent, Sent(id: id, kind: 6, pr: 0, run: run, took: false))
         return send_rerun(mut db, mut w, id - 1)
     }
-    act(mut db, mut w, RerunFailed(run))?
-    if !w.aborted {
-        w.tally.reran += 1
+    // The model's own reading of "still stopping": an attempt of the run is on a VM.
+    let mut stopping = false
+    for a in w.last.rows.attempts {
+        if a.0 == run && running(a.3.state) {
+            stopping = true
+        }
     }
+    let before = current(w, run)
+    act(mut db, mut w, RerunFailed(run))?
+    if w.aborted {
+        if stopping {
+            w.tally.still_stopping += 1
+        }
+        return Ok(())
+    }
+    w.tally.reran += 1
+    // waits_have_causes: an accepted rerun failed leaves every step passed or about to run. A
+    // step still being stopped would end cancelled again with the rerun already spent.
+    for s in w.last.rows.steps {
+        let fine = match s.2.state {
+            Done(Code(c)) => c == 0,
+            Cached(_, _) => true,
+            Blocked(_) => true,
+            Ready => true,
+            _ => false,
+        }
+        if s.0 == run && !fine {
+            return Error(fault("waits_have_causes",
+                "rerun failed left a step that neither passed nor will run", run, s.1))
+        }
+    }
+    note_fresh(mut w, run, before)
     Ok(())
+}
+
+/// Each step of a run with its current attempt.
+fn current(w: World, run: u64) -> List[(u32, u32)] {
+    let mut out: List[(u32, u32)] = list.new()
+    for s in w.last.rows.steps {
+        if s.0 == run {
+            list.push(mut out, (s.1, s.2.attempt))
+        }
+    }
+    take out
+}
+
+/// A person's action was accepted: every step of the run that has a new attempt since `before`
+/// starts a fresh retry allowance there.
+fn note_fresh(mut w: World, run: u64, before: List[(u32, u32)]) {
+    let after = current(w, run)
+    for b in before {
+        for a in after {
+            if a.0 == b.0 && a.1 > b.1 {
+                let mut kept: List[(u64, u32, u32)] = list.new()
+                for f in w.fresh {
+                    if !(f.0 == run && f.1 == a.0) {
+                        list.push(mut kept, (f.0, f.1, f.2))
+                    }
+                }
+                list.push(mut kept, (run, a.0, a.1))
+                w.fresh = take kept
+            }
+        }
+    }
 }
 
 fn fresh_event(mut db: store.Db, mut w: World) -> Result[(), String] waits {
@@ -1346,7 +1683,11 @@ fn person(mut db: store.Db, mut w: World) -> Result[(), String] waits {
             }
         }
         if let Some(x) = found {
-            return act(mut db, mut w, Resolve(x.0, x.1, op != 0))
+            let before = current(w, x.0)
+            act(mut db, mut w, Resolve(x.0, x.1, op != 0))?
+            if !w.aborted {
+                note_fresh(mut w, x.0, before)
+            }
         }
         return Ok(())
     }
@@ -1537,6 +1878,11 @@ fn add(mut total: Tally, t: Tally) {
     total.reran_twice += t.reran_twice
     total.rolled += t.rolled
     total.rerolled += t.rerolled
+    total.refused += t.refused
+    total.still_stopping += t.still_stopping
+    total.lost_out += t.lost_out
+    total.fresh_lost += t.fresh_lost
+    total.flaky_across += t.flaky_across
 }
 
 /// One schedule: `turns` seeded events, then quiescence, every law checked along the way.
@@ -1548,7 +1894,8 @@ pub fn schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[Tally, Str
     let mut w = World(t: take t, rng: std.rand.new(seed, 54), now: 20000 * DAY - 400000,
         last: empty_reply(), silent: true, aborted: false, vms: list.new(), jobs: list.new(),
         began: list.new(), wires: list.new(), sent: list.new(), shapes: list.new(),
-        expected_runs: 0, applied: None, tally: empty_tally())
+        expected_runs: 0, applied: None, commits: 0, ended: list.new(), fresh: list.new(),
+        tally: empty_tally())
     must(mut db, mut w, Setup, "setup aborted")?
     for _ in 0u64 .. turns {
         turn(mut db, mut w)?

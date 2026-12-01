@@ -469,8 +469,18 @@ pub fn fetched(mut tx: store.Tx, t: Tables, now: u64, run: u64, out: FetchOutcom
                 Error(why) => {
                     end_run(mut tx, t, now, run, take row, Refused(BadPlan(clone(why))), mut fx)?
                 },
-                Ok(frozen) => {
-                    planned(mut tx, t, now, run, take row, ev, frozen, mut fx)?
+                // `freeze` refuses a plan that is not admissible, so a frozen plan is admitted
+                // or waits for an approval; a refusal here ends the run before any row names it.
+                Ok(frozen) => match frozen.admission {
+                    Refused(why) => {
+                        end_run(mut tx, t, now, run, take row, Refused(BadPlan(clone(why))), mut fx)?
+                    },
+                    Admitted => {
+                        planned(mut tx, t, now, run, take row, ev, frozen, false, mut fx)?
+                    },
+                    NeedsApproval(_) => {
+                        planned(mut tx, t, now, run, take row, ev, frozen, true, mut fx)?
+                    },
                 },
             }
         },
@@ -478,8 +488,10 @@ pub fn fetched(mut tx: store.Tx, t: Tables, now: u64, run: u64, out: FetchOutcom
     Ok(take fx)
 }
 
+/// Records a frozen plan's rows for a run. With `ask` the run waits for an approval (§2.5);
+/// otherwise it is admitted.
 fn planned(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, ev: Evaluated,
-    frozen: evaluator.Frozen, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
+    frozen: evaluator.Frozen, ask: bool, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
     let mut row = take r
     let cfg = need_config(tx, t)?
     let (derived, order) = derive(ev.head)?
@@ -551,7 +563,7 @@ fn planned(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, ev: 
             None => Ready,
         }
         let key: Option[plan.Digest] = clone(keys[k])
-        st(store.put(mut tx, t.steps, (run, narrow(k)), StepRow(pack: home[k], attempt: 0,
+        st(store.put(mut tx, t.steps, (run, narrow(k)), StepRow(pack: home[k], attempt: 0, first: 0,
             state: take state, cache_key: take key)))?
         st(store.put(mut tx, t.attempts, (run, narrow(k), 0u32), new_attempt(now, Approval)))?
         k += 1
@@ -570,18 +582,13 @@ fn planned(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, ev: 
         }
         list.push(mut fx, Schedules(take crons))
     }
-    match frozen.admission {
-        Admitted => {
-            st(store.put(mut tx, t.runs, run, take row))?
-            admit(mut tx, t, now, run, mut fx)
-        },
-        NeedsApproval(_) => {
-            row.state = NeedsApproval(evaluator.diff_digest(frozen.diff))
-            st(store.put(mut tx, t.runs, run, take row))?
-            head(tx, t, now, run, mut fx)
-        },
-        Refused(why) => end_run(mut tx, t, now, run, take row, Refused(BadPlan(clone(why))),
-            mut fx),
+    if ask {
+        row.state = NeedsApproval(evaluator.diff_digest(frozen.diff))
+        st(store.put(mut tx, t.runs, run, take row))?
+        head(tx, t, now, run, mut fx)
+    } else {
+        st(store.put(mut tx, t.runs, run, take row))?
+        admit(mut tx, t, now, run, mut fx)
     }
 }
 
