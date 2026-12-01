@@ -1,6 +1,7 @@
 // Pure `FleetDirectory` kernel (docs/SPEC.md §1.3, §3.2, §3.4, §3.6, §4.3, §6.3): VM slots,
-// the Boat quota ledger, enrolled-host capacity, the repository catalog, durable schedules,
-// run heads and the fleet rollups.
+// the Boat quota ledger, enrolled-host capacity and host loss, the repository catalog,
+// durable schedules, run heads and the fleet rollups, members and fleet administrators,
+// webhook deliveries, sealed secrets and the Boat account.
 //
 // Every transition is `fn(mut tx, t: Tables, now_ms, input) -> Result[List[Act], Refusal]`.
 // It takes no grant, reads no clock and draws no randomness. Outside work is data: an `Act`
@@ -48,6 +49,25 @@ pub const LIMITS_MS: u64 = 60000
 /// Terminal run heads kept per repository.
 pub const HEADS_KEPT: u64 = 50
 
+/// Gap between two sends of a fail-fast create: twice the call timeout, so that when one
+/// answers `no_ready_machine` no other send of that create is still on its way (§4.3 Probe).
+pub const PROBE_RESEND_MS: u64 = 60000
+
+/// How long a slot stays `Waiting(Probe)` before Boat is asked again.
+pub const PROBE_MS: u64 = 15000
+
+/// A host not heard from for this long is lost (§4.4 Host loss).
+pub const HOST_SILENT_MS: u64 = 90000
+
+/// Margin for a lost host's clock: its VM is taken as killed this long after its deadline.
+pub const HOST_SKEW_MS: u64 = 60000
+
+/// Days of `fleet_timings`, `slot_spans` and `Destroyed` slot rows kept (§6.3 Retention).
+pub const KEPT_DAYS: u64 = 35
+
+/// A webhook delivery id is remembered for 14 days (§3.3).
+pub const DELIVERIES_KEPT_MS: u64 = 1209600000
+
 // ---- Rows ---------------------------------------------------------------------------------
 
 pub type SlotKey: codec + key + send {
@@ -75,6 +95,12 @@ pub type Slot: codec + send {
     released: bool,
     /// No `Waiting` event has been sent for the present wait.
     unannounced: bool,
+    /// Whether this slot's Boat creates carry fail-fast: decided when the first one is
+    /// charged, by whether a host could also take the slot, and kept, because the create
+    /// body is frozen per slot (§4.3).
+    probe: Option[bool],
+    /// Boat had no ready machine: it is not asked again before this time.
+    not_before_ms: u64,
     due_ms: Option[u64],
     events: u32
 }
@@ -111,6 +137,58 @@ pub type Repo: codec + send {
 pub type Lease: codec + send {
     policy: iface.BrokerPolicy,
     exp_ms: u64
+}
+
+/// A repository member (§6.5). `version` orders every change for the `Repo` mirror; it comes
+/// from one counter, so a row deleted and written again still gets a later one.
+pub type MemberRow: codec + send {
+    email: String,
+    permission: iface.Permission,
+    version: u64,
+    set_by: String,
+    set_ms: u64
+}
+
+/// A grant to an email nobody has signed in with yet.
+pub type Pending: codec + send {
+    permission: iface.Permission,
+    set_by: String,
+    set_ms: u64
+}
+
+/// A fleet administrator: adds and removes repositories, enrols hosts, connects Boat.
+pub type AdminRow: codec + send {
+    email: String,
+    set_by: String,
+    set_ms: u64
+}
+
+/// A webhook delivery id seen for a repository (§3.3).
+pub type DeliveryRow: codec + send {
+    received_ms: u64,
+    kind: String,
+    forwarded: bool
+}
+
+/// A repository secret. `wrapped` is sealed under the Directory's key-encryption key; the
+/// kernel never holds the plain value.
+pub type SecretRow: codec + send {
+    wrapped: Bytes,
+    host: String,
+    inject: plan.Inject,
+    version: u64,
+    set_by: String,
+    set_ms: u64
+}
+
+/// The linked boat.dev account (§4.3). Both tokens are wrapped.
+pub type BoatAccount: codec + send {
+    org: String,
+    access: Bytes,
+    refresh: Bytes,
+    scopes: List[String],
+    expires_ms: u64,
+    linked_by: String
 }
 
 pub type Head: codec + send {
@@ -173,9 +251,11 @@ pub type Observed: codec + send {
     left: Limits
 }
 
-pub type OutItem: codec + send = SlotEvent(iface.PackRef, u32, iface.SlotEvent) | Tick(u32, u64)
+pub type OutItem: codec + send = SlotEvent(iface.PackRef, u32, iface.SlotEvent) | Tick(u32, u64) |
+    Member(iface.Subject, String, Option[iface.Permission], u64) | Ingest(iface.ForgeEvent)
 
-/// A message for a `Repo` Place: a `slot_event` or the `ingest` of a schedule tick.
+/// A message for a `Repo` Place: a `slot_event`, the `ingest` of a schedule tick or of a
+/// webhook delivery, or a `member` row.
 pub type Out: codec + send {
     repo: u64,
     item: OutItem,
@@ -205,9 +285,21 @@ pub type Tables: shareable + send {
     fleet_daily: store.Table[(u64, u64), Daily],
     outbox: store.Table[u64, Out],
     agenda: store.Table[(u64, u8, SlotKey), u8],
+    host_seen: store.Table[Bytes, u64],
+    host_watch: store.Table[(u64, Bytes), u8],
+    slots_done: store.Table[(u64, SlotKey), u8],
+    members: store.Table[(u64, String), MemberRow],
+    members_by_subject: store.Table[(String, u64), u8],
+    members_pending: store.Table[(String, u64), Pending],
+    people: store.Table[String, String],
+    admins: store.Table[String, AdminRow],
+    deliveries: store.Table[(u64, Bytes), DeliveryRow],
+    deliveries_by_received: store.Table[(u64, u64, Bytes), u8],
+    secrets: store.Table[(u64, String), SecretRow],
     next_out: store.Cell[u64],
     open_day: store.Cell[u64],
-    boat_linked: store.Cell[bool],
+    member_version: store.Cell[u64],
+    boat_account: store.Cell[BoatAccount],
     boat_observed: store.Cell[Observed],
     limits_asked: store.Cell[u64]
 }
@@ -249,12 +341,35 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let outbox = store.finish(mut d, take outbox_decl)?
     let agenda_decl = store.declare_table(mut d, "agenda", (std.codec.key_of() : std.codec.Key[(u64, u8, SlotKey)]), (std.codec.of() : std.codec.Codec[u8]))?
     let agenda = store.finish(mut d, take agenda_decl)?
+    let host_seen_decl = store.declare_table(mut d, "hosts.seen", std.codec.key_bytes(), (std.codec.of() : std.codec.Codec[u64]))?
+    let host_seen = store.finish(mut d, take host_seen_decl)?
+    let host_watch_decl = store.declare_table(mut d, "hosts.watch", (std.codec.key_of() : std.codec.Key[(u64, Bytes)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let host_watch = store.finish(mut d, take host_watch_decl)?
+    let slots_done_decl = store.declare_table(mut d, "slots.done", (std.codec.key_of() : std.codec.Key[(u64, SlotKey)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let slots_done = store.finish(mut d, take slots_done_decl)?
+    let members_decl = store.declare_table(mut d, "members", (std.codec.key_of() : std.codec.Key[(u64, String)]), (std.codec.of() : std.codec.Codec[MemberRow]))?
+    let members = store.finish(mut d, take members_decl)?
+    let members_by_subject_decl = store.declare_table(mut d, "members.by_subject", (std.codec.key_of() : std.codec.Key[(String, u64)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let members_by_subject = store.finish(mut d, take members_by_subject_decl)?
+    let members_pending_decl = store.declare_table(mut d, "members.pending", (std.codec.key_of() : std.codec.Key[(String, u64)]), (std.codec.of() : std.codec.Codec[Pending]))?
+    let members_pending = store.finish(mut d, take members_pending_decl)?
+    let people_decl = store.declare_table(mut d, "people", std.codec.key_string(), (std.codec.of() : std.codec.Codec[String]))?
+    let people = store.finish(mut d, take people_decl)?
+    let admins_decl = store.declare_table(mut d, "admins", std.codec.key_string(), (std.codec.of() : std.codec.Codec[AdminRow]))?
+    let admins = store.finish(mut d, take admins_decl)?
+    let deliveries_decl = store.declare_table(mut d, "deliveries", (std.codec.key_of() : std.codec.Key[(u64, Bytes)]), (std.codec.of() : std.codec.Codec[DeliveryRow]))?
+    let deliveries = store.finish(mut d, take deliveries_decl)?
+    let deliveries_by_received_decl = store.declare_table(mut d, "deliveries.by_received", (std.codec.key_of() : std.codec.Key[(u64, u64, Bytes)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let deliveries_by_received = store.finish(mut d, take deliveries_by_received_decl)?
+    let secrets_decl = store.declare_table(mut d, "secrets", (std.codec.key_of() : std.codec.Key[(u64, String)]), (std.codec.of() : std.codec.Codec[SecretRow]))?
+    let secrets = store.finish(mut d, take secrets_decl)?
     let next_out = store.declare_cell(mut d, "outbox.next", (std.codec.of() : std.codec.Codec[u64]))?
     let open_day = store.declare_cell(mut d, "fleet_daily.open_day", (std.codec.of() : std.codec.Codec[u64]))?
-    let boat_linked = store.declare_cell(mut d, "boat.linked", (std.codec.of() : std.codec.Codec[bool]))?
+    let member_version = store.declare_cell(mut d, "members.version", (std.codec.of() : std.codec.Codec[u64]))?
+    let boat_account = store.declare_cell(mut d, "boat_account", (std.codec.of() : std.codec.Codec[BoatAccount]))?
     let boat_observed = store.declare_cell(mut d, "boat.observed", (std.codec.of() : std.codec.Codec[Observed]))?
     let limits_asked = store.declare_cell(mut d, "boat.limits_asked", (std.codec.of() : std.codec.Codec[u64]))?
-    Ok(Tables(hosts: take hosts, repos: take repos, repo_slugs: take repo_slugs, slots: take slots, waiting: take waiting, boat_live: take boat_live, host_live: take host_live, boat_open: take boat_open, boat_starts: take boat_starts, leases: take leases, run_heads: take run_heads, heads_by_updated: take heads_by_updated, crons: take crons, slot_spans: take slot_spans, fleet_timings: take fleet_timings, fleet_daily: take fleet_daily, outbox: take outbox, agenda: take agenda, next_out: take next_out, open_day: take open_day, boat_linked: take boat_linked, boat_observed: take boat_observed, limits_asked: take limits_asked))
+    Ok(Tables(hosts: take hosts, repos: take repos, repo_slugs: take repo_slugs, slots: take slots, waiting: take waiting, boat_live: take boat_live, host_live: take host_live, boat_open: take boat_open, boat_starts: take boat_starts, leases: take leases, run_heads: take run_heads, heads_by_updated: take heads_by_updated, crons: take crons, slot_spans: take slot_spans, fleet_timings: take fleet_timings, fleet_daily: take fleet_daily, outbox: take outbox, agenda: take agenda, host_seen: take host_seen, host_watch: take host_watch, slots_done: take slots_done, members: take members, members_by_subject: take members_by_subject, members_pending: take members_pending, people: take people, admins: take admins, deliveries: take deliveries, deliveries_by_received: take deliveries_by_received, secrets: take secrets, next_out: take next_out, open_day: take open_day, member_version: take member_version, boat_account: take boat_account, boat_observed: take boat_observed, limits_asked: take limits_asked))
 }
 
 // ---- Acts, outcomes, refusals -------------------------------------------------------------
@@ -265,8 +380,9 @@ pub type Act: codec + send =
     Reply(iface.EffectResult) |
     /// Read the repository over git (D13); the shell completes the item with the result.
     Fetch(u64, iface.FetchReq) |
-    /// `POST /sandboxes` with this idempotency key and `ttlSeconds` (§4.3).
-    BoatCreate(SlotKey, String, u64) |
+    /// `POST /sandboxes` with this idempotency key and `ttlSeconds`; the flag is `failFast`
+    /// (§4.3 Probe).
+    BoatCreate(SlotKey, String, u64, bool) |
     /// `GET /sandboxes?limit=2&label=fank.slot=<key>`.
     BoatFind(SlotKey, String) |
     /// `DELETE /sandboxes/{vm}`.
@@ -276,7 +392,7 @@ pub type Act: codec + send =
     /// `GET /api/v1/limits`.
     BoatLimits |
     /// A provision order on queue `host/<host>` for the VM id given (§4.4).
-    HostCreate(Bytes, SlotKey, String) |
+    HostCreate(Bytes, SlotKey, String, HostVm) |
     HostDestroy(Bytes, SlotKey, String) |
     /// Call the `Repo` Place (`slot_event` or `ingest`), then report `Delivered(id)`.
     Send(u64, Out) |
@@ -284,6 +400,13 @@ pub type Act: codec + send =
     Alert(SlotKey, String) |
     /// Call `tick` no later than this time.
     Wake(u64)
+
+/// The size and the kill deadline of a host VM: fcd's create request (§4.4).
+pub type HostVm: codec + send {
+    vcpus: u32,
+    mem_mib: u32,
+    deadline_ms: u64
+}
 
 pub type Deletion: codec + send = Completed | Pending | Failed(String)
 
@@ -293,6 +416,8 @@ pub type Outcome: codec + send =
     BoatCreated(SlotKey, String) |
     /// A definite refusal (a 4xx other than 409 and 429): nothing was created.
     BoatRefused(SlotKey, String) |
+    /// `no_ready_machine`, the answer to a fail-fast create: nothing was created or counted.
+    BoatNoMachine(SlotKey) |
     /// The owned sandboxes carrying the slot's label.
     BoatFound(SlotKey, List[String]) |
     /// The deletion operation id.
@@ -307,7 +432,7 @@ pub type Outcome: codec + send =
     Delivered(u64)
 
 pub type Refusal = Store(store.Error) | UnknownRepo(u64) | UnknownHost | SlugTaken(u64) | BadCron(
-    u32)
+    u32) | Forbidden | LastAdmin
 
 // ---- Small helpers ------------------------------------------------------------------------
 
@@ -372,10 +497,46 @@ pub fn slot_name(key: SlotKey) -> String {
     std.hex.encode(half)
 }
 
+/// The Firecracker VM that stands in for a Boat size when a host takes a Boat slot (§4.3
+/// Probe). A size with no entry never leaves Boat.
+fn boat_shape(size: String) -> Option[(u32, u32)] {
+    if size == "small" {
+        Some((2, 4096))
+    } else if size == "default" {
+        Some((4, 8192))
+    } else if size == "large" {
+        Some((8, 16384))
+    } else if size == "xlarge" {
+        Some((16, 32768))
+    } else {
+        None
+    }
+}
+
+/// What a slot holds of a host: vCPUs and MiB.
 fn size_of(driver: plan.Driver) -> (u32, u32) {
     match driver {
         Firecracker(cpu, mem) => (cpu, mem),
-        _ => (0, 0),
+        Boat(size) => match boat_shape(size) {
+            Some(shape) => shape,
+            None => (0, 0),
+        },
+        Host(_) => (0, 0),
+    }
+}
+
+/// A slot with no host is Boat's.
+fn on_boat(slot: Slot) -> bool {
+    match slot.host {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn sooner(a: Option[u64], b: u64) -> Option[u64] {
+    match a {
+        Some(x) => Some(if b < x { b } else { x }),
+        None => Some(b),
     }
 }
 
@@ -477,18 +638,29 @@ fn index(mut tx: store.Tx, t: Tables, key: SlotKey, slot: Slot, on: bool) -> Res
         }
     }
     if is_live(slot.state) {
-        if is_boat(slot.driver) {
-            if on {
-                store.put(mut tx, t.boat_live, key, 0) ?=> Store
-            } else {
-                let _ = store.delete(mut tx, t.boat_live, key) ?=> Store
-            }
-        } else if let Some(host) = slot.host {
-            if on {
-                store.put(mut tx, t.host_live, (clone(host), key), size_of(slot.driver)) ?=> Store
-            } else {
-                let _ = store.delete(mut tx, t.host_live, (clone(host), key)) ?=> Store
-            }
+        match slot.host {
+            Some(host) => {
+                if on {
+                    store.put(mut tx, t.host_live, (clone(host), key), size_of(
+                        slot.driver)) ?=> Store
+                } else {
+                    let _ = store.delete(mut tx, t.host_live, (clone(host), key)) ?=> Store
+                }
+            },
+            None => {
+                if on {
+                    store.put(mut tx, t.boat_live, key, 0) ?=> Store
+                } else {
+                    let _ = store.delete(mut tx, t.boat_live, key) ?=> Store
+                }
+            },
+        }
+    }
+    if let Destroyed(at) = slot.state {
+        if on {
+            store.put(mut tx, t.slots_done, (at, key), 0) ?=> Store
+        } else {
+            let _ = store.delete(mut tx, t.slots_done, (at, key)) ?=> Store
         }
     }
     if let Some(due) = slot.due_ms {
@@ -726,7 +898,14 @@ fn host_fits(tx: store.Tx, t: Tables, id: Bytes, host: Host, cpu: u32, mem: u32)
     Ok(used_cpu + cpu <= host.vcpus && used_mem + mem <= host.mem_mib)
 }
 
-/// The first `Active` host, in id order, that can take the driver.
+/// The first `Active` host heard from lately, in id order, that can take the driver.
+fn host_heard(tx: store.Tx, t: Tables, id: Bytes) -> Result[bool, Refusal] {
+    match store.fetch(tx, t.host_seen, id) ?=> Store {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
 fn pick_host(tx: store.Tx, t: Tables, driver: plan.Driver) -> Result[Option[Bytes], Refusal] {
     let mut candidates: List[(Bytes, Host)] = list.new()
     {
@@ -738,6 +917,9 @@ fn pick_host(tx: store.Tx, t: Tables, driver: plan.Driver) -> Result[Option[Byte
         }
     }
     for c in candidates {
+        if !host_heard(tx, t, c.0)? {
+            continue
+        }
         match driver {
             Firecracker(cpu, mem) => {
                 if list.contains(c.1 .drivers, "firecracker") && host_fits(tx, t, c.0, c.1, cpu,
@@ -754,6 +936,17 @@ fn pick_host(tx: store.Tx, t: Tables, driver: plan.Driver) -> Result[Option[Byte
         }
     }
     Ok(None)
+}
+
+/// The host that could take a Boat slot in Boat's place (§4.3 Probe).
+fn spare_host(tx: store.Tx, t: Tables, driver: plan.Driver) -> Result[Option[Bytes], Refusal] {
+    match driver {
+        Boat(size) => match boat_shape(size) {
+            Some(shape) => pick_host(tx, t, Firecracker(shape.0, shape.1)),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
 }
 
 fn capacity_name(driver: plan.Driver) -> String {
@@ -815,8 +1008,8 @@ fn schedule(mut tx: store.Tx, t: Tables, now_ms: u64, mut acts: List[Act]) -> Re
             list.push(mut queue, (k, code))
         }
     }
-    let linked = match store.cell_fetch(tx, t.boat_linked) ?=> Store {
-        Some(yes) => yes,
+    let linked = match store.cell_fetch(tx, t.boat_account) ?=> Store {
+        Some(_) => true,
         None => false,
     }
     let mut verdicts = Verdicts(usage: None, by_rank: None)
@@ -828,16 +1021,31 @@ fn schedule(mut tx: store.Tx, t: Tables, now_ms: u64, mut acts: List[Act]) -> Re
         let cause = q.1 & 127
         let mut host: Option[Bytes] = None
         let mut wait: Option[iface.WaitReason] = None
-        if boat {
+        if boat && cause == 6 {
+            // Boat had no ready machine (§4.3 Probe). Until it may be asked again the slot
+            // goes to a host that can take it, or stays as it is.
+            let Some(parked) = store.fetch(tx, t.slots, key) ?=> Store else {
+                fail("waiting index names a missing slot")
+            }
+            if parked.not_before_ms > now_ms {
+                host = spare_host(tx, t, parked.driver)?
+                if let None = host {
+                    retry = sooner(retry, parked.not_before_ms)
+                    continue
+                }
+            }
+        }
+        let to_boat = boat && match host {
+            Some(_) => false,
+            None => true,
+        }
+        if to_boat {
             wait = boat_verdict(tx, t, now_ms, linked, mut verdicts, q.0 .0)?
         }
         if let Some(Quota(_, at)) = wait {
             quota_wait = true
             if at > now_ms {
-                retry = match retry {
-                    Some(r) => Some(if at < r { at } else { r }),
-                    None => Some(at),
-                }
+                retry = sooner(retry, at)
             }
         }
         if let Some(reason) = wait {
@@ -860,11 +1068,19 @@ fn schedule(mut tx: store.Tx, t: Tables, now_ms: u64, mut acts: List[Act]) -> Re
         match wait {
             None => {
                 let mut granted: Slot = clone(slot)
-                granted.host = take host
-                if boat {
+                if to_boat {
+                    let fail_fast = match slot.probe {
+                        Some(frozen) => frozen,
+                        None => match spare_host(tx, t, slot.driver)? {
+                            Some(_) => true,
+                            None => false,
+                        },
+                    }
+                    granted.probe = Some(fail_fast)
                     store.put(mut tx, t.boat_open, key, now_ms) ?=> Store
                     charged(mut verdicts)
                 }
+                granted.host = take host
                 save(mut tx, t, key, Some(clone(slot)), granted)?
                 enter(mut tx, t, now_ms, key, granted, Creating(now_ms), mut acts)?
             },
@@ -998,6 +1214,66 @@ fn bump(mut m: Map[u64, u64], repo: u64, by: u64) {
     map.insert(mut m, repo, had + by)
 }
 
+/// Deletes what is older than its retention when `day` closes (§6.3 Retention): timings,
+/// spans and `Destroyed` slot rows of days more than `KEPT_DAYS` back, and delivery ids
+/// received more than 14 days ago. The `fleet_daily` rows stay.
+fn trim(mut tx: store.Tx, t: Tables, day: u64) -> Result[(), Refusal] {
+    let end = (day + 1) * DAY_MS
+    if day >= KEPT_DAYS {
+        let cut = (day - KEPT_DAYS) * DAY_MS
+        let mut timings: List[(u64, u64, u64)] = list.new()
+        {
+            let mut rows = store.range(tx, t.fleet_timings, Unbounded, Excluded((cut, 0,
+                0))) ?=> Store
+            while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+                list.push(mut timings, k)
+            }
+        }
+        for k in timings {
+            let _ = store.delete(mut tx, t.fleet_timings, k) ?=> Store
+        }
+        let mut spans: List[(u64, SlotKey)] = list.new()
+        {
+            let mut rows = store.range(tx, t.slot_spans, Unbounded, Excluded((cut, zero_key(
+                )))) ?=> Store
+            while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+                list.push(mut spans, k)
+            }
+        }
+        for k in spans {
+            let _ = store.delete(mut tx, t.slot_spans, k) ?=> Store
+        }
+        let mut done: List[(u64, SlotKey)] = list.new()
+        {
+            let mut rows = store.range(tx, t.slots_done, Unbounded, Excluded((cut, zero_key(
+                )))) ?=> Store
+            while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+                list.push(mut done, k)
+            }
+        }
+        for k in done {
+            let _ = store.delete(mut tx, t.slots_done, k) ?=> Store
+            let _ = store.delete(mut tx, t.slots, k.1) ?=> Store
+        }
+    }
+    if end > DELIVERIES_KEPT_MS {
+        let mut old: List[(u64, u64, Bytes)] = list.new()
+        {
+            let mut rows = store.range(tx, t.deliveries_by_received, Unbounded, Excluded((
+                end - DELIVERIES_KEPT_MS, 0, list.new()))) ?=> Store
+            while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+                list.push(mut old, (k.0, k.1, clone(k.2)))
+            }
+        }
+        for k in old {
+            let _ = store.delete(mut tx, t.deliveries, (k.1, clone(k.2))) ?=> Store
+            let _ = store.delete(mut tx, t.deliveries_by_received, (k.0, k.1,
+                clone(k.2))) ?=> Store
+        }
+    }
+    Ok(())
+}
+
 /// Writes the `fleet_daily` rows of `day` and trims the Boat starts of earlier days, which
 /// no window can still count.
 fn close_day(mut tx: store.Tx, t: Tables, day: u64) -> Result[(), Refusal] {
@@ -1039,7 +1315,7 @@ fn close_day(mut tx: store.Tx, t: Tables, day: u64) -> Result[(), Refusal] {
             boat_starts: map.get_or(starts, repo, 0),
             vm_seconds: map.get_or(vm_ms, repo, 0) / 1000)) ?=> Store
     }
-    Ok(())
+    trim(mut tx, t, day)
 }
 
 pub type Util: codec + send {
@@ -1094,12 +1370,12 @@ pub fn host_utilisation(tx: store.Tx, t: Tables, id: Bytes, from_ms: u64, to_ms:
 
 // ---- The agenda: everything due ------------------------------------------------------------
 
-fn next_cron(cron: String, after_ms: u64) -> Option[u64] {
-    let Ok(spec) = std.cron.parse(cron) else {
+fn next_cron(expr: String, after_ms: u64) -> Option[u64] {
+    let Ok(spec) = cron.parse(expr) else {
         return None
     }
     let secs: i64 = option.unwrap(int.try_narrow(after_ms / 1000))
-    let next = std.cron.next_after(spec, secs)?
+    let next = cron.next_after(spec, secs)?
     let at: u64 = option.unwrap(int.try_narrow(next))
     Some(at * 1000)
 }
@@ -1113,12 +1389,22 @@ fn work(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, mut acts: List[A
     let mut again = RESEND_MS
     match slot.state {
         Creating(sent_ms) => match slot.host {
-            Some(host) => list.push(mut acts, HostCreate(clone(host), key, take name)),
+            Some(host) => {
+                let (vcpus, mem_mib) = size_of(slot.driver)
+                list.push(mut acts, HostCreate(clone(host), key, take name, HostVm(vcpus: vcpus,
+                    mem_mib: mem_mib, deadline_ms: slot.token_exp_ms)))
+            },
             None => {
                 let waited = now_ms - sent_ms
+                let fail_fast = match slot.probe {
+                    Some(yes) => yes,
+                    None => false,
+                }
                 if waited < RESEND_HORIZON_MS {
-                    list.push(mut acts, BoatCreate(key, take name, slot.ttl_ms))
-                    if waited > RESEND_MS {
+                    list.push(mut acts, BoatCreate(key, take name, slot.ttl_ms, fail_fast))
+                    if fail_fast {
+                        again = PROBE_RESEND_MS
+                    } else if waited > RESEND_MS {
                         again = if waited < RESEND_MAX_MS { waited } else { RESEND_MAX_MS }
                     }
                     // The last send's deadline passes before the first lookup.
@@ -1134,7 +1420,19 @@ fn work(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, mut acts: List[A
             },
         },
         Destroying(vm, op, _) => match slot.host {
-            Some(host) => list.push(mut acts, HostDestroy(clone(host), key, clone(vm))),
+            Some(host) => {
+                if host_heard(tx, t, host)? {
+                    list.push(mut acts, HostDestroy(clone(host), key, clone(vm)))
+                } else {
+                    // §4.4 Host loss: nobody can be told to destroy the VM. fcd kills it at
+                    // its deadline, and until then the slot keeps its place on the host.
+                    let end = slot.token_exp_ms + HOST_SKEW_MS
+                    if now_ms >= end {
+                        return enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts)
+                    }
+                    again = end - now_ms
+                }
+            },
             None => match op {
                 Some(id) => {
                     again = POLL_MS
@@ -1195,15 +1493,121 @@ fn fire(mut tx: store.Tx, t: Tables, now_ms: u64, at_ms: u64, item: Item, mut ac
     }
 }
 
-/// Runs at the end of every transition: schedules waiting slots, fires every agenda item
-/// that is due, and names the next time `tick` must run.
+// ---- Host loss (§4.4) ----------------------------------------------------------------------
+//
+// A host is heard while `host_seen` has its row; `host_watch` holds the time its silence
+// becomes loss. A lost host can be told nothing, so the kernel sends it nothing: each slot
+// that was `Creating` or `Up` there is reported `Stuck` and waits in `Destroying` for fcd's
+// kill timer, holding its vCPUs and memory, because the VM may be running all that time.
+
+fn host_slots(tx: store.Tx, t: Tables, id: Bytes) -> Result[List[SlotKey], Refusal] {
+    let mut out: List[SlotKey] = list.new()
+    let mut rows = store.range_prefix(tx, t.host_live, id, std.codec.key_bytes()) ?=> Store
+    while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+        list.push(mut out, k.1)
+    }
+    Ok(take out)
+}
+
+fn host_lost(mut tx: store.Tx, t: Tables, now_ms: u64, id: Bytes, mut acts: List[Act]) -> Result[
+    (), Refusal] {
+    for key in host_slots(tx, t, id)? {
+        let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store else {
+            fail("live index names a missing slot")
+        }
+        let next: Option[SlotState] = match slot.state {
+            Creating(_) => Some(Destroying(slot_name(key), None, now_ms)),
+            Up(vm, up_ms) => Some(Destroying(clone(vm), None, up_ms)),
+            _ => None,
+        }
+        if let Some(take state) = next {
+            let mut told: Slot = clone(slot)
+            tell(mut tx, t, now_ms, key, mut told, Stuck("host lost"))?
+            save(mut tx, t, key, Some(clone(slot)), told)?
+            enter(mut tx, t, now_ms, key, told, take state, mut acts)?
+        }
+    }
+    Ok(())
+}
+
+/// Records that a host was heard now. A host that was lost is back: its `Destroying` slots
+/// are destroyed by order again.
+fn heard(mut tx: store.Tx, t: Tables, now_ms: u64, id: Bytes) -> Result[(), Refusal] {
+    match store.fetch(tx, t.host_seen, id) ?=> Store {
+        Some(at) => {
+            if now_ms < at + HOST_SILENT_MS / 3 {
+                return Ok(())
+            }
+            let _ = store.delete(mut tx, t.host_watch, (at + HOST_SILENT_MS, clone(id))) ?=> Store
+        },
+        None => {
+            for key in host_slots(tx, t, id)? {
+                let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store else {
+                    fail("live index names a missing slot")
+                }
+                if let Destroying(_, _, _) = slot.state {
+                    let mut after: Slot = clone(slot)
+                    after.due_ms = Some(now_ms)
+                    save(mut tx, t, key, Some(clone(slot)), after)?
+                }
+            }
+        },
+    }
+    store.put(mut tx, t.host_seen, id, now_ms) ?=> Store
+    Ok(store.put(mut tx, t.host_watch, (now_ms + HOST_SILENT_MS, clone(id)), 0) ?=> Store)
+}
+
+fn unwatch(mut tx: store.Tx, t: Tables, id: Bytes) -> Result[(), Refusal] {
+    if let Some(at) = store.fetch(tx, t.host_seen, id) ?=> Store {
+        let _ = store.delete(mut tx, t.host_watch, (at + HOST_SILENT_MS, clone(id))) ?=> Store
+        let _ = store.delete(mut tx, t.host_seen, id) ?=> Store
+    }
+    Ok(())
+}
+
+/// Declares every host lost whose silence has lasted `HOST_SILENT_MS`, and returns the
+/// next time one may. A watch found long overdue means this Place itself was not running,
+/// so it could not have heard the host: that host gets the full time again.
+fn silent_hosts(mut tx: store.Tx, t: Tables, now_ms: u64, mut acts: List[Act]) -> Result[Option[
+    u64], Refusal] {
+    let mut due: List[(u64, Bytes)] = list.new()
+    let mut next: Option[u64] = None
+    {
+        let mut rows = store.range(tx, t.host_watch, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k.0 > now_ms {
+                next = Some(k.0)
+                break
+            }
+            list.push(mut due, (k.0, clone(k.1)))
+        }
+    }
+    for k in due {
+        let _ = store.delete(mut tx, t.host_watch, (k.0, clone(k.1))) ?=> Store
+        if now_ms >= k.0 + HOST_SILENT_MS / 3 {
+            store.put(mut tx, t.host_seen, k.1, now_ms) ?=> Store
+            store.put(mut tx, t.host_watch, (now_ms + HOST_SILENT_MS, clone(k.1)), 0) ?=> Store
+            next = sooner(next, now_ms + HOST_SILENT_MS)
+        } else {
+            let _ = store.delete(mut tx, t.host_seen, k.1) ?=> Store
+            host_lost(mut tx, t, now_ms, k.1, mut acts)?
+        }
+    }
+    Ok(next)
+}
+
+/// Runs at the end of every transition: declares silent hosts lost, schedules waiting
+/// slots, fires every agenda item that is due, and names the next time `tick` must run.
 fn finish(mut tx: store.Tx, t: Tables, now_ms: u64, mut acts: List[Act]) -> Result[(), Refusal] {
     if let None = store.cell_fetch(tx, t.open_day) ?=> Store {
         store.cell_set(mut tx, t.open_day, day_of(now_ms)) ?=> Store
         arm(mut tx, t, (day_of(now_ms) + 1) * DAY_MS, DayClose)?
     }
-    let retry = schedule(mut tx, t, now_ms, mut acts)?
-    let mut wake = retry
+    let watch = silent_hosts(mut tx, t, now_ms, mut acts)?
+    let mut wake = schedule(mut tx, t, now_ms, mut acts)?
+    if let Some(at) = watch {
+        wake = sooner(wake, at)
+    }
     loop {
         let mut due: List[(u64, u8, SlotKey)] = list.new()
         let mut later: Option[u64] = None
@@ -1219,10 +1623,7 @@ fn finish(mut tx: store.Tx, t: Tables, now_ms: u64, mut acts: List[Act]) -> Resu
         }
         if list.len(due) == 0 {
             if let Some(at) = later {
-                wake = match wake {
-                    Some(w) => Some(if at < w { at } else { w }),
-                    None => Some(at),
-                }
+                wake = sooner(wake, at)
             }
             break
         }
@@ -1247,25 +1648,296 @@ pub fn tick(mut tx: store.Tx, t: Tables, now_ms: u64, take _input: ()) -> Result
 }
 
 pub type HostEnrol: codec + send {
+    by: iface.Subject,
     id: Bytes,
     host: Host
 }
 
-/// Enrols a host or replaces its row (labels, size, `Draining`, `Gone`).
+/// A fleet admin enrols a host or replaces its row (labels, size, `Draining`, `Gone`).
+/// `Draining` takes no new slot and keeps its VMs until they are released. `Gone` is a
+/// lost host (§4.4 Host loss).
 pub fn host_put(mut tx: store.Tx, t: Tables, now_ms: u64, input: HostEnrol) -> Result[List[Act],
     Refusal] {
+    require_admin(tx, t, input.by)?
+    let was_on = match store.fetch(tx, t.hosts, input.id) ?=> Store {
+        Some(old) => match old.state {
+            Gone => false,
+            _ => true,
+        },
+        None => false,
+    }
     store.put(mut tx, t.hosts, input.id, input.host) ?=> Store
+    let mut acts: List[Act] = list.new()
+    match input.host.state {
+        Gone => {
+            unwatch(mut tx, t, input.id)?
+            host_lost(mut tx, t, now_ms, input.id, mut acts)?
+        },
+        _ => {
+            if !was_on {
+                heard(mut tx, t, now_ms, input.id)?
+            }
+        },
+    }
+    finish(mut tx, t, now_ms, mut acts)?
+    Ok(take acts)
+}
+
+/// hostd on an enrolled host reached this Place (it claimed its queue or completed an
+/// order).
+pub fn host_alive(mut tx: store.Tx, t: Tables, now_ms: u64, id: Bytes) -> Result[List[Act],
+    Refusal] {
+    let Some(host) = store.fetch(tx, t.hosts, id) ?=> Store else {
+        return Error(UnknownHost)
+    }
+    if let Gone = host.state {
+        return Error(UnknownHost)
+    }
+    heard(mut tx, t, now_ms, id)?
     tick(mut tx, t, now_ms, ())
 }
 
-/// Records whether a Boat account is linked (§4.3). Without one every Boat slot waits.
-pub fn boat_link(mut tx: store.Tx, t: Tables, now_ms: u64, linked: bool) -> Result[List[Act],
+// ---- People and permission (§6.5, §6.6) -----------------------------------------------------
+
+fn perm_rank(p: iface.Permission) -> u8 {
+    match p {
+        Read => 0,
+        Write => 1,
+        Maintain => 2,
+        Admin => 3,
+    }
+}
+
+pub fn allows(have: Option[iface.Permission], need: iface.Permission) -> bool {
+    match have {
+        Some(p) => perm_rank(p) >= perm_rank(need),
+        None => false,
+    }
+}
+
+/// What `subject` may do in `repo`: the permission of its `members` row.
+pub fn permission(tx: store.Tx, t: Tables, repo: u64, subject: iface.Subject) -> Result[Option[
+    iface.Permission], Refusal] {
+    match store.fetch(tx, t.members, (repo, clone(subject.id))) ?=> Store {
+        Some(row) => Ok(Some(row.permission)),
+        None => Ok(None),
+    }
+}
+
+pub fn is_admin(tx: store.Tx, t: Tables, subject: iface.Subject) -> Result[bool, Refusal] {
+    match store.fetch(tx, t.admins, subject.id) ?=> Store {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+fn require_admin(tx: store.Tx, t: Tables, by: iface.Subject) -> Result[(), Refusal] {
+    if is_admin(tx, t, by)? { Ok(()) } else { Error(Forbidden) }
+}
+
+fn require(tx: store.Tx, t: Tables, repo: u64, by: iface.Subject, need: iface.Permission) -> Result[
+    (), Refusal] {
+    if allows(permission(tx, t, repo, by)?, need) { Ok(()) } else { Error(Forbidden) }
+}
+
+/// Writes or deletes one `members` row under the next version and posts it to the
+/// repository's mirror (§1.3 `member`).
+fn write_member(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64, subject: String,
+    email: String, grant: Option[iface.Permission], by: String) -> Result[(), Refusal] {
+    let version = match store.cell_fetch(tx, t.member_version) ?=> Store {
+        Some(n) => n + 1,
+        None => 1,
+    }
+    store.cell_set(mut tx, t.member_version, version) ?=> Store
+    match grant {
+        Some(p) => {
+            store.put(mut tx, t.members, (repo, clone(subject)), MemberRow(email: clone(email),
+                permission: p, version: version, set_by: clone(by), set_ms: now_ms)) ?=> Store
+            store.put(mut tx, t.members_by_subject, (clone(subject), repo), 0) ?=> Store
+        },
+        None => {
+            let _ = store.delete(mut tx, t.members, (repo, clone(subject))) ?=> Store
+            let _ = store.delete(mut tx, t.members_by_subject, (clone(subject), repo)) ?=> Store
+        },
+    }
+    post(mut tx, t, now_ms, repo, Member(iface.Subject(id: clone(subject)), clone(email), grant,
+        version))
+}
+
+/// Whether the repository has an `Admin` other than `subject`.
+fn other_admin(tx: store.Tx, t: Tables, repo: u64, subject: String) -> Result[bool, Refusal] {
+    let mut rows = store.range(tx, t.members, Included((repo, "")), Excluded((repo + 1,
+        ""))) ?=> Store
+    while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+        if let Admin = row.permission {
+            if k.1 != subject {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub type MemberSet: codec + send {
+    by: iface.Subject,
+    repo: u64,
+    email: String,
+    grant: Option[iface.Permission]
+}
+
+/// A repository `Admin` grants, changes or removes (`grant: None`) a member by email. The
+/// row binds to a subject at once if that email has signed in, otherwise at its first
+/// sign-in. A change that would leave the repository without an `Admin` is refused.
+pub fn member_set(mut tx: store.Tx, t: Tables, now_ms: u64, input: MemberSet) -> Result[List[Act],
     Refusal] {
-    store.cell_set(mut tx, t.boat_linked, linked) ?=> Store
+    let _ = repo_row(tx, t, input.repo)?
+    require(tx, t, input.repo, input.by, Admin)?
+    let email = string.to_lower(input.email)
+    match store.fetch(tx, t.people, email) ?=> Store {
+        Some(subject) => {
+            let was_admin = match store.fetch(tx, t.members, (input.repo,
+                clone(subject))) ?=> Store {
+                Some(row) => perm_rank(row.permission) == 3,
+                None => false,
+            }
+            let stays_admin = match input.grant {
+                Some(p) => perm_rank(p) == 3,
+                None => false,
+            }
+            if was_admin && !stays_admin && !other_admin(tx, t, input.repo, subject)? {
+                return Error(LastAdmin)
+            }
+            write_member(mut tx, t, now_ms, input.repo, subject, email, input.grant,
+                input.by.id)?
+        },
+        None => match input.grant {
+            Some(p) => store.put(mut tx, t.members_pending, (clone(email), input.repo), Pending(
+                permission: p, set_by: clone(input.by.id), set_ms: now_ms)) ?=> Store,
+            None => {
+                let _ = store.delete(mut tx, t.members_pending, (clone(email),
+                    input.repo)) ?=> Store
+            },
+        },
+    }
     tick(mut tx, t, now_ms, ())
 }
+
+pub type SignIn: codec + send {
+    subject: iface.Subject,
+    email: String
+}
+
+/// A person signed in with a verified email (§6.5): every grant waiting for that email
+/// becomes a `members` row of the subject.
+pub fn signed_in(mut tx: store.Tx, t: Tables, now_ms: u64, input: SignIn) -> Result[List[Act],
+    Refusal] {
+    let email = string.to_lower(input.email)
+    store.put(mut tx, t.people, email, input.subject.id) ?=> Store
+    let mut waiting: List[(u64, Pending)] = list.new()
+    {
+        let mut rows = store.range_prefix(tx, t.members_pending, email,
+            std.codec.key_string()) ?=> Store
+        while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut waiting, (k.1, clone(row)))
+        }
+    }
+    for w in waiting {
+        let _ = store.delete(mut tx, t.members_pending, (clone(email), w.0)) ?=> Store
+        write_member(mut tx, t, now_ms, w.0, input.subject.id, email, Some(w.1 .permission),
+            w.1 .set_by)?
+    }
+    tick(mut tx, t, now_ms, ())
+}
+
+pub type AdminName: codec + send {
+    subject: iface.Subject,
+    email: String
+}
+
+/// The operator names a fleet administrator from the Directory's own host. No caller is
+/// checked: this is how the first one comes to be.
+pub fn admin_seed(mut tx: store.Tx, t: Tables, now_ms: u64, input: AdminName) -> Result[(),
+    Refusal] {
+    Ok(store.put(mut tx, t.admins, input.subject.id, AdminRow(email: string.to_lower(input.email),
+        set_by: "operator", set_ms: now_ms)) ?=> Store)
+}
+
+pub type AdminSet: codec + send {
+    by: iface.Subject,
+    who: AdminName,
+    on: bool
+}
+
+/// A fleet administrator adds or removes another. The last one cannot be removed.
+pub fn admin_set(mut tx: store.Tx, t: Tables, now_ms: u64, input: AdminSet) -> Result[(),
+    Refusal] {
+    require_admin(tx, t, input.by)?
+    if input.on {
+        return Ok(store.put(mut tx, t.admins, input.who.subject.id, AdminRow(
+            email: string.to_lower(input.who.email), set_by: clone(input.by.id),
+            set_ms: now_ms)) ?=> Store)
+    }
+    if is_admin(tx, t, input.who.subject)? {
+        if store.count(tx, t.admins, Unbounded, Unbounded) ?=> Store == 1 {
+            return Error(LastAdmin)
+        }
+        let _ = store.delete(mut tx, t.admins, input.who.subject.id) ?=> Store
+    }
+    Ok(())
+}
+
+// ---- Boat account (§4.3) ---------------------------------------------------------------------
+
+pub type BoatConnect: codec + send {
+    by: iface.Subject,
+    org: String,
+    access: Bytes,
+    refresh: Bytes,
+    scopes: List[String],
+    expires_ms: u64
+}
+
+/// A fleet admin linked the boat.dev account. Without one every Boat slot waits.
+pub fn boat_connect(mut tx: store.Tx, t: Tables, now_ms: u64, input: BoatConnect) -> Result[List[
+    Act], Refusal] {
+    require_admin(tx, t, input.by)?
+    store.cell_set(mut tx, t.boat_account, BoatAccount(org: clone(input.org),
+        access: clone(input.access), refresh: clone(input.refresh), scopes: clone(input.scopes),
+        expires_ms: input.expires_ms, linked_by: clone(input.by.id))) ?=> Store
+    tick(mut tx, t, now_ms, ())
+}
+
+pub type BoatTokens: codec + send {
+    access: Bytes,
+    refresh: Bytes,
+    expires_ms: u64
+}
+
+/// The driver refreshed the access token. With no linked account this changes nothing.
+pub fn boat_refreshed(mut tx: store.Tx, t: Tables, _now_ms: u64, input: BoatTokens) -> Result[(),
+    Refusal] {
+    if let Some(row) = store.cell_fetch(tx, t.boat_account) ?=> Store {
+        let mut next: BoatAccount = clone(row)
+        next.access = clone(input.access)
+        next.refresh = clone(input.refresh)
+        next.expires_ms = input.expires_ms
+        store.cell_set(mut tx, t.boat_account, next) ?=> Store
+    }
+    Ok(())
+}
+
+/// A fleet admin unlinked the account: the row is deleted.
+pub fn boat_disconnect(mut tx: store.Tx, t: Tables, now_ms: u64, by: iface.Subject) -> Result[List[
+    Act], Refusal] {
+    require_admin(tx, t, by)?
+    store.cell_clear(mut tx, t.boat_account) ?=> Store
+    tick(mut tx, t, now_ms, ())
+}
+
+// ---- Repositories (§3.7) ---------------------------------------------------------------------
 
 pub type RepoAdd: codec + send {
+    by: iface.Subject,
     slug: String,
     git_url: String,
     public: bool,
@@ -1274,10 +1946,14 @@ pub type RepoAdd: codec + send {
     webhook_secret: Bytes
 }
 
-/// Allocates the next repository id and writes its row in `Creating` (§3.7). Re-adding a
-/// `Removed` slug keeps the id and bumps the epoch.
-pub fn repo_add(mut tx: store.Tx, t: Tables, _now_ms: u64, input: RepoAdd) -> Result[u64,
+/// A fleet admin adds a repository: allocates the next repository id, writes its row in
+/// `Creating` (§3.7) and makes the admin its first `Admin` member. Re-adding a `Removed`
+/// slug keeps the id and bumps the epoch.
+pub fn repo_add(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoAdd) -> Result[u64,
     Refusal] {
+    let Some(admin) = store.fetch(tx, t.admins, input.by.id) ?=> Store else {
+        return Error(Forbidden)
+    }
     let mut epoch: u32 = 1
     let id = match store.fetch(tx, t.repo_slugs, input.slug) ?=> Store {
         Some(known) => {
@@ -1303,6 +1979,7 @@ pub fn repo_add(mut tx: store.Tx, t: Tables, _now_ms: u64, input: RepoAdd) -> Re
         epoch: epoch, place_key: None, reach: None, state: Creating, public: input.public,
         default_branch: clone(input.default_branch), trusted_refs: clone(input.trusted_refs),
         webhook_secret: clone(input.webhook_secret), claiming: false)) ?=> Store
+    write_member(mut tx, t, now_ms, id, input.by.id, admin.email, Some(Admin), input.by.id)?
     Ok(id)
 }
 
@@ -1322,14 +1999,16 @@ pub type RepoReach: codec + send {
     reach: String
 }
 
-/// `places.ensure` answered: the repository is `Active` at `reach`.
-pub fn repo_activate(mut tx: store.Tx, t: Tables, _now_ms: u64, input: RepoReach) -> Result[(),
-    Refusal] {
+/// `places.ensure` answered: the repository is `Active` at `reach`. What waits in the outbox
+/// for it (its first `member` row) is sent now.
+pub fn repo_activate(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoReach) -> Result[List[
+    Act], Refusal] {
     let mut row = repo_row(tx, t, input.repo)?
     row.state = Active
     row.place_key = Some(clone(input.place_key))
     row.reach = Some(clone(input.reach))
-    Ok(store.put(mut tx, t.repos, input.repo, row) ?=> Store)
+    store.put(mut tx, t.repos, input.repo, row) ?=> Store
+    tick(mut tx, t, now_ms, ())
 }
 
 /// An `ingest` or an observatory action reached the repository: claim its queue again.
@@ -1350,6 +2029,8 @@ fn release(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, slot: Slot, m
         },
         Up(vm, up_ms) => enter(mut tx, t, now_ms, key, slot, Destroying(clone(vm), None, up_ms),
             mut acts),
+        // A refused create made no VM.
+        Stuck(_) => enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts),
         _ => Ok(()),
     }
 }
@@ -1364,10 +2045,17 @@ fn repo_slots(tx: store.Tx, t: Tables, repo: u64) -> Result[List[SlotKey], Refus
     Ok(take out)
 }
 
-/// `fank repo remove`: the row becomes `Removed`, every live slot is released and the
-/// repository's schedules and undelivered messages are dropped.
-pub fn repo_remove(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64) -> Result[List[Act],
+pub type RepoRef: codec + send {
+    by: iface.Subject,
+    repo: u64
+}
+
+/// `fank repo remove` by a fleet admin: the row becomes `Removed`, every live slot is
+/// released, and the repository's schedules, members and secrets are deleted.
+pub fn repo_remove(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoRef) -> Result[List[Act],
     Refusal] {
+    require_admin(tx, t, input.by)?
+    let repo = input.repo
     let mut row = repo_row(tx, t, repo)?
     row.state = Removed
     row.claiming = false
@@ -1378,8 +2066,127 @@ pub fn repo_remove(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64) -> Resul
         release(mut tx, t, now_ms, key, slot, mut acts)?
     }
     replace_crons(mut tx, t, now_ms, repo, list.new())?
+    let mut subjects: List[String] = list.new()
+    {
+        let mut rows = store.range(tx, t.members, Included((repo, "")), Excluded((repo + 1,
+            ""))) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut subjects, clone(k.1))
+        }
+    }
+    for subject in subjects {
+        let _ = store.delete(mut tx, t.members, (repo, clone(subject))) ?=> Store
+        let _ = store.delete(mut tx, t.members_by_subject, (clone(subject), repo)) ?=> Store
+    }
+    let mut emails: List[String] = list.new()
+    {
+        let mut rows = store.range(tx, t.members_pending, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k.1 == repo {
+                list.push(mut emails, clone(k.0))
+            }
+        }
+    }
+    for email in emails {
+        let _ = store.delete(mut tx, t.members_pending, (clone(email), repo)) ?=> Store
+    }
+    let mut names: List[String] = list.new()
+    {
+        let mut rows = store.range(tx, t.secrets, Included((repo, "")), Excluded((repo + 1,
+            ""))) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut names, clone(k.1))
+        }
+    }
+    for name in names {
+        let _ = store.delete(mut tx, t.secrets, (repo, clone(name))) ?=> Store
+    }
     finish(mut tx, t, now_ms, mut acts)?
     Ok(take acts)
+}
+
+pub type WebhookRotate: codec + send {
+    by: iface.Subject,
+    repo: u64,
+    secret: Bytes
+}
+
+/// A repository `Admin` replaces the webhook secret (wrapped) (§3.3).
+pub fn webhook_rotate(mut tx: store.Tx, t: Tables, _now_ms: u64, input: WebhookRotate) -> Result[
+    (), Refusal] {
+    let mut row = repo_row(tx, t, input.repo)?
+    require(tx, t, input.repo, input.by, Admin)?
+    row.webhook_secret = clone(input.secret)
+    Ok(store.put(mut tx, t.repos, input.repo, row) ?=> Store)
+}
+
+// ---- Secrets (§4.5) --------------------------------------------------------------------------
+
+pub type SecretSet: codec + send {
+    by: iface.Subject,
+    repo: u64,
+    name: String,
+    wrapped: Bytes,
+    host: String,
+    inject: plan.Inject
+}
+
+/// A repository `Admin` sets a secret. The shell seals and wraps the value before the
+/// transaction; a new value gets the next version.
+pub fn secret_set(mut tx: store.Tx, t: Tables, now_ms: u64, input: SecretSet) -> Result[(),
+    Refusal] {
+    let _ = repo_row(tx, t, input.repo)?
+    require(tx, t, input.repo, input.by, Admin)?
+    let version = match store.fetch(tx, t.secrets, (input.repo, clone(input.name))) ?=> Store {
+        Some(old) => old.version + 1,
+        None => 1,
+    }
+    Ok(store.put(mut tx, t.secrets, (input.repo, clone(input.name)), SecretRow(
+        wrapped: clone(input.wrapped), host: clone(input.host), inject: clone(input.inject),
+        version: version, set_by: clone(input.by.id), set_ms: now_ms)) ?=> Store)
+}
+
+pub type SecretName: codec + send {
+    by: iface.Subject,
+    repo: u64,
+    name: String
+}
+
+pub fn secret_delete(mut tx: store.Tx, t: Tables, _now_ms: u64, input: SecretName) -> Result[(),
+    Refusal] {
+    let _ = repo_row(tx, t, input.repo)?
+    require(tx, t, input.repo, input.by, Admin)?
+    let _ = store.delete(mut tx, t.secrets, (input.repo, clone(input.name))) ?=> Store
+    Ok(())
+}
+
+// ---- Webhook deliveries (§3.3) ---------------------------------------------------------------
+
+pub type Hook: codec + send {
+    repo: u64,
+    /// The forge's delivery id.
+    id: Bytes,
+    kind: String,
+    /// The parsed push or pull-request event; `None` for any other kind.
+    event: Option[iface.ForgeEvent]
+}
+
+/// A webhook delivery whose signature the shell has verified. The first delivery of an id
+/// to a repository records it and posts its event to the `Repo` Place; a repeat changes
+/// nothing.
+pub fn delivery(mut tx: store.Tx, t: Tables, now_ms: u64, input: Hook) -> Result[List[Act],
+    Refusal] {
+    let _ = repo_row(tx, t, input.repo)?
+    if let None = store.fetch(tx, t.deliveries, (input.repo, clone(input.id))) ?=> Store {
+        store.put(mut tx, t.deliveries, (input.repo, clone(input.id)), DeliveryRow(
+            received_ms: now_ms, kind: clone(input.kind), forwarded: false)) ?=> Store
+        store.put(mut tx, t.deliveries_by_received, (now_ms, input.repo, clone(input.id)),
+            0) ?=> Store
+        if let Some(event) = input.event {
+            post(mut tx, t, now_ms, input.repo, Ingest(clone(event)))?
+        }
+    }
+    tick(mut tx, t, now_ms, ())
 }
 
 fn replace_crons(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64, crons: List[
@@ -1393,7 +2200,7 @@ fn replace_crons(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64, crons: Lis
         }
     }
     for c in crons {
-        if let Error(_) = std.cron.parse(c.cron) {
+        if let Error(_) = cron.parse(c.cron) {
             return Error(BadCron(c.schedule))
         }
     }
@@ -1454,8 +2261,8 @@ fn is_trimmed(tx: store.Tx, t: Tables, repo: u64, run: u64) -> Result[bool, Refu
     Ok(newer >= HEADS_KEPT)
 }
 
-fn head(mut tx: store.Tx, t: Tables, repo: u64, run: u64, s: iface.RunSummary) -> Result[(),
-    Refusal] {
+fn head(mut tx: store.Tx, t: Tables, now_ms: u64, repo: u64, run: u64, s: iface.RunSummary) -> Result[
+    (), Refusal] {
     let known = store.fetch(tx, t.run_heads, (repo, run)) ?=> Store
     let done = is_terminal(s.outcome)
     match known {
@@ -1479,6 +2286,11 @@ fn head(mut tx: store.Tx, t: Tables, repo: u64, run: u64, s: iface.RunSummary) -
     store.put(mut tx, t.heads_by_updated, (s.updated_ms, repo, run), 0) ?=> Store
     if !done {
         return Ok(())
+    }
+    // §6.3 Retention: a report that arrives more than `KEPT_DAYS` days after its run's day
+    // is not counted. That day's timings may be trimmed, and its `fleet_daily` row stands.
+    if day_of(s.updated_ms) + KEPT_DAYS < day_of(now_ms) {
+        return trim_heads(mut tx, t, repo)
     }
     store.put(mut tx, t.fleet_timings, (s.updated_ms, repo, run), Timing(outcome: s.outcome,
         queue_ms: s.queue_ms, boot_ms: s.boot_ms, exec_ms: s.exec_ms, steps: s.steps,
@@ -1515,7 +2327,7 @@ pub fn effect(mut tx: store.Tx, t: Tables, now_ms: u64, input: EffectItem) -> Re
                 save(mut tx, t, key, None, Slot(driver: clone(req.driver), class: req.class,
                     state: Waiting(Probe), host: None, policy: clone(req.policy),
                     ttl_ms: req.ttl_ms, token_exp_ms: 0, submitted_ms: now_ms, released: false,
-                    unannounced: true, due_ms: None, events: 0))?
+                    unannounced: true, probe: None, not_before_ms: 0, due_ms: None, events: 0))?
             }
             list.push(mut acts, Reply(Accepted))
         },
@@ -1530,7 +2342,7 @@ pub fn effect(mut tx: store.Tx, t: Tables, now_ms: u64, input: EffectItem) -> Re
                         raw: list.new(), egress: list.new(), cas_read: list.new(),
                         cas_write: Shared, cas_quota_bytes: 0, oidc: None), ttl_ms: 0,
                         token_exp_ms: 0, submitted_ms: now_ms, released: true, unannounced: false,
-                        due_ms: None, events: 0)
+                        probe: None, not_before_ms: 0, due_ms: None, events: 0)
                     save(mut tx, t, key, None, tomb)?
                     enter(mut tx, t, now_ms, key, tomb, Destroyed(now_ms), mut acts)?
                 },
@@ -1551,7 +2363,7 @@ pub fn effect(mut tx: store.Tx, t: Tables, now_ms: u64, input: EffectItem) -> Re
             list.push(mut acts, Reply(Narrowed))
         },
         Head(run, summary) => {
-            head(mut tx, t, repo, run, summary)?
+            head(mut tx, t, now_ms, repo, run, summary)?
             list.push(mut acts, Reply(Done))
         },
         Schedules(crons) => {
@@ -1566,6 +2378,17 @@ pub fn effect(mut tx: store.Tx, t: Tables, now_ms: u64, input: EffectItem) -> Re
     }
     finish(mut tx, t, now_ms, mut acts)?
     Ok(take acts)
+}
+
+/// A create was refused and made nothing. A pack already released has no use for the
+/// slot; otherwise the slot is `Stuck` until its pack releases it.
+fn refused(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, slot: Slot, reason: String,
+    mut acts: List[Act]) -> Result[(), Refusal] {
+    if slot.released {
+        enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts)
+    } else {
+        enter(mut tx, t, now_ms, key, slot, Stuck(clone(reason)), mut acts)
+    }
 }
 
 fn boat_up(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey, slot: Slot, vm: String,
@@ -1587,7 +2410,7 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
         BoatCreated(key, vm) => {
             if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
                 if let Creating(_) = slot.state {
-                    if is_boat(slot.driver) {
+                    if on_boat(slot) {
                         boat_up(mut tx, t, now_ms, key, slot, vm, mut acts)?
                     }
                 }
@@ -1596,9 +2419,28 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
         BoatRefused(key, reason) => {
             if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
                 if let Creating(_) = slot.state {
-                    if is_boat(slot.driver) {
+                    if on_boat(slot) {
                         settle_charge(mut tx, t, now_ms, key, false)?
-                        enter(mut tx, t, now_ms, key, slot, Stuck(clone(reason)), mut acts)?
+                        refused(mut tx, t, now_ms, key, slot, reason, mut acts)?
+                    }
+                }
+            }
+        },
+        BoatNoMachine(key) => {
+            if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
+                if let Creating(_) = slot.state {
+                    if on_boat(slot) {
+                        settle_charge(mut tx, t, now_ms, key, false)?
+                        if slot.released {
+                            enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts)?
+                        } else {
+                            let mut parked: Slot = clone(slot)
+                            parked.not_before_ms = now_ms + PROBE_MS
+                            parked.unannounced = false
+                            tell(mut tx, t, now_ms, key, mut parked, Waiting(Probe))?
+                            save(mut tx, t, key, Some(clone(slot)), parked)?
+                            enter(mut tx, t, now_ms, key, parked, Waiting(Probe), mut acts)?
+                        }
                     }
                 }
             }
@@ -1606,7 +2448,7 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
         BoatFound(key, vms) => {
             if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
                 if let Creating(sent_ms) = slot.state {
-                    if is_boat(slot.driver) {
+                    if on_boat(slot) {
                         if list.len(vms) == 1 {
                             boat_up(mut tx, t, now_ms, key, slot, vms[0], mut acts)?
                         } else if list.len(vms) > 1 {
@@ -1665,7 +2507,7 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
         HostUp(key) => {
             if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
                 if let Creating(_) = slot.state {
-                    if !is_boat(slot.driver) {
+                    if !on_boat(slot) {
                         let vm = slot_name(key)
                         if slot.released {
                             enter(mut tx, t, now_ms, key, slot, Destroying(take vm, None, now_ms),
@@ -1680,8 +2522,8 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
         HostRefused(key, reason) => {
             if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
                 if let Creating(_) = slot.state {
-                    if !is_boat(slot.driver) {
-                        enter(mut tx, t, now_ms, key, slot, Stuck(clone(reason)), mut acts)?
+                    if !on_boat(slot) {
+                        refused(mut tx, t, now_ms, key, slot, reason, mut acts)?
                     }
                 }
             }
@@ -1689,7 +2531,7 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
         HostDestroyed(key) => {
             if let Some(slot) = store.fetch(tx, t.slots, key) ?=> Store {
                 if let Destroying(_, _, _) = slot.state {
-                    if !is_boat(slot.driver) {
+                    if !on_boat(slot) {
                         enter(mut tx, t, now_ms, key, slot, Destroyed(now_ms), mut acts)?
                     }
                 }
@@ -1697,6 +2539,16 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
         },
         Delivered(id) => {
             if let Some(out) = store.fetch(tx, t.outbox, id) ?=> Store {
+                if let Ingest(event) = out.item {
+                    if let Delivery(hook) = event.key {
+                        if let Some(row) = store.fetch(tx, t.deliveries, (out.repo,
+                            clone(hook))) ?=> Store {
+                            store.put(mut tx, t.deliveries, (out.repo, clone(hook)), DeliveryRow(
+                                received_ms: row.received_ms, kind: clone(row.kind),
+                                forwarded: true)) ?=> Store
+                        }
+                    }
+                }
                 disarm(mut tx, t, out.due_ms, Outbox(id))?
                 let _ = store.delete(mut tx, t.outbox, id) ?=> Store
             }
@@ -1706,8 +2558,9 @@ pub fn outcome(mut tx: store.Tx, t: Tables, now_ms: u64, input: Outcome) -> Resu
     Ok(take acts)
 }
 
-/// The operator confirms that an `Ambiguous` or `Blocked` slot has no VM left: the slot
-/// is `Destroyed` and its capacity is free again.
+/// The operator confirms that an `Ambiguous` or `Blocked` slot, or a slot waiting out a
+/// lost host's deadline, has no VM left: the slot is `Destroyed` and its capacity is free
+/// again.
 pub fn operator_clear(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey) -> Result[List[Act],
     Refusal] {
     let mut acts: List[Act] = list.new()
@@ -1715,6 +2568,10 @@ pub fn operator_clear(mut tx: store.Tx, t: Tables, now_ms: u64, key: SlotKey) ->
         let held = match slot.state {
             Ambiguous => true,
             Blocked(_, _) => true,
+            Destroying(_, _, _) => match slot.host {
+                Some(host) => !host_heard(tx, t, host)?,
+                None => false,
+            },
             _ => false,
         }
         if held {
