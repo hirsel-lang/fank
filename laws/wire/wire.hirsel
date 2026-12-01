@@ -244,8 +244,8 @@ type ListedReach: codec + send {
 /// `PlaceKey`, so the stand-in is its encoding.
 fn reach_at(base: String) -> places.Reach {
     let mut raw: Bytes = list.new()
-    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[ListedReach]), mut raw,
-        ListedReach(place: ListedKey(text: string.from("place-1")), base: string.from(base)))
+    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[ListedReach]), mut raw, ListedReach(
+        place: ListedKey(text: string.from("place-1")), base: string.from(base)))
     result.unwrap(std.codec.decode((std.codec.of() : std.codec.Codec[places.Reach]), raw))
 }
 

@@ -520,14 +520,13 @@ pub fn config(c: Clock, r: Random, tasks: Tasks, take front: std.http_front.Fron
     }
     runner.HttpPlaceConfig(backing: runner.memory_backing(), options: store.writer_opening(Memory,
         268435456u64, store.default_settings()), selection: Reopen, place: registered,
-        schema: code.describe(schema), front: take front, raw: take raw,
-        managed: routes(dev), http: http(), err, relay: runner.RelayConfig(http_max: 16u64,
-        sends_max: 16u64, positions_max: 16u64, arg_max: 4096u64), grants: Some(take grants),
-        triggers: None, clock: c, tasks, random: r, n_place: 4194304u64,
-        allowances: runner.HttpAllowances(publisher_bytes: Some(160u64 * MIB), server_bytes: Some(
-        256u64 * MIB), state_bytes: Some(4194304u64), request_bytes: Some(2097152u64),
-        subscription_read_bytes: Some(SUBSCRIPTION_READ_BYTES), frame_bytes: Some(524288u64),
-        stream_queue: Some(4u64)))
+        schema: code.describe(schema), front: take front, raw: take raw, managed: routes(dev),
+        http: http(), err, relay: runner.RelayConfig(http_max: 16u64, sends_max: 16u64,
+        positions_max: 16u64, arg_max: 4096u64), grants: Some(take grants), triggers: None,
+        clock: c, tasks, random: r, n_place: 4194304u64, allowances: runner.HttpAllowances(
+        publisher_bytes: Some(160u64 * MIB), server_bytes: Some(256u64 * MIB), state_bytes: Some(
+        4194304u64), request_bytes: Some(2097152u64), subscription_read_bytes: Some(
+        SUBSCRIPTION_READ_BYTES), frame_bytes: Some(524288u64), stream_queue: Some(4u64)))
 }
 
 // ---------------------------------------------------------------- page shells (§6.1)

@@ -1,8 +1,6 @@
 // Wire types shared by fank's Places, kernels, broker and agent (docs/SPEC.md §1.3, §4.2,
 // §4.5). Every type here crosses a Place or process boundary, so every one is `codec`.
-
 // ---- Identity and permission (§6.5) -------------------------------------------------------
-
 /// `"google:" ‖ sub`, the principal of a session.
 pub type Subject: codec + send {
     id: String
@@ -11,7 +9,6 @@ pub type Subject: codec + send {
 pub type Permission: codec + send = Read | Write | Maintain | Admin
 
 // ---- Triggers (§1.3, §3.3) -------------------------------------------------------------------
-
 pub type EventKey: codec + send = Delivery(Bytes) | Manual(Bytes) | Tick(u32, u64)
 
 pub type PrAction: codec + send = Opened | Synchronize | Reopened | Closed
@@ -41,8 +38,8 @@ pub type ManualBody: codec + send {
     sha: Option[plan.Sha]
 }
 
-pub type EventBody: codec + send = Push(PushBody) | PullRequest(PrBody) | Manual(ManualBody) |
-    Schedule(u32)
+pub type EventBody: codec + send = Push(PushBody) | PullRequest(PrBody) | Manual(ManualBody)
+    | Schedule(u32)
 
 /// The one trigger shape, whatever its source: signed webhook, `fank run` or schedule.
 pub type ForgeEvent: codec + send {
@@ -52,7 +49,6 @@ pub type ForgeEvent: codec + send {
 }
 
 // ---- Packs and steps (§3.2, §4.2) ------------------------------------------------------------
-
 /// One generation of one pack of one run; the subject of a pack token.
 pub type PackRef: codec + send {
     run: u64,
@@ -115,7 +111,6 @@ pub type StepSpec: codec + send {
 }
 
 // ---- Broker policy (§4.5) --------------------------------------------------------------------
-
 pub type Scope: codec + send = OwnRef(String) | Pr(u32) | Shared
 
 pub type SlotRoute: codec + send {
@@ -134,7 +129,6 @@ pub type BrokerPolicy: codec + send {
 }
 
 // ---- Repo → Directory effects (§1.3) ---------------------------------------------------------
-
 pub type Class: codec + send = Trusted | Member | Untrusted
 
 pub type FetchReq: codec + send {
@@ -178,8 +172,8 @@ pub type Cron: codec + send {
 }
 
 pub type Effect: codec + send = Fetch(FetchReq) | Demand(DemandReq) | Release(PackRef,
-    ReleaseReason) | Narrow(PackRef, List[String]) | Head(u64, RunSummary) | Schedules(List[Cron]) |
-    Idle
+    ReleaseReason) | Narrow(PackRef, List[String]) | Head(u64, RunSummary) | Schedules(List[Cron])
+    | Idle
 
 pub type OidPath: codec + send {
     path: String,
@@ -195,11 +189,10 @@ pub type Fetched: codec + send {
     author_email: String
 }
 
-pub type EffectResult: codec + send = FetchDone(Fetched) | FetchMissing(String) | Accepted |
-    Releasing | Narrowed | Done
+pub type EffectResult: codec + send = FetchDone(Fetched) | FetchMissing(String) | Accepted
+    | Releasing | Narrowed | Done
 
 // ---- Pack identity (§4.1) ---------------------------------------------------------------------
-
 /// A pack token's subject, and the Caller subject of the guest it binds.
 pub fn pack_subject(p: PackRef) -> Bytes {
     let mut out: Bytes = list.with_capacity(16)

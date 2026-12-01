@@ -1,7 +1,6 @@
 // Scheduling (docs/SPEC.md §3.4, §3.6): what a run's rows imply should happen next. `settle` is
 // the one function that moves steps forward; every transition that changes a run calls it, and
 // it is idempotent, so calling it again on unchanged rows changes nothing.
-
 pkg fn wide(x: u32) -> u64 {
     int.widen(x)
 }
@@ -112,8 +111,8 @@ pkg fn record(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32, at
     if a.started_ms > 0 && a.finished_ms >= a.started_ms {
         exec = a.finished_ms - a.started_ms
     }
-    st(store.put(mut tx, t.timings, (string.from(name), a.finished_ms, run, step, attempt), TimingRow(
-        outcome: outcome, queue_ms: queue, boot_ms: boot, exec_ms: exec, cached: cached,
+    st(store.put(mut tx, t.timings, (string.from(name), a.finished_ms, run, step, attempt),
+        TimingRow(outcome: outcome, queue_ms: queue, boot_ms: boot, exec_ms: exec, cached: cached,
         flaky: false)))?
     timed(mut tx, t, name, a.finished_ms)
 }
@@ -137,8 +136,8 @@ pkg fn mark_flaky(mut tx: store.Tx, t: Tables, name: String, run: u64, step: u32
     let hi: String = string.from(plan.sha_hex(sha))
     let mut family: List[u64] = list.new()
     {
-        let mut rows = store.lookup(tx, t.by_sha, Included(take lo), Included(take hi)) ?=> |e| Store(
-            take e)
+        let mut rows = store.lookup(tx, t.by_sha, Included(take lo), Included(
+            take hi)) ?=> |e| Store(take e)
         while let Some((k, _)) = st(store.next_indexed(mut rows))? {
             list.push(mut family, k)
         }
@@ -428,8 +427,8 @@ fn demand(mut tx: store.Tx, t: Tables, now: u64, run: u64, r: RunRow, f: Compile
     let policy = policy_of(tx, t, r, f.steps[wide(first)])?
     let driver: plan.Driver = clone(next.driver)
     list.push(mut fx, Demand(iface.DemandReq(pack: iface.PackRef(run: run, pack: pack,
-        gen: next.gen), class: r.class, driver: take driver, policy: take policy,
-        ttl_ms: total * 1000 + PACK_TTL_SLACK_MS)))
+        gen: next.gen), class: r.class, driver: take driver, policy: take policy, ttl_ms: total *
+        1000 + PACK_TTL_SLACK_MS)))
     next.state = Requested
     next.vm = None
     next.requested_ms = now
@@ -645,13 +644,12 @@ pkg fn release(mut tx: store.Tx, t: Tables, run: u64, pack: u32, take p: PackRow
 }
 
 /// Releases every live pack none of whose steps can still run.
-fn drain(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> Result[(),
-    Refusal] {
+fn drain(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
     let packs = run_packs(tx, t, run)?
     for entry in packs {
-        if pack_live(entry.1.state) {
+        if pack_live(entry.1 .state) {
             let mut idle = true
-            for i in entry.1.steps {
+            for i in entry.1 .steps {
                 let s = need_step(tx, t, run, i)?
                 if !step_done(s.state) {
                     idle = false
@@ -667,8 +665,7 @@ fn drain(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> R
 }
 
 fn any_open(tx: store.Tx, t: Tables) -> Result[bool, Refusal] {
-    let mut rows = store.lookup(tx, t.open_runs, Included(1u8), Included(1u8)) ?=> |e| Store(
-        take e)
+    let mut rows = store.lookup(tx, t.open_runs, Included(1u8), Included(1u8)) ?=> |e| Store(take e)
     let first = st(store.next_indexed(mut rows))?
     match first {
         Some(_) => Ok(true),
@@ -677,8 +674,8 @@ fn any_open(tx: store.Tx, t: Tables) -> Result[bool, Refusal] {
 }
 
 /// Writes a run's terminal state, publishes its head and lets the next run of its group go.
-pkg fn end_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, take state: RunState,
-    mut fx: List[iface.Effect]) -> Result[(), Refusal] {
+pkg fn end_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow,
+    take state: RunState, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
     let mut row = take r
     row.state = take state
     row.ended_ms = now
@@ -696,8 +693,7 @@ pkg fn end_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, 
 
 /// Marks an ended run settled once none of its attempts is still being stopped or held, and
 /// says `Idle` when that leaves the repository with nothing open.
-fn quiet(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> Result[(),
-    Refusal] {
+fn quiet(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
     let r = need_run(tx, t, run)?
     if run_live(r.state) || r.settled {
         return Ok(())
@@ -721,8 +717,8 @@ fn quiet(mut tx: store.Tx, t: Tables, run: u64, mut fx: List[iface.Effect]) -> R
     Ok(())
 }
 
-fn conclude(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.Effect]) ->
-    Result[(), Refusal] {
+fn conclude(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.Effect]) -> Result[
+    (), Refusal] {
     let r = need_run(tx, t, run)?
     let going = match r.state {
         Admitted => true,
@@ -883,7 +879,8 @@ pkg fn stop_run(mut tx: store.Tx, t: Tables, now: u64, run: u64, how: Halt, mut 
 /// gets a new attempt at once, an effectful one waits for a person. `released` says the slot
 /// is already destroyed, so there is nothing to release.
 pkg fn lose_pack(mut tx: store.Tx, t: Tables, now: u64, run: u64, pack: u32, cause: LostCause,
-    reason: iface.ReleaseReason, destroyed: bool, mut fx: List[iface.Effect]) -> Result[(), Refusal] {
+    reason: iface.ReleaseReason, destroyed: bool, mut fx: List[iface.Effect]) -> Result[(),
+    Refusal] {
     let r = need_run(tx, t, run)?
     let f = need_frozen(tx, t, r)?
     let p = need_pack(tx, t, run, pack)?

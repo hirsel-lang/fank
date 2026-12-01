@@ -3,7 +3,6 @@
 // is the key that signs every token it admits. Its class key names the repository and its key
 // epoch, and `r-<repo id>.<epoch>` is the audience of those tokens, so a token minted for one
 // repository, or for one key epoch of it, opens no other.
-
 /// `compiler.evaluate` (§2.2) is not in the pinned toolchain, so a pipeline does not evaluate
 /// here: its run ends `NoPipeline` with this reason.
 fn evaluate(_source: Bytes, _event: plan.Event) -> Result[plan.Plan, String] {
@@ -16,18 +15,17 @@ fn usage() -> runner.MainError {
 
 pub fn main(d: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, a: Args, process: Process,
     errors: Stderr, seed: places.Seed) -> Result[(), Exit] waits {
-    runner.main(a, process, errors, tasks, c, code.describe(repo.place), code.describe(
-        repo.schema), scoped fn() -> Result[runner.PlaceConfig[repo.Grant, repo.Tables,
-        repo.Grant], runner.MainError] {
+    runner.main(a, process, errors, tasks, c, code.describe(repo.place), code.describe(repo.schema),
+        scoped fn() -> Result[runner.PlaceConfig[repo.Grant, repo.Tables, repo.Grant],
+        runner.MainError] {
         let Some(born) = tenants.child.open(places.seed_bytes(seed)) else {
             return Error(usage())
         }
         let Some((repo_id, epoch)) = iface.repo_child(places.seed_key(seed)) else {
             return Error(usage())
         }
-        let started = repo.Start(directory_key: clone(born.body),
-            audience: iface.place_name(repo_id, epoch), repo: repo_id,
-            evaluate: evaluate, backing: runner.disk_backing(d),
+        let started = repo.Start(directory_key: clone(born.body), audience: iface.place_name(
+            repo_id, epoch), repo: repo_id, evaluate: evaluate, backing: runner.disk_backing(d),
             selection: runner.launch_selection(a) ?=> Usage, listen: Tcp(std.net.localhost(0u16)))
         Ok(repo.settings(take started, c, random, tasks, n))
     }, scoped fn(take configured: runner.PlaceConfig[repo.Grant, repo.Tables, repo.Grant],

@@ -1,7 +1,6 @@
 // Rows, tables and inputs of the pure Repo kernel (docs/SPEC.md §3.1–3.2). Every transition in
 // this package has the shape `fn(mut tx, t: Tables, now_ms, input) -> Result[.., Refusal]`:
 // no grant, no clock, no randomness. Time is an argument and every id comes from a row.
-
 pub const LEASE_MS: u64 = 90000
 
 pub const NEVER_CLAIMED_MS: u64 = 180000
@@ -46,8 +45,8 @@ pub type RunEnd: codec + send = Success | Failure | Cancelled | TimedOut
 
 pub type RefusedWhy: codec + send = NoPipeline(String) | BadPlan(evaluator.Invalid)
 
-pub type RunState: codec + send = Evaluating | NeedsApproval(plan.Digest) | Admitted | Running |
-    Done(RunEnd) | Superseded(u64) | Cancelled(iface.Subject) | Refused(RefusedWhy)
+pub type RunState: codec + send = Evaluating | NeedsApproval(plan.Digest) | Admitted | Running
+    | Done(RunEnd) | Superseded(u64) | Cancelled(iface.Subject) | Refused(RefusedWhy)
 
 pub type EventKind: codec + send = PushEvent | PullRequestEvent | ManualEvent | ScheduleEvent
 
@@ -105,8 +104,8 @@ pkg type Compiled {
 
 pub type SkipCause: codec + send = Dep(u32) | TaintedUpstream | RunEnded
 
-pub type StepState: codec + send = Blocked(u32) | Ready | Active(u32) | Done(iface.Exit) |
-    Cached(u64, u32) | Skipped(SkipCause) | Undecided(u32) | Held(u64) | Failed(String)
+pub type StepState: codec + send = Blocked(u32) | Ready | Active(u32) | Done(iface.Exit) | Cached(
+    u64, u32) | Skipped(SkipCause) | Undecided(u32) | Held(u64) | Failed(String)
 
 /// `first` is the attempt that admission or a person started; every attempt after it up to
 /// `attempt` is an automatic retry of a lost one (§3.4 rule 6).
@@ -119,11 +118,11 @@ pub type StepRow: codec + send {
 }
 
 /// The stored answer to "why is this waiting" (§3.4).
-pub type QueueReason: codec + send = Dependency(u32) | InGroup(String, u64) | Approval | Requested |
-    Slot(iface.WaitReason) | OldVm(u32)
+pub type QueueReason: codec + send = Dependency(u32) | InGroup(String, u64) | Approval | Requested
+    | Slot(iface.WaitReason) | OldVm(u32)
 
-pub type LostCause: codec + send = NeverClaimed | LeaseExpired | VmLost | SlotStuck(String) |
-    AgentLeft
+pub type LostCause: codec + send = NeverClaimed | LeaseExpired | VmLost | SlotStuck(String)
+    | AgentLeft
 
 pub type AttemptState: codec + send = Queued(QueueReason) | Offered | Started | Cancelling(
     iface.Exit, u64) | Finished(iface.Exit) | Lost(LostCause) | Cancelled | Superseded
@@ -144,8 +143,8 @@ pub type AttemptRow: codec + send {
     taint: Option[Taint]
 }
 
-pub type PackState: codec + send = Planned | Requested | Waiting(iface.WaitReason) | Up | Draining |
-    Destroyed | Lost
+pub type PackState: codec + send = Planned | Requested | Waiting(iface.WaitReason) | Up | Draining
+    | Destroyed | Lost
 
 pub type PackRow: codec + send {
     gen: u32,
@@ -295,38 +294,62 @@ fn sha_of(_k: u64, r: RunRow) -> Result[List[String], Capacity] {
 
 pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
     let config = store.declare_cell(mut d, "config", (std.codec.of() : std.codec.Codec[Config]))?
-    let events_decl = store.declare_table(mut d, "events", std.codec.key_bytes(), (std.codec.of() : std.codec.Codec[EventRow]))?
+    let events_decl = store.declare_table(mut d, "events", std.codec.key_bytes(),
+        (std.codec.of() : std.codec.Codec[EventRow]))?
     let events = store.finish(mut d, take events_decl)?
-    let mut runs_decl = store.declare_table(mut d, "runs", std.codec.key_u64(), (std.codec.of() : std.codec.Codec[RunRow]))?
-    let open_runs = store.index(mut d, mut runs_decl, "open", Many, code.describe(open_of), std.codec.key_u8())?
-    let by_group = store.index(mut d, mut runs_decl, "by_group", Many, code.describe(group_of), std.codec.key_string())?
-    let by_sha = store.index(mut d, mut runs_decl, "by_sha", Many, code.describe(sha_of), std.codec.key_string())?
+    let mut runs_decl = store.declare_table(mut d, "runs", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[RunRow]))?
+    let open_runs = store.index(mut d, mut runs_decl, "open", Many, code.describe(open_of),
+        std.codec.key_u8())?
+    let by_group = store.index(mut d, mut runs_decl, "by_group", Many, code.describe(group_of),
+        std.codec.key_string())?
+    let by_sha = store.index(mut d, mut runs_decl, "by_sha", Many, code.describe(sha_of),
+        std.codec.key_string())?
     let runs = store.finish(mut d, take runs_decl)?
-    let plans_decl = store.declare_table(mut d, "plans", std.codec.key_bytes(), (std.codec.of() : std.codec.Codec[PlanRow]))?
+    let plans_decl = store.declare_table(mut d, "plans", std.codec.key_bytes(),
+        (std.codec.of() : std.codec.Codec[PlanRow]))?
     let plans = store.finish(mut d, take plans_decl)?
-    let steps_decl = store.declare_table(mut d, "steps", (std.codec.key_of() : std.codec.Key[(u64, u32)]), (std.codec.of() : std.codec.Codec[StepRow]))?
+    let steps_decl = store.declare_table(mut d, "steps", (std.codec.key_of() : std.codec.Key[(u64,
+        u32)]), (std.codec.of() : std.codec.Codec[StepRow]))?
     let steps = store.finish(mut d, take steps_decl)?
-    let attempts_decl = store.declare_table(mut d, "attempts", (std.codec.key_of() : std.codec.Key[(u64, u32, u32)]), (std.codec.of() : std.codec.Codec[AttemptRow]))?
+    let attempts_decl = store.declare_table(mut d, "attempts", (std.codec.key_of() : std.codec.Key[(
+        u64, u32, u32)]), (std.codec.of() : std.codec.Codec[AttemptRow]))?
     let attempts = store.finish(mut d, take attempts_decl)?
-    let packs_decl = store.declare_table(mut d, "packs", (std.codec.key_of() : std.codec.Key[(u64, u32)]), (std.codec.of() : std.codec.Codec[PackRow]))?
+    let packs_decl = store.declare_table(mut d, "packs", (std.codec.key_of() : std.codec.Key[(u64,
+        u32)]), (std.codec.of() : std.codec.Codec[PackRow]))?
     let packs = store.finish(mut d, take packs_decl)?
     let log_chunks = logs.declare(mut d)?
-    let artifacts_decl = store.declare_table(mut d, "artifacts", (std.codec.key_of() : std.codec.Key[(u64, u32, String)]), (std.codec.of() : std.codec.Codec[ArtifactRow]))?
+    let artifacts_decl = store.declare_table(mut d, "artifacts",
+        (std.codec.key_of() : std.codec.Key[(u64, u32, String)]), (std.codec.of() : std.codec.Codec[
+        ArtifactRow]))?
     let artifacts = store.finish(mut d, take artifacts_decl)?
-    let cache_decl = store.declare_table(mut d, "cache", (std.codec.key_of() : std.codec.Key[(Bytes, Bytes)]), (std.codec.of() : std.codec.Codec[CacheRow]))?
+    let cache_decl = store.declare_table(mut d, "cache", (std.codec.key_of() : std.codec.Key[(Bytes,
+        Bytes)]), (std.codec.of() : std.codec.Codec[CacheRow]))?
     let cache = store.finish(mut d, take cache_decl)?
-    let approvals_decl = store.declare_table(mut d, "approvals", std.codec.key_u64(), (std.codec.of() : std.codec.Codec[ApprovalRow]))?
+    let approvals_decl = store.declare_table(mut d, "approvals", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[ApprovalRow]))?
     let approvals = store.finish(mut d, take approvals_decl)?
-    let members_decl = store.declare_table(mut d, "members", std.codec.key_string(), (std.codec.of() : std.codec.Codec[MemberRow]))?
+    let members_decl = store.declare_table(mut d, "members", std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[MemberRow]))?
     let members = store.finish(mut d, take members_decl)?
-    let shell_leases_decl = store.declare_table(mut d, "shell_leases", (std.codec.key_of() : std.codec.Key[(u64, u32, u32)]), (std.codec.of() : std.codec.Codec[ShellLease]))?
+    let shell_leases_decl = store.declare_table(mut d, "shell_leases",
+        (std.codec.key_of() : std.codec.Key[(u64, u32, u32)]), (std.codec.of() : std.codec.Codec[
+        ShellLease]))?
     let shell_leases = store.finish(mut d, take shell_leases_decl)?
-    let timings_decl = store.declare_table(mut d, "timings", (std.codec.key_of() : std.codec.Key[(String, u64, u64, u32, u32)]), (std.codec.of() : std.codec.Codec[TimingRow]))?
+    let timings_decl = store.declare_table(mut d, "timings", (std.codec.key_of() : std.codec.Key[(
+        String, u64, u64, u32, u32)]), (std.codec.of() : std.codec.Codec[TimingRow]))?
     let timings = store.finish(mut d, take timings_decl)?
-    let step_daily_decl = store.declare_table(mut d, "step_daily", (std.codec.key_of() : std.codec.Key[(u64, String)]), (std.codec.of() : std.codec.Codec[DailyRow]))?
+    let step_daily_decl = store.declare_table(mut d, "step_daily",
+        (std.codec.key_of() : std.codec.Key[(u64, String)]), (std.codec.of() : std.codec.Codec[
+        DailyRow]))?
     let step_daily = store.finish(mut d, take step_daily_decl)?
     let unrolled = store.declare_cell(mut d, "unrolled", std.codec.of_u64())?
-    Ok(Tables(config: take config, events: take events, runs: take runs, open_runs: take open_runs, by_group: take by_group, by_sha: take by_sha, plans: take plans, steps: take steps, attempts: take attempts, packs: take packs, log_chunks: take log_chunks, artifacts: take artifacts, cache: take cache, approvals: take approvals, members: take members, shell_leases: take shell_leases, timings: take timings, step_daily: take step_daily, unrolled: take unrolled))
+    Ok(Tables(config: take config, events: take events, runs: take runs, open_runs: take open_runs,
+        by_group: take by_group, by_sha: take by_sha, plans: take plans, steps: take steps,
+        attempts: take attempts, packs: take packs, log_chunks: take log_chunks,
+        artifacts: take artifacts, cache: take cache, approvals: take approvals,
+        members: take members, shell_leases: take shell_leases, timings: take timings,
+        step_daily: take step_daily, unrolled: take unrolled))
 }
 
 pkg fn st[T](take r: Result[T, store.Error]) -> Result[T, Refusal] {
@@ -337,7 +360,6 @@ pkg fn st[T](take r: Result[T, store.Error]) -> Result[T, Refusal] {
 }
 
 // ---- Inputs ------------------------------------------------------------------------------------
-
 /// A `Fetch` result with the pipeline evaluated at head and, when there is one, at base. The
 /// kernel freezes and admits it itself (`evaluator.freeze`), with the class it assigned.
 pub type Evaluated: send {

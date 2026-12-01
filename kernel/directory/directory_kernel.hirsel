@@ -757,7 +757,11 @@ fn first_due(state: SlotState, now_ms: u64, token_exp_ms: u64) -> Option[u64] {
     match state {
         Creating(_) => Some(now_ms),
         Destroying(_, _, _) => Some(now_ms),
-        Up(_, _) => Some(if token_exp_ms > now_ms { token_exp_ms } else { now_ms }),
+        Up(_, _) => Some(if token_exp_ms > now_ms {
+            token_exp_ms
+        } else {
+            now_ms
+        }),
         _ => None,
     }
 }
@@ -2057,8 +2061,8 @@ pub fn repo_add(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoAdd) -> Res
     let entry = iface.repo_id(id)
     tenants.directory.alias(mut tx, t.places, input.slug, entry) ?=> tenant
     store.put(mut tx, t.repos, id, Repo(slug: clone(input.slug), git_url: clone(input.git_url),
-        public: input.public, default_branch: clone(input.default_branch),
-        trusted_refs: clone(input.trusted_refs), webhook_secret: clone(input.webhook_secret),
+        public: input.public, default_branch: clone(input.default_branch), trusted_refs: clone(
+        input.trusted_refs), webhook_secret: clone(input.webhook_secret),
         claiming: false)) ?=> Store
     let change = tenants.directory.add(mut tx, t.places, entry, list.new()) ?=> tenant
     let mut acts: List[Act] = list.new()
@@ -2184,8 +2188,7 @@ pub fn repo_remove(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoRef) -> 
     row.claiming = false
     store.put(mut tx, t.repos, repo, row) ?=> Store
     let mut acts: List[Act] = list.new()
-    let change = tenants.directory.apply(mut tx, t.places, iface.repo_id(repo),
-        Remove) ?=> tenant
+    let change = tenants.directory.apply(mut tx, t.places, iface.repo_id(repo), Remove) ?=> tenant
     child(tx, t, repo, change, mut acts)?
     for key in repo_slots(tx, t, repo)? {
         let slot = option.unwrap(store.fetch(tx, t.slots, key) ?=> Store)

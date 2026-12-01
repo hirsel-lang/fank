@@ -2,7 +2,6 @@
 // §3.4 rules 4, 5, 7 and 8. A deadline is not an effect: `next_wake` reads the earliest one from
 // rows and `tick` applies every one that has passed, so a restart loses none. The day close of
 // §6.3 is one of them.
-
 fn need_rank(tx: store.Tx, t: Tables, who: iface.Subject, least: u8, what: String) -> Result[u8,
     Refusal] {
     let held = rank_of(tx, t, who)?
@@ -70,8 +69,8 @@ pub fn cancel_step(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run
 
 /// §2.5 approval: a maintainer who is not the head commit's author (unless `Admin`) binds the
 /// head commit, plan and diff, and the run is admitted at `Member`.
-pub fn approve(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64) -> Result[
-    List[iface.Effect], Refusal] {
+pub fn approve(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64) -> Result[List[
+    iface.Effect], Refusal] {
     let mut fx: List[iface.Effect] = list.new()
     let held = need_rank(tx, t, by, 3, "approve needs Maintain")?
     let mut r = need_run(tx, t, run)?
@@ -140,7 +139,6 @@ pub fn resolve(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u6
 }
 
 // ---- Reruns (§6.6) -----------------------------------------------------------------------------
-
 /// A run of a `Supersede` group is the past once a later run of its key was admitted: it is
 /// not run again, in place or as a new run, so the group's newest commit is never stopped by
 /// an older one.
@@ -249,14 +247,14 @@ pub fn rerun_all(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: 
     let r = need_ended(tx, t, run)?
     let f = need_frozen(tx, t, r)?
     let next = next_run(tx, t)?
-    st(store.put(mut tx, t.events, ek, EventRow(kind: ManualEvent, received_ms: now,
-        sha: clone(r.sha), run: Some(next), ref_name: clone(r.ref_name), title: None,
-        author: plan.forge(string.from(by.id)))))?
+    st(store.put(mut tx, t.events, ek, EventRow(kind: ManualEvent, received_ms: now, sha: clone(
+        r.sha), run: Some(next), ref_name: clone(r.ref_name), title: None, author: plan.forge(
+        string.from(by.id)))))?
     let packs = run_packs(tx, t, run)?
     for entry in packs {
-        st(store.put(mut tx, t.packs, (next, entry.0), PackRow(gen: 0, steps: clone(entry.1.steps),
-            driver: clone(entry.1.driver), policy: clone(entry.1.policy), state: Planned, vm: None,
-            requested_ms: 0, creating_ms: 0, up_ms: 0, destroyed_ms: 0)))?
+        st(store.put(mut tx, t.packs, (next, entry.0), PackRow(gen: 0, steps: clone(entry.1 .steps),
+            driver: clone(entry.1 .driver), policy: clone(entry.1 .policy), state: Planned,
+            vm: None, requested_ms: 0, creating_ms: 0, up_ms: 0, destroyed_ms: 0)))?
     }
     let mut i: u32 = 0
     while i < r.steps {
@@ -273,21 +271,21 @@ pub fn rerun_all(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: 
     if let Some(take seal) = st(store.fetch(tx, t.approvals, run))? {
         st(store.put(mut tx, t.approvals, next, take seal))?
     }
-    st(store.put(mut tx, t.runs, next, RunRow(event: clone(key), sha: clone(r.sha),
-        base: clone(r.base), ref_name: clone(r.ref_name), base_ref: clone(r.base_ref), pr: r.pr,
-        class: r.class, plan: clone(r.plan), state: Evaluating, group: clone(r.group),
-        author_email: string.from(r.author_email), steps: r.steps, created_ms: now,
-        admitted_ms: 0, ended_ms: 0, settled: false)))?
+    st(store.put(mut tx, t.runs, next, RunRow(event: clone(key), sha: clone(r.sha), base: clone(
+        r.base), ref_name: clone(r.ref_name), base_ref: clone(r.base_ref), pr: r.pr, class: r.class,
+        plan: clone(r.plan), state: Evaluating, group: clone(r.group), author_email: string.from(
+        r.author_email), steps: r.steps, created_ms: now, admitted_ms: 0, ended_ms: 0,
+        settled: false)))?
     admit(mut tx, t, now, next, mut fx)?
     Ok(take fx)
 }
 
-fn step_artifacts(tx: store.Tx, t: Tables, run: u64, at: u32) -> Result[List[(String,
-    ArtifactRow)], Refusal] {
+fn step_artifacts(tx: store.Tx, t: Tables, run: u64, at: u32) -> Result[List[(String, ArtifactRow)],
+    Refusal] {
     let mut named: List[(String, ArtifactRow)] = list.new()
     let lo: String = string.new()
-    let mut rows = store.range(tx, t.artifacts, Included((run, at, take lo)), Excluded((run, at +
-        1, string.new()))) ?=> |e| Store(take e)
+    let mut rows = store.range(tx, t.artifacts, Included((run, at, take lo)), Excluded((run, at + 1,
+        string.new()))) ?=> |e| Store(take e)
     while let Some((k, take v)) = st(store.next_in(tx, mut rows))? {
         list.push(mut named, (string.from(k.2), take v))
     }
@@ -325,7 +323,7 @@ pub fn attach(mut tx: store.Tx, t: Tables, now: u64, by: iface.Subject, run: u64
     st(store.put(mut tx, t.attempts, (run, at, attempt), take a))?
     let named = step_artifacts(tx, t, run, at)?
     for entry in named {
-        if entry.1.attempt == attempt {
+        if entry.1 .attempt == attempt {
             let mut art: ArtifactRow = clone(entry.1)
             art.promotable = false
             st(store.put(mut tx, t.artifacts, (run, at, string.from(entry.0)), take art))?
@@ -392,9 +390,8 @@ pub fn revoke(mut tx: store.Tx, t: Tables, by: iface.Subject, run: u64, at: u32,
 }
 
 // ---- Deadlines ---------------------------------------------------------------------------------
-
-type Due = LeaseOut(u32) | TimeOut(u32) | Kill(u32) | QueueOut(u32) | Unclaimed(u32) | HoldEnd(
-    u32) | ShellEnd(u32, u32)
+type Due = LeaseOut(u32) | TimeOut(u32) | Kill(u32) | QueueOut(u32) | Unclaimed(u32) | HoldEnd(u32)
+    | ShellEnd(u32, u32)
 
 /// Every pending deadline of one run, each derived from rows.
 fn deadlines(tx: store.Tx, t: Tables, run: u64) -> Result[List[(u64, Due)], Refusal] {
@@ -479,8 +476,7 @@ fn deadlines(tx: store.Tx, t: Tables, run: u64) -> Result[List[(u64, Due)], Refu
 }
 
 fn open_run_ids(tx: store.Tx, t: Tables) -> Result[List[u64], Refusal] {
-    let mut rows = store.lookup(tx, t.open_runs, Included(1u8), Included(1u8)) ?=> |e| Store(
-        take e)
+    let mut rows = store.lookup(tx, t.open_runs, Included(1u8), Included(1u8)) ?=> |e| Store(take e)
     let mut out: List[u64] = list.new()
     while let Some((k, _)) = st(store.next_indexed(mut rows))? {
         list.push(mut out, k)
@@ -490,8 +486,8 @@ fn open_run_ids(tx: store.Tx, t: Tables) -> Result[List[u64], Refusal] {
 
 /// The current attempt of the step `name` of `run`, or `None` when the run has no plan yet or
 /// its plan names no such step. `fank logs <run> <step>` addresses a step this way (§6.5).
-pub fn step_named(tx: store.Tx, t: Tables, run: u64, name: String) -> Result[Option[
-    iface.StepRef], Refusal] {
+pub fn step_named(tx: store.Tx, t: Tables, run: u64, name: String) -> Result[Option[iface.StepRef],
+    Refusal] {
     let Some(r) = st(store.fetch(tx, t.runs, run))? else {
         return Ok(None)
     }
@@ -520,9 +516,9 @@ pub fn offers(tx: store.Tx, t: Tables) -> Result[List[(iface.PackRef, iface.Step
     for run in runs {
         let packs = run_packs(tx, t, run)?
         for p in packs {
-            let steps = due(tx, t, iface.PackRef(run: run, pack: p.0, gen: p.1.gen))?
+            let steps = due(tx, t, iface.PackRef(run: run, pack: p.0, gen: p.1 .gen))?
             for s in steps {
-                list.push(mut out, (iface.PackRef(run: run, pack: p.0, gen: p.1.gen), clone(s)))
+                list.push(mut out, (iface.PackRef(run: run, pack: p.0, gen: p.1 .gen), clone(s)))
             }
         }
     }
@@ -549,8 +545,8 @@ pub fn next_wake(tx: store.Tx, t: Tables) -> Result[Option[u64], Refusal] {
     Ok(soonest)
 }
 
-fn apply(mut tx: store.Tx, t: Tables, now: u64, run: u64, what: Due, mut fx: List[
-    iface.Effect]) -> Result[(), Refusal] {
+fn apply(mut tx: store.Tx, t: Tables, now: u64, run: u64, what: Due, mut fx: List[iface.Effect]) ->
+    Result[(), Refusal] {
     match what {
         LeaseOut(i) => {
             let s = need_step(tx, t, run, i)?

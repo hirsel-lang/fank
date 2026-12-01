@@ -13,9 +13,11 @@ pkg_v1.Package(
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../../iface", authority: [])),
+        ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../../iface",
+            authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
-        ("evaluator", Path(package: "hirsel.ai/fank/evaluator", major: 1, path: "../../evaluator", authority: [])),
+        ("evaluator", Path(package: "hirsel.ai/fank/evaluator", major: 1, path: "../../evaluator",
+            authority: [])),
         ("logs", Path(package: "hirsel.ai/fank/logs", major: 1, path: "../../logs", authority: [])),
         ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../../plan", authority: [])),
     ],

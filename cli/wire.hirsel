@@ -1,6 +1,5 @@
 // The CLI's wire session to a `Repo` Place (docs/SPEC.md §3.3, §6.5): `submit` for `fank run`,
 // and the offset-addressed log rows for `fank logs`.
-
 const OPEN_MS: u64 = 10_000
 
 const CALL_MS: u32 = 30_000
@@ -53,8 +52,8 @@ pub fn submit(mut c: runner.client.Client, args: RunArgs, take nonce: Bytes) -> 
 /// The current attempt of the step `name` of `run`, or `None` when the run has no such step.
 pub fn locate(mut c: runner.client.Client, tasks: Tasks, run: u64, name: String) -> Result[Option[
     iface.StepRef], String] waits {
-    match runner.client.fence(mut c, repo.step_view(), repo.StepName(run: run,
-        name: string.from(name)), tasks, OPEN_MS) {
+    match runner.client.fence(mut c, repo.step_view(), repo.StepName(run: run, name: string.from(
+        name)), tasks, OPEN_MS) {
         Ok(image) => Ok(clone(image.value)),
         Error(_) => Error("fank: the Place did not answer"),
     }

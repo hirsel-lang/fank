@@ -810,8 +810,8 @@ fn finish(mut m: Machine, mut out: List[Action], now_ms: u64) {
         for lane in m.lanes {
             list.push(mut ends, lane.written)
         }
-        c = Some(FinishCall(step: a.step, fence: a.spec.fence, exit: clone(a.exit),
-            ends: take ends, artifacts: clone(a.artifacts)))
+        c = Some(FinishCall(step: a.step, fence: a.spec.fence, exit: clone(a.exit), ends: take ends,
+            artifacts: clone(a.artifacts)))
     }
     if let Some(take call) = c {
         m.phase = Finishing

@@ -293,8 +293,7 @@ fn fleet_serves_an_added_repository(clock: Clock, random: Random, tasks: Tasks, 
     let mut closure: Bytes = list.new()
     list.fill(mut closure, 32, 2u8)
     let mut w = work.open(tasks, net, clock, random, signer(random, SIGNING_KEY), unhex(VERIFY_KEY),
-        home, "127.0.0.1",
-        plan.Digest(sha256: take closure))?
+        home, "127.0.0.1", plan.Digest(sha256: take closure))?
     let mut source: Bytes = list.new()
     let _ = std.codec.encode((std.codec.of() : std.codec.Codec[plan.Plan]), mut source, boat_plan())
     let mut world = World(reach: "127.0.0.1:\(there.port)", fetched: iface.Fetched(sha: commit(),

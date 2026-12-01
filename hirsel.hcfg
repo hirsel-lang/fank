@@ -18,7 +18,8 @@ pkg_v1.Workspace(
         "token",
         "places/repo",
         "places/repo/serve",
-        "places/directory", "places/directory/work",
+        "places/directory",
+        "places/directory/work",
         "laws/wire",
     ],
 )

@@ -2,7 +2,6 @@
 // records it is given: `Sample` is one terminal attempt (a `Repo` `timings` row) or one
 // finished run (a `FleetDirectory` `fleet_timings` row). Nothing is sampled, capped or
 // sketched: a statistic is exact over the records passed in.
-
 pub type Verdict: codec + send = Pass | Fail | Cancelled | Other
 
 pub type Sample: codec + send {
@@ -99,7 +98,9 @@ pub fn by_step(records: List[StepSample]) -> List[StepTally] {
     for r in records {
         list.push(mut sorted, clone(r))
     }
-    list.sort(mut sorted, fn(a: StepSample, b: StepSample) -> Order { order.compare(a.name, b.name) })
+    list.sort(mut sorted, fn(a: StepSample, b: StepSample) -> Order {
+        order.compare(a.name, b.name)
+    })
     let mut out: List[StepTally] = list.new()
     let mut bucket: List[Sample] = list.new()
     let mut i: u64 = 0
@@ -143,7 +144,19 @@ pub fn most_failing(take rows: List[StepTally]) -> List[StepTally] {
 
 /// Milliseconds the span `[a0, a1)` shares with the window `[b0, b1)`.
 pub fn overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
-    let lo = if a0 > b0 { a0 } else { b0 }
-    let hi = if a1 < b1 { a1 } else { b1 }
-    if hi > lo { hi - lo } else { 0 }
+    let lo = if a0 > b0 {
+        a0
+    } else {
+        b0
+    }
+    let hi = if a1 < b1 {
+        a1
+    } else {
+        b1
+    }
+    if hi > lo {
+        hi - lo
+    } else {
+        0
+    }
 }

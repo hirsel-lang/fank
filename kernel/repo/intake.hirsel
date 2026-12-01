@@ -1,6 +1,5 @@
 // Trigger intake, plan freezing, packing and admission (docs/SPEC.md §2.5, §3.3, §3.6), and
 // the two mirrors `FleetDirectory` writes: slot events and members.
-
 pub fn configure(mut tx: store.Tx, t: Tables, cfg: Config) -> Result[(), Refusal] {
     let next: Config = clone(cfg)
     st(store.cell_set(mut tx, t.config, take next))
@@ -8,8 +7,8 @@ pub fn configure(mut tx: store.Tx, t: Tables, cfg: Config) -> Result[(), Refusal
 
 pub fn event_key(k: iface.EventKey) -> Result[Bytes, Refusal] {
     let mut out: Bytes = list.new()
-    std.codec.encode((std.codec.of() : std.codec.Codec[iface.EventKey]), mut out, k) ?=> |_| Invalid(
-        "event key")
+    std.codec.encode((std.codec.of() : std.codec.Codec[iface.EventKey]), mut out,
+        k) ?=> |_| Invalid("event key")
     Ok(take out)
 }
 
@@ -101,9 +100,9 @@ pub fn ingest(mut tx: store.Tx, t: Tables, now: u64, ev: iface.ForgeEvent) -> Re
             } else {
                 Some(clone(p.before))
             }
-            Some(Start(kind: PushEvent, sha: Some(clone(p.after)), base: take base,
-                ref_name: clone(p.ref_name), base_ref: None, pr: None, class: class, group: None,
-                title: None, author: clone(p.pusher)))
+            Some(Start(kind: PushEvent, sha: Some(clone(p.after)), base: take base, ref_name: clone(
+                p.ref_name), base_ref: None, pr: None, class: class, group: None, title: None,
+                author: clone(p.pusher)))
         },
         PullRequest(p) => match p.action {
             Closed => {
@@ -162,8 +161,8 @@ pub fn ingest(mut tx: store.Tx, t: Tables, now: u64, ev: iface.ForgeEvent) -> Re
             st(store.put(mut tx, t.runs, run, RunRow(event: clone(ev.key), sha: clone(s.sha),
                 base: clone(s.base), ref_name: clone(s.ref_name), base_ref: clone(s.base_ref),
                 pr: s.pr, class: s.class, plan: None, state: Evaluating, group: clone(s.group),
-                author_email: string.new(), steps: 0, created_ms: now, admitted_ms: 0,
-                ended_ms: 0, settled: false)))?
+                author_email: string.new(), steps: 0, created_ms: now, admitted_ms: 0, ended_ms: 0,
+                settled: false)))?
             list.push(mut fx, Fetch(iface.FetchReq(run: run, ref_name: clone(s.ref_name),
                 sha: clone(s.sha), base_sha: clone(s.base), paths: list.new())))
             head(tx, t, now, run, mut fx)?
@@ -196,7 +195,6 @@ fn close_pr(mut tx: store.Tx, t: Tables, now: u64, number: u32, mut fx: List[ifa
 }
 
 // ---- Freezing a plan -------------------------------------------------------------------------
-
 fn index_of(steps: List[plan.Step], name: String) -> Option[u32] {
     let mut i: u64 = 0
     while i < list.len(steps) {
@@ -288,16 +286,16 @@ fn digest_of(b: Bytes) -> plan.Digest {
 /// policy of a step in one run is fixed by its secrets, egress, OIDC audience and cache scope.
 fn pack_key(s: plan.Step) -> Result[plan.Digest, Refusal] {
     let mut b: Bytes = list.new()
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Driver]), mut b, s.driver) ?=> |_| Invalid(
-        "driver")
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), mut b, s.image) ?=> |_| Invalid(
-        "image")
-    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.SecretUse]]), mut b, s.secrets)
-        ?=> |_| Invalid("secrets")
-    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.Dest]]), mut b, s.egress) ?=> |_| Invalid(
-        "egress")
-    std.codec.encode((std.codec.of() : std.codec.Codec[Option[String]]), mut b, s.oidc) ?=> |_| Invalid(
-        "oidc")
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Driver]), mut b,
+        s.driver) ?=> |_| Invalid("driver")
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), mut b,
+        s.image) ?=> |_| Invalid("image")
+    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.SecretUse]]), mut b,
+        s.secrets) ?=> |_| Invalid("secrets")
+    std.codec.encode((std.codec.of() : std.codec.Codec[List[plan.Dest]]), mut b,
+        s.egress) ?=> |_| Invalid("egress")
+    std.codec.encode((std.codec.of() : std.codec.Codec[Option[String]]), mut b,
+        s.oidc) ?=> |_| Invalid("oidc")
     let shared = match s.cache {
         Some(c) => match c.write {
             Shared => true,
@@ -311,13 +309,13 @@ fn pack_key(s: plan.Step) -> Result[plan.Digest, Refusal] {
 
 /// §3.6 step cache key: image, commands, literal environment, the object ids of the declared
 /// inputs at this commit, and the SDK closure digest. `None` when an input has no object id yet.
-fn cache_key(cfg: Config, s: plan.Step, inputs: List[String], oids: List[iface.OidPath]) ->
-    Result[Option[plan.Digest], Refusal] {
+fn cache_key(cfg: Config, s: plan.Step, inputs: List[String], oids: List[iface.OidPath]) -> Result[
+    Option[plan.Digest], Refusal] {
     let mut b: Bytes = list.new()
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), mut b, s.image) ?=> |_| Invalid(
-        "image")
-    std.codec.encode((std.codec.of() : std.codec.Codec[List[List[String]]]), mut b, s.run) ?=> |_| Invalid(
-        "commands")
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), mut b,
+        s.image) ?=> |_| Invalid("image")
+    std.codec.encode((std.codec.of() : std.codec.Codec[List[List[String]]]), mut b,
+        s.run) ?=> |_| Invalid("commands")
     for e in s.env {
         match e.value {
             Lit(v) => {
@@ -340,8 +338,8 @@ fn cache_key(cfg: Config, s: plan.Step, inputs: List[String], oids: List[iface.O
             return Ok(None)
         }
     }
-    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), mut b, cfg.closure) ?=> |_| Invalid(
-        "closure")
+    std.codec.encode((std.codec.of() : std.codec.Codec[plan.Digest]), mut b,
+        cfg.closure) ?=> |_| Invalid("closure")
     Ok(Some(digest_of(b)))
 }
 
@@ -400,8 +398,8 @@ fn pack_steps(p: plan.Plan, derived: List[Derived]) -> Result[List[Bin], Refusal
         if !derived[at].effectful {
             let mut b: u64 = 0
             while b < list.len(bins) {
-                let fits = bins[b].open && bins[b].key.sha256 == key.sha256 && bins[b].used + size
-                    <= PACK_BUDGET_S
+                let fits = bins[b].open && bins[b].key.sha256 == key.sha256 && bins[b].used +
+                    size <= PACK_BUDGET_S
                 let free = match home {
                     None => true,
                     Some(_) => false,
@@ -444,8 +442,8 @@ fn run_group(p: plan.Plan, r: RunRow) -> Option[plan.Group] {
 /// The completion of a run's `Fetch`. Freezes and admits the head plan at the run's class,
 /// writes the plan, step, attempt and pack rows, and admits the run or leaves it waiting for an
 /// approval. A completion for a run that is no longer `Evaluating` changes nothing.
-pub fn fetched(mut tx: store.Tx, t: Tables, now: u64, run: u64, out: FetchOutcome) -> Result[
-    List[iface.Effect], Refusal] {
+pub fn fetched(mut tx: store.Tx, t: Tables, now: u64, run: u64, out: FetchOutcome) -> Result[List[
+    iface.Effect], Refusal] {
     let mut fx: List[iface.Effect] = list.new()
     let Some(take r) = st(store.fetch(tx, t.runs, run))? else {
         return Ok(take fx)
@@ -473,7 +471,8 @@ pub fn fetched(mut tx: store.Tx, t: Tables, now: u64, run: u64, out: FetchOutcom
                 // or waits for an approval; a refusal here ends the run before any row names it.
                 Ok(frozen) => match frozen.admission {
                     Refused(why) => {
-                        end_run(mut tx, t, now, run, take row, Refused(BadPlan(clone(why))), mut fx)?
+                        end_run(mut tx, t, now, run, take row, Refused(BadPlan(clone(why))),
+                            mut fx)?
                     },
                     Admitted => {
                         planned(mut tx, t, now, run, take row, ev, frozen, false, mut fx)?
@@ -525,8 +524,8 @@ fn planned(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, ev: 
         let paths = cache_paths(ev.head, derived)
         let again: RunRow = clone(row)
         st(store.put(mut tx, t.runs, run, take again))?
-        list.push(mut fx, Fetch(iface.FetchReq(run: run, ref_name: clone(row.ref_name),
-            sha: clone(row.sha), base_sha: clone(row.base), paths: take paths)))
+        list.push(mut fx, Fetch(iface.FetchReq(run: run, ref_name: clone(row.ref_name), sha: clone(
+            row.sha), base_sha: clone(row.base), paths: take paths)))
         return Ok(())
     }
     let digest: Bytes = clone(frozen.digest.sha256)
@@ -553,8 +552,7 @@ fn planned(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, ev: 
         let steps: List[u32] = clone(bin.steps)
         st(store.put(mut tx, t.packs, (run, narrow(b)), PackRow(gen: 0, steps: take steps,
             driver: clone(ev.head.steps[wide(first)].driver), policy: clone(bin.key),
-            state: Planned, vm: None, requested_ms: 0, creating_ms: 0, up_ms: 0,
-            destroyed_ms: 0)))?
+            state: Planned, vm: None, requested_ms: 0, creating_ms: 0, up_ms: 0, destroyed_ms: 0)))?
     }
     let mut k: u64 = 0
     while k < n {
@@ -593,8 +591,8 @@ fn planned(mut tx: store.Tx, t: Tables, now: u64, run: u64, take r: RunRow, ev: 
 }
 
 /// §3.6 groups, on admission: a `Supersede` run stops every older live run of its key.
-pkg fn admit(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.Effect]) ->
-    Result[(), Refusal] {
+pkg fn admit(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface.Effect]) -> Result[
+    (), Refusal] {
     let mut r = need_run(tx, t, run)?
     r.state = Admitted
     r.admitted_ms = now
@@ -619,7 +617,6 @@ pkg fn admit(mut tx: store.Tx, t: Tables, now: u64, run: u64, mut fx: List[iface
 }
 
 // ---- Mirrors -----------------------------------------------------------------------------------
-
 /// Directory → Repo `member` (§1.3, §6.5). An older or equal `version` changes nothing; a removed
 /// member keeps a row with no permission so that stays true.
 pub fn member(mut tx: store.Tx, t: Tables, who: iface.Subject, email: String, grant: Option[

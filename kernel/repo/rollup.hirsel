@@ -6,7 +6,6 @@
 // `unrolled` is the earliest day that has `timings` rows and no rollup yet; it is absent when
 // there is none. Every day before it is closed. The close is a deadline like the others: its
 // time is read from that cell, and `tick` applies it.
-
 /// Nearest-rank percentile of an ascending list: the value at rank `ceil(p * n / 100)`, the
 /// smallest value with at least `p` % of the values at or below it. 0 for no values.
 fn nearest_rank(sorted: List[u64], p: u64) -> u64 {

@@ -13,8 +13,8 @@ pub type Ask = Child(tenants.effects.Job) | Census | Read(String, iface.FetchReq
 /// What came back. `Answered` is the platform's answer to a child job; for `Reached`, the
 /// reach's base is the socket address the child's wire listener answers on. `Nothing` is a
 /// call that failed or timed out: the work is done again.
-pub type Told = Answered(tenants.effects.Answer) | Listed(List[Bytes]) | Fetched(
-    iface.EffectResult) | Acted(directory_kernel.Outcome) | Nothing
+pub type Told = Answered(tenants.effects.Answer) | Listed(List[Bytes]) | Fetched(iface.EffectResult)
+    | Acted(directory_kernel.Outcome) | Nothing
 
 pub type Outside = scoped fn(Ask) -> Told waits
 
@@ -358,8 +358,7 @@ fn census(mut w: Worker, outside: Outside) -> Result[(), String] waits {
     let Listed(take children) = outside(Census) else {
         return Ok(())
     }
-    home_call(mut w, runner.client.transact_entry(code.describe(directory.census)),
-        take children)?
+    home_call(mut w, runner.client.transact_entry(code.describe(directory.census)), take children)?
     w.censused = true
     Ok(())
 }

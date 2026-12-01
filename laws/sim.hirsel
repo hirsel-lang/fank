@@ -1,5 +1,4 @@
 // Laws of the two kernels (docs/SPEC.md §3.8).
-
 // ---- Directory side -----------------------------------------------------------------------
 //
 // The Directory kernel runs over a `memory@1` store with a virtual clock. Everything outside
@@ -7,7 +6,6 @@
 // fank-fcd and hostd, §1.3 the `Repo` Place), never from fank code. A seeded generator picks the demands, the delays, the
 // lost requests and answers, and the crashes. A crash throws away everything the Place
 // shell held in memory; the kernel's rows are all that continue.
-
 const SIM_MINUTE: u64 = 60000
 
 const SIM_HOUR: u64 = 3600000
@@ -53,15 +51,13 @@ fn seeded(seed: u64, what: String) -> String {
 }
 
 // ---- The Directory under test ----------------------------------------------------------------
-
 fn root() -> iface.Subject {
     iface.Subject(id: "google:root")
 }
 
-type DirCall: send = DoEffect(directory_kernel.EffectItem) | DoOutcome(directory_kernel.Outcome) |
-    DoTick | DoHost(directory_kernel.HostEnrol) | DoAlive(Bytes) | DoConnect |
-    DoMember(directory_kernel.MemberSet) | DoSignIn(directory_kernel.SignIn) |
-    DoHook(directory_kernel.Hook)
+type DirCall: send = DoEffect(directory_kernel.EffectItem) | DoOutcome(directory_kernel.Outcome)
+    | DoTick | DoHost(directory_kernel.HostEnrol) | DoAlive(Bytes) | DoConnect | DoMember(
+    directory_kernel.MemberSet) | DoSignIn(directory_kernel.SignIn) | DoHook(directory_kernel.Hook)
 
 type DirEnv: send {
     t: directory_kernel.Tables,
@@ -87,8 +83,8 @@ fn dir_tx(mut tx: store.Tx, e: DirEnv) -> Result[List[directory_kernel.Act],
 }
 
 /// The acts of a transition, or `None` when the kernel refused it.
-fn try_call(mut db: store.Db, t: directory_kernel.Tables, now_ms: u64, take call: DirCall) -> Option[
-    List[directory_kernel.Act]] waits {
+fn try_call(mut db: store.Db, t: directory_kernel.Tables, now_ms: u64, take call: DirCall) ->
+    Option[List[directory_kernel.Act]] waits {
     let env = DirEnv(t: clone(t), now_ms: now_ms, call: take call)
     let Committed(take done) = result.unwrap(store.run(mut db, None, env, dir_tx)) else {
         return None
@@ -128,8 +124,8 @@ fn add_tx(mut tx: store.Tx, e: AddEnv) -> Result[u64, directory_kernel.Refusal] 
     directory_kernel.admin_seed(mut tx, e.t, 0, directory_kernel.AdminName(subject: root(),
         email: "root@example.com"))?
     let added = directory_kernel.repo_add(mut tx, e.t, 0, directory_kernel.RepoAdd(by: root(),
-        slug: clone(e.slug), git_url: "https://git.example/repo", public: false, default_branch: "main",
-        trusted_refs: list.new(), webhook_secret: list.new()))?
+        slug: clone(e.slug), git_url: "https://git.example/repo", public: false,
+        default_branch: "main", trusted_refs: list.new(), webhook_secret: list.new()))?
     Ok(added.0)
 }
 
@@ -150,7 +146,6 @@ fn add_repo(mut db: store.Db, t: directory_kernel.Tables, slug: String) -> u64 w
 // `no_ready_machine`: it makes nothing, counts nothing and leaves its key unused (F1). Boat
 // here never refuses a create for quota: it records every create it
 // accepts on its own clock, and `quota_broken` says whether real Boat would have had to.
-
 type Sandbox {
     label: String,
     made_ms: u64,
@@ -237,7 +232,11 @@ fn boat_delete(mut b: Boat, mut g: Rng, at_ms: u64, vm: String) -> Option[String
         } else {
             // Most operations take seconds; a few take a minute.
             let slow = chance(mut g, 5)
-            Some(at_ms + 500 + under(mut g, if slow { SIM_MINUTE } else { 5000u64 }))
+            Some(at_ms + 500 + under(mut g, if slow {
+                SIM_MINUTE
+            } else {
+                5000u64
+            }))
         }
         let _ = list.set(mut b.boxes, index, take next)
     }
@@ -247,7 +246,11 @@ fn boat_delete(mut b: Boat, mut g: Rng, at_ms: u64, vm: String) -> Option[String
 fn boat_poll(b: Boat, at_ms: u64, op: String) -> directory_kernel.Deletion {
     let index: u64 = result.unwrap(int.parse(op))
     match b.boxes[index].deleted_ms {
-        Some(gone) => if at_ms >= gone { Completed } else { Pending },
+        Some(gone) => if at_ms >= gone {
+            Completed
+        } else {
+            Pending
+        },
         None => Failed("failed"),
     }
 }
@@ -311,7 +314,6 @@ fn quota_broken(b: Boat) -> Option[String] {
 }
 
 // ---- The world around the Directory -------------------------------------------------------------
-
 /// What the generator decided about one demand. `fate`: 1 = every answer to its create is
 /// lost, 2 = its creates never arrive, 3 = Boat refuses it outright (a 422), 0 = none.
 type Want {
@@ -346,7 +348,6 @@ type Step {
 // every VM at its deadline whether or not anyone can reach the host, and destroys on order.
 // hostd reaches the Directory except while the host is partitioned; an order sent meanwhile
 // waits in the host's queue. A host that is switched off loses its VMs and never answers.
-
 const BEAT_MS: u64 = 30000
 
 const NEVER: u64 = 0xffffffffffffffffu64
@@ -386,7 +387,11 @@ fn reachable_from(h: HostSim, at_ms: u64) -> Option[u64] {
             at = q.1
         }
     }
-    if at == NEVER || host_off(h, at) { None } else { Some(at) }
+    if at == NEVER || host_off(h, at) {
+        None
+    } else {
+        Some(at)
+    }
 }
 
 fn vm_runs(h: HostSim, v: Vm, at_ms: u64) -> bool {
@@ -491,8 +496,8 @@ fn route(mut w: World, mut g: Rng, acts: List[directory_kernel.Act]) {
                     }
                 }
                 if !chance(mut g, 5) {
-                    list.push(mut w.flights, Flight(at_ms: w.now_ms + lag(mut g),
-                        wire: Request(clone(a), true)))
+                    list.push(mut w.flights, Flight(at_ms: w.now_ms + lag(mut g), wire: Request(
+                        clone(a), true)))
                 }
             },
         }
@@ -561,8 +566,8 @@ fn arrive(mut w: World, mut g: Rng, act: directory_kernel.Act, wanted: bool) {
                 return
             }
             if at > w.now_ms {
-                list.push(mut w.flights, Flight(at_ms: at + lag(mut g),
-                    wire: Request(clone(act), wanted)))
+                list.push(mut w.flights, Flight(at_ms: at + lag(mut g), wire: Request(clone(act),
+                    wanted)))
                 return
             }
             let mut h: HostSim = clone(w.hosts[i])
@@ -595,12 +600,14 @@ fn arrive(mut w: World, mut g: Rng, act: directory_kernel.Act, wanted: bool) {
                 return
             }
             if at > w.now_ms {
-                list.push(mut w.flights, Flight(at_ms: at + lag(mut g),
-                    wire: Request(clone(act), wanted)))
+                list.push(mut w.flights, Flight(at_ms: at + lag(mut g), wire: Request(clone(act),
+                    wanted)))
                 return
             }
             let mut h: HostSim = clone(w.hosts[i])
-            list.retain(mut h.vms, fn(v: Vm) -> bool { v.id != id })
+            list.retain(mut h.vms, fn(v: Vm) -> bool {
+                v.id != id
+            })
             if !list.contains(h.tombs, id) {
                 list.push(mut h.tombs, clone(id))
             }
@@ -673,7 +680,11 @@ fn beat(mut db: store.Db, t: directory_kernel.Tables, mut w: World, mut g: Rng, 
 
 fn earlier(a: Option[u64], b: u64) -> Option[u64] {
     match a {
-        Some(x) => Some(if b < x { b } else { x }),
+        Some(x) => Some(if b < x {
+            b
+        } else {
+            x
+        }),
         None => Some(b),
     }
 }
@@ -795,7 +806,11 @@ fn draw_fleet(mut g: Rng, shape: Shape, mut wants: List[Want]) -> List[Step] {
         // unreserved starts already spent.
         let early = chance(mut g, shape.early_percent)
         let roll = under(mut g, 100)
-        let trusted = roll < (if early { 10u64 } else { 60u64 })
+        let trusted = roll < (if early {
+            10u64
+        } else {
+            60u64
+        })
         let class: iface.Class = if trusted {
             Trusted
         } else if roll < 80 {
@@ -842,29 +857,35 @@ fn draw_fleet(mut g: Rng, shape: Shape, mut wants: List[Want]) -> List[Step] {
             shape.release_ms
         }
         let pack = iface.PackRef(run: i, pack: 0, gen: 0)
-        let driver: plan.Driver = if boat { Boat("small") } else { Firecracker(4, 8192) }
+        let driver: plan.Driver = if boat {
+            Boat("small")
+        } else {
+            Firecracker(4, 8192)
+        }
         let demand: iface.Effect = Demand(iface.DemandReq(pack: pack, class: class,
             driver: take driver, policy: no_policy(), ttl_ms: ttl_ms))
         list.push(mut script, Step(at_ms: ask_ms, item: clone(demand)))
         // The queue redelivers an item whose completion was lost.
         if chance(mut g, 10) {
-            list.push(mut script, Step(at_ms: ask_ms + under(mut g, SIM_MINUTE),
-                item: clone(demand)))
+            list.push(mut script, Step(at_ms: ask_ms + under(mut g, SIM_MINUTE), item: clone(
+                demand)))
         }
         if !patient && chance(mut g, 3) {
-            list.push(mut script, Step(at_ms: int.saturating_sub(ask_ms, 1000u64),
-                item: Release(pack, Cancelled)))
+            list.push(mut script, Step(at_ms: int.saturating_sub(ask_ms, 1000u64), item: Release(
+                pack, Cancelled)))
         }
         if patient {
             continue
         }
         list.push(mut script, Step(at_ms: release_ms, item: Release(pack, Finished)))
         if chance(mut g, 10) {
-            list.push(mut script, Step(at_ms: release_ms + under(mut g, SIM_MINUTE),
-                item: Release(pack, Finished)))
+            list.push(mut script, Step(at_ms: release_ms + under(mut g, SIM_MINUTE), item: Release(
+                pack, Finished)))
         }
     }
-    list.sort_stable(mut script, fn(a: Step, b: Step) -> Order { order.compare(a.at_ms, b.at_ms) })
+    list.sort_stable(mut script, fn(a: Step, b: Step) -> Order {
+        order.compare(a.at_ms, b.at_ms)
+    })
     take script
 }
 
@@ -942,8 +963,8 @@ fn quota_never_exceeded() -> Result[(), String] waits {
                 late_from_ms: 3 * SIM_HOUR, long_lived: seed == 0, silent_percent: 1,
                 release_ms: 8 * SIM_HOUR)
         } else {
-            Shape(wants: 90, host_wants: 0, hosts: 1, chaos: false, bursts: 2, early_percent: 75, late_from_ms: 0,
-                long_lived: false, silent_percent: 2, release_ms: 2 * SIM_HOUR)
+            Shape(wants: 90, host_wants: 0, hosts: 1, chaos: false, bursts: 2, early_percent: 75,
+                late_from_ms: 0, long_lived: false, silent_percent: 2, release_ms: 2 * SIM_HOUR)
         }
         let w = run_fleet(mut db, t, seed, shape)
         if let Some(what) = w.quota {
@@ -981,10 +1002,16 @@ fn no_leaked_vm() -> Result[(), String] waits {
         let t = declare_directory(mut db)
         let end_ms = 6 * SIM_HOUR + SETTLE_MS
         let chaos = seed % 2 == 1
-        let w = run_fleet(mut db, t, seed, Shape(wants: 40, host_wants: if chaos { 14u64 } else {
+        let w = run_fleet(mut db, t, seed, Shape(wants: 40, host_wants: if chaos {
+            14u64
+        } else {
             6u64
-        }, hosts: if chaos { 3u64 } else { 1u64 }, chaos: chaos, bursts: 2, early_percent: 50,
-            late_from_ms: 0, long_lived: false, silent_percent: 8, release_ms: 6 * SIM_HOUR))
+        }, hosts: if chaos {
+            3u64
+        } else {
+            1u64
+        }, chaos: chaos, bursts: 2, early_percent: 50, late_from_ms: 0, long_lived: false,
+            silent_percent: 8, release_ms: 6 * SIM_HOUR))
         let Committed(done) = result.unwrap(store.run(mut db, None, OpEnv(t: clone(t)),
             operator_tx)) else {
             fail("read did not commit")
@@ -1001,8 +1028,7 @@ fn no_leaked_vm() -> Result[(), String] waits {
         }
         let mut i: u64 = 0
         while i < list.len(w.boat.boxes) {
-            if sandbox_exists(w.boat.boxes[i], end_ms) && !list.contains(named, decimal(
-                i)) {
+            if sandbox_exists(w.boat.boxes[i], end_ms) && !list.contains(named, decimal(i)) {
                 return Error(seeded(seed, "a Boat sandbox outlived its released pack"))
             }
             i += 1
@@ -1052,9 +1078,9 @@ fn host_capacity_never_exceeded() -> Result[(), String] waits {
         let mut db = open_store()
         let t = declare_directory(mut db)
         // Host demand far above what three hosts hold, kept for hours.
-        let w = run_fleet(mut db, t, seed, Shape(wants: 60, host_wants: 30, hosts: 3,
-            chaos: true, bursts: 2, early_percent: 50, late_from_ms: 0, long_lived: true,
-            silent_percent: 4, release_ms: 6 * SIM_HOUR))
+        let w = run_fleet(mut db, t, seed, Shape(wants: 60, host_wants: 30, hosts: 3, chaos: true,
+            bursts: 2, early_percent: 50, late_from_ms: 0, long_lived: true, silent_percent: 4,
+            release_ms: 6 * SIM_HOUR))
         if let Some(what) = w.capacity {
             return Error(seeded(seed, what))
         }
@@ -1063,7 +1089,6 @@ fn host_capacity_never_exceeded() -> Result[(), String] waits {
 }
 
 // ---- Rollups ---------------------------------------------------------------------------------
-
 type RunPlan {
     repo: u64,
     early: iface.RunSummary,
@@ -1114,11 +1139,10 @@ fn naive_rank(xs: List[u64], p: u64) -> u64 {
 
 /// The statistics of the finished runs the Directory has been told about, of one
 /// repository or all, that finished in `[from_ms, to_ms)`: recomputed from the raw records.
-fn recompute(runs: List[RunPlan], told: List[bool], repo: Option[u64], from_ms: u64,
-    to_ms: u64) -> Expect {
-    let mut e = Expect(n: 0, pass: 0, fail: 0, cancelled: 0, p50_ms: 0, p95_ms: 0,
-        queue_p95_ms: 0, queue_sum_ms: 0, boot_sum_ms: 0, exec_sum_ms: 0, steps: 0,
-        cached_steps: 0)
+fn recompute(runs: List[RunPlan], told: List[bool], repo: Option[u64], from_ms: u64, to_ms: u64) ->
+    Expect {
+    let mut e = Expect(n: 0, pass: 0, fail: 0, cancelled: 0, p50_ms: 0, p95_ms: 0, queue_p95_ms: 0,
+        queue_sum_ms: 0, boot_sum_ms: 0, exec_sum_ms: 0, steps: 0, cached_steps: 0)
     let mut execs: List[u64] = list.new()
     let mut queues: List[u64] = list.new()
     let mut i: u64 = 0
@@ -1167,8 +1191,8 @@ fn differs(got: directory_kernel.RunStat, want: Expect) -> Option[String] {
     if got.runs.n != want.n {
         return Some("run count")
     }
-    if got.runs.pass != want.pass || got.runs.fail != want.fail ||
-        got.runs.cancelled != want.cancelled {
+    if got.runs.pass != want.pass || got.runs.fail != want.fail || got.runs.cancelled !=
+        want.cancelled {
         return Some("pass, fail or cancelled count")
     }
     if got.runs.p50_ms != want.p50_ms {
@@ -1219,8 +1243,8 @@ fn check_rollups(mut db: store.Db, t: directory_kernel.Tables, mut g: Rng, runs:
     told: List[bool], now_ms: u64) -> Result[(), String] waits {
     let today = now_ms / SIM_DAY
     for repo in 1u64 .. 3 {
-        let Committed(done) = result.unwrap(store.run(mut db, None, DaysEnv(t: clone(t),
-            repo: repo, to_day: today), days_tx)) else {
+        let Committed(done) = result.unwrap(store.run(mut db, None, DaysEnv(t: clone(t), repo: repo,
+            to_day: today), days_tx)) else {
             fail("read did not commit")
         }
         for day in 0u64 .. today {
@@ -1247,7 +1271,11 @@ fn check_rollups(mut db: store.Db, t: directory_kernel.Tables, mut g: Rng, runs:
         let from_ms = floor_ms + under(mut g, 6 * SIM_DAY)
         let to_ms = from_ms + under(mut g, 3 * SIM_DAY)
         let pick = under(mut g, 3)
-        let repo: Option[u64] = if pick == 0 { None } else { Some(pick) }
+        let repo: Option[u64] = if pick == 0 {
+            None
+        } else {
+            Some(pick)
+        }
         let Committed(done) = result.unwrap(store.run(mut db, None, WindowEnv(t: clone(t),
             repo: repo, from_ms: from_ms, to_ms: to_ms), window_tx)) else {
             fail("read did not commit")
@@ -1282,15 +1310,14 @@ fn draw_runs(mut g: Rng, mut runs: List[RunPlan], count: u64, from_ms: u64) {
         let cached: u32 = int.narrow(under(mut g, step_count + 1))
         // Few distinct durations, so that ranks fall on ties.
         let last = iface.RunSummary(sha: clone(sha), ref_name: plan.forge("refs/heads/main"),
-            outcome: outcome, waiting: 0, updated_ms: finished_ms,
-            queue_ms: 100 * under(mut g, 30), boot_ms: under(mut g, 9000),
-            exec_ms: 1000 * under(mut g, 40), steps: steps, cached_steps: cached, class: Member)
+            outcome: outcome, waiting: 0, updated_ms: finished_ms, queue_ms: 100 * under(mut g, 30),
+            boot_ms: under(mut g, 9000), exec_ms: 1000 * under(mut g, 40), steps: steps,
+            cached_steps: cached, class: Member)
         let mut early: iface.RunSummary = clone(last)
         early.outcome = Running
         early.updated_ms = finished_ms - 1 - under(mut g, SIM_HOUR)
         early.exec_ms = 0
-        list.push(mut runs, RunPlan(repo: 1 + under(mut g, 2), early: take early,
-            last: take last))
+        list.push(mut runs, RunPlan(repo: 1 + under(mut g, 2), early: take early, last: take last))
     }
 }
 
@@ -1326,11 +1353,9 @@ fn rollup_case(seed: u64) -> Result[(), String] waits {
         // A few first reports, and a few repeats, come after the run's day left retention.
         let stale_ms = 42 * SIM_DAY + under(mut g, 4 * SIM_DAY)
         if chance(mut g, 4) {
-            list.push(mut arrivals, Arrival(at_ms: finished_ms + stale_ms, run: i,
-                terminal: true))
+            list.push(mut arrivals, Arrival(at_ms: finished_ms + stale_ms, run: i, terminal: true))
         } else {
-            list.push(mut arrivals, Arrival(at_ms: finished_ms + late_ms, run: i,
-                terminal: true))
+            list.push(mut arrivals, Arrival(at_ms: finished_ms + late_ms, run: i, terminal: true))
             if chance(mut g, 8) {
                 list.push(mut arrivals, Arrival(at_ms: finished_ms + stale_ms, run: i,
                     terminal: true))
@@ -1407,9 +1432,12 @@ fn draw_step_samples(mut g: Rng) -> List[directory_kernel.stats.StepSample] {
         string.push_uint(mut name, under(mut g, 6), 10, 0, ' ')
         let failed = chance(mut g, 30)
         list.push(mut out, directory_kernel.stats.StepSample(name: take name,
-            sample: directory_kernel.stats.Sample(verdict: if failed { Fail } else { Pass },
-            queue_ms: under(mut g, 5000), boot_ms: under(mut g, 5000),
-            exec_ms: 1000 * under(mut g, 30), cached: false, flaky: false)))
+            sample: directory_kernel.stats.Sample(verdict: if failed {
+            Fail
+        } else {
+            Pass
+        }, queue_ms: under(mut g, 5000), boot_ms: under(mut g, 5000), exec_ms: 1000 * under(mut g,
+            30), cached: false, flaky: false)))
     }
     take out
 }
@@ -1435,9 +1463,9 @@ fn step_case(seed: u64) -> Result[(), String] {
             }
         }
         counted += row.tally.n
-        if row.tally.n != list.len(execs) || row.tally.exec_sum_ms != total ||
-            row.tally.fail != failed || row.tally.p50_ms != naive_rank(execs, 50) ||
-            row.tally.p95_ms != naive_rank(execs, 95) {
+        if row.tally.n != list.len(execs) || row.tally.exec_sum_ms != total || row.tally.fail !=
+            failed || row.tally.p50_ms != naive_rank(execs, 50) || row.tally.p95_ms != naive_rank(
+            execs, 95) {
             return Error(string.from("a step's rollup differs from its records"))
         }
     }
@@ -1480,7 +1508,6 @@ fn rollup_equals_recompute() -> Result[(), String] waits {
 // version that is not newer, also after a removal; `ingest` keeps one `events` row per key.
 // A message from the Directory's outbox arrives late, twice, out of order or not at all, and
 // its acknowledgement may be lost.
-
 type Mail {
     at_ms: u64,
     id: u64,
@@ -1604,7 +1631,8 @@ fn mail_in(mut db: store.Db, t: directory_kernel.Tables, mut w: Town, mut g: Rng
 }
 
 /// Delivers the mail and runs the ticks that are due up to `until_ms`.
-fn drain(mut db: store.Db, t: directory_kernel.Tables, mut w: Town, mut g: Rng, until_ms: u64) waits {
+fn drain(mut db: store.Db, t: directory_kernel.Tables, mut w: Town, mut g: Rng,
+    until_ms: u64) waits {
     loop {
         let mut first: Option[u64] = None
         let mut pick: u64 = 0
@@ -1688,8 +1716,8 @@ fn access_case(seed: u64) -> AccessFault waits {
         let at = (repo - 1) * 6 + i
         if roll < 55 {
             let rank = under(mut g, 5)
-            let acts = dir_call(mut db, t, w.now_ms, DoMember(directory_kernel.MemberSet(
-                by: root(), repo: repo, email: person(i, "@example.com"), grant: grant_of(rank))))
+            let acts = dir_call(mut db, t, w.now_ms, DoMember(directory_kernel.MemberSet(by: root(),
+                repo: repo, email: person(i, "@example.com"), grant: grant_of(rank))))
             mail_out(mut w, mut g, acts)
             let _ = list.set(mut want, at, rank)
         } else if roll < 65 {
@@ -1700,8 +1728,8 @@ fn access_case(seed: u64) -> AccessFault waits {
         } else if roll < 78 {
             if !(signed[i] && want[at] == 4) {
                 let made = try_call(mut db, t, w.now_ms, DoMember(directory_kernel.MemberSet(
-                    by: iface.Subject(id: person(i, "")), repo: repo,
-                    email: person(under(mut g, 6), "@example.com"), grant: Some(Admin))))
+                    by: iface.Subject(id: person(i, "")), repo: repo, email: person(under(mut g, 6),
+                    "@example.com"), grant: Some(Admin))))
                 if let Some(acts) = made {
                     mail_out(mut w, mut g, acts)
                     fault.members = Some("someone who is not Admin changed a member")
@@ -1712,8 +1740,8 @@ fn access_case(seed: u64) -> AccessFault waits {
             let mut id: Bytes = list.new()
             list.push(mut id, int.narrow(d))
             let event = iface.ForgeEvent(key: Delivery(clone(id)), received_ms: w.now_ms,
-                body: Push(iface.PushBody(ref_name: plan.forge("refs/heads/main"),
-                before: clone(sha), after: clone(sha), pusher: plan.forge("p"))))
+                body: Push(iface.PushBody(ref_name: plan.forge("refs/heads/main"), before: clone(
+                sha), after: clone(sha), pusher: plan.forge("p"))))
             let acts = dir_call(mut db, t, w.now_ms, DoHook(directory_kernel.Hook(repo: repo,
                 id: take id, kind: "push", event: Some(take event))))
             mail_out(mut w, mut g, acts)
@@ -1731,7 +1759,11 @@ fn access_case(seed: u64) -> AccessFault waits {
     drain(mut db, t, mut w, mut g, w.now_ms + 20 * SIM_MINUTE)
     for repo in 1u64 .. 3 {
         for i in 0u64 .. 6 {
-            let expect = if signed[i] { want[(repo - 1) * 6 + i] } else { 0u64 }
+            let expect = if signed[i] {
+                want[(repo - 1) * 6 + i]
+            } else {
+                0u64
+            }
             let got = match map.get(w.mirror, tag(repo, person(i, ""))) {
                 Some(row) => row.0,
                 None => 0,

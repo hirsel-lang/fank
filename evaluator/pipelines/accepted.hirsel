@@ -12,7 +12,8 @@ pub fn plan(ev: fank_plan.Event) -> fank_plan.Plan {
     fank_plan.argv(mut build, take checkout)
     fank_plan.env_from_event(mut build, "PR_TITLE", Title)
     fank_plan.add(mut p, take build)
-    if fank_plan.tainted_eq(ev.ref_name, "refs/heads/main") || fank_plan.changed_matches(ev, "docs/*") {
+    if fank_plan.tainted_eq(ev.ref_name, "refs/heads/main") || fank_plan.changed_matches(ev,
+        "docs/*") {
         let mut docs = fank_plan.step("docs", Boat("small"), image, 600)
         fank_plan.after(mut docs, "build")
         fank_plan.cmd(mut docs, "make docs")

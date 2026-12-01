@@ -4,7 +4,6 @@
 // its own byte offset space starting at 0, and its rows are always a gapless prefix of what the
 // guest sent: a row's key is the offset of its first byte. Every function here is a pure step over
 // a `store.Tx`; the Repo kernel owns `attempts.committed` and passes it in.
-
 /// `(run, step, attempt, stream, offset)`.
 pub type Key = (u64, u32, u32, u8, u64)
 
@@ -50,8 +49,8 @@ fn tail_rows(tx: store.Tx, t: Chunks, at: iface.StepRef, stream: u8, end: u64, w
         return Ok(rows)
     }
     let mut got: u64 = 0
-    let mut back = store.range_reverse(tx, t, Included(chunk_key(at, stream, 0)), Excluded(chunk_key(at, stream,
-        end)))?
+    let mut back = store.range_reverse(tx, t, Included(chunk_key(at, stream, 0)), Excluded(
+        chunk_key(at, stream, end)))?
     while got < want {
         let Some((k, chunk)) = store.next_in(tx, mut back)? else {
             break
@@ -92,20 +91,20 @@ pub fn append(mut tx: store.Tx, t: Chunks, at: iface.StepRef, stream: u8, commit
     let tail = tail_rows(tx, t, at, stream, committed, redact.SCRUB_REACH)?
     let mut buf: Bytes = list.new()
     for i in 0 .. list.len(tail) {
-        list.append(mut buf, tail[i].1.data)
+        list.append(mut buf, tail[i].1 .data)
     }
     let old = list.len(buf)
     list.append(mut buf, list.slice(sent, skip, len))
     redact.scrub(mut buf)
     let mut at_buf: u64 = 0
     for i in 0 .. list.len(tail) {
-        let n = list.len(tail[i].1.data)
+        let n = list.len(tail[i].1 .data)
         let now = list.slice(buf, at_buf, at_buf + n)
-        if now != tail[i].1.data {
+        if now != tail[i].1 .data {
             let mut masked: Bytes = list.new()
             list.append(mut masked, now)
-            store.put(mut tx, t, chunk_key(at, stream, tail[i].0), Chunk(time_ms: tail[i].1.time_ms,
-                data: take masked))?
+            store.put(mut tx, t, chunk_key(at, stream, tail[i].0), Chunk(
+                time_ms: tail[i].1 .time_ms, data: take masked))?
         }
         at_buf += n
     }
@@ -135,13 +134,13 @@ pub fn read_from(tx: store.Tx, t: Chunks, at: iface.StepRef, stream: u8, from: u
         return Ok(out)
     }
     let mut start = from
-    let mut back = store.range_reverse(tx, t, Included(chunk_key(at, stream, 0)), Included(chunk_key(at, stream,
-        from)))?
+    let mut back = store.range_reverse(tx, t, Included(chunk_key(at, stream, 0)), Included(
+        chunk_key(at, stream, from)))?
     if let Some((k, _)) = store.next_in(tx, mut back)? {
         start = k.4
     }
-    let mut rows = store.range(tx, t, Included(chunk_key(at, stream, start)), Included(chunk_key(at, stream,
-        END)))?
+    let mut rows = store.range(tx, t, Included(chunk_key(at, stream, start)), Included(chunk_key(at,
+        stream, END)))?
     while list.len(out) < max_rows {
         let Some((k, chunk)) = store.next_in(tx, mut rows)? else {
             break

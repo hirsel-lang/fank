@@ -416,8 +416,8 @@ pub fn repo_add(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Repo
     Fault] {
     let by = person(caller)?
     let now = store.info(mut tx).at
-    let (repo, acts) = directory_kernel.repo_add(mut tx, h.k, now, directory_kernel.RepoAdd(by: take by,
-        slug: string.from(a.slug), git_url: string.from(a.git_url), public: a.public,
+    let (repo, acts) = directory_kernel.repo_add(mut tx, h.k, now, directory_kernel.RepoAdd(
+        by: take by, slug: string.from(a.slug), git_url: string.from(a.git_url), public: a.public,
         default_branch: string.from(a.default_branch), trusted_refs: clone(a.trusted_refs),
         webhook_secret: clone(a.webhook_secret))) ?=> fault
     settle(mut tx, h, take acts)?
@@ -488,14 +488,16 @@ pub type RepoAt: codec + send {
     trusted_refs: List[String]
 }
 
-fn repo_at(tx: store.Tx, h: Tables, repo: u64, row: directory_kernel.Repo) -> Result[Option[
-    RepoAt], store.Error] {
+fn repo_at(tx: store.Tx, h: Tables, repo: u64, row: directory_kernel.Repo) -> Result[Option[RepoAt],
+    store.Error] {
     let Ok(Some(saved)) = tenants.directory.row(tx, h.k.places, iface.repo_id(repo)) else {
         return Ok(None)
     }
     Ok(Some(RepoAt(repo: repo, epoch: saved.entry.epoch, slug: string.from(row.slug),
-        git_url: string.from(row.git_url), reach: match saved.entry.reach { Some(r) => Some(string.from(r.base)), None => None }, state: clone(
-        saved.entry.state), claiming: row.claiming, public: row.public,
+        git_url: string.from(row.git_url), reach: match saved.entry.reach {
+        Some(r) => Some(string.from(r.base)),
+        None => None
+    }, state: clone(saved.entry.state), claiming: row.claiming, public: row.public,
         default_branch: string.from(row.default_branch), trusted_refs: clone(row.trusted_refs))))
 }
 
@@ -727,10 +729,10 @@ pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: 
     session.n_pool = 4194304u64
     runner.PlaceConfig(startup: None, backing: take backing, sizes: store.default_settings(),
         selection: take selection, place: code.describe(place), n_place: 16777216u64,
-        schema: code.describe(schema), session: session, max_sessions: 64u64,
-        proxies: list.new(), publisher_bytes: Some(1048576u64), listen: take listen, net: net,
-        tasks: tasks, clock: clock, random: random, stop: runner.Stop(lag_ms: 0u64,
-        grace_ms: 1000u64), wire: Some(runner.wire(code.describe(bind), BIND_BYTES, BIND_STEPS)),
-        grants: Some(take grants), triggers: Some(runner.TriggerConfig(entries: entries(),
-        author: store.Caller(issuer: SELF, subject: list.new()))), idle: None, http: None)
+        schema: code.describe(schema), session: session, max_sessions: 64u64, proxies: list.new(),
+        publisher_bytes: Some(1048576u64), listen: take listen, net: net, tasks: tasks,
+        clock: clock, random: random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: Some(runner.wire(code.describe(bind), BIND_BYTES, BIND_STEPS)), grants: Some(
+        take grants), triggers: Some(runner.TriggerConfig(entries: entries(), author: store.Caller(
+        issuer: SELF, subject: list.new()))), idle: None, http: None)
 }

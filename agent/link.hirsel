@@ -2,7 +2,6 @@
 // Place, opened with the pack token. One task owns it. It carries the machine's calls in the
 // order the machine sent them and answers each as a `Reply` event, reports a lost session as
 // `Lost`, and reports each new `control` row.
-
 /// What the driver asks of the session: a call to carry, or to drop the session.
 pub type Order: send = Do(u64, Call) | Reset
 
@@ -48,8 +47,8 @@ const IDLE_NS: u64 = 1_000_000_000
 
 /// Starts the session task. The session itself opens at the first call, so a Place that is
 /// unreachable at boot is a lost call the machine retries, not a failed start.
-pub fn dial(o: Offer, net: Net, clock: Clock, random: Random, tasks: Tasks, take inbox: Sender[In]) ->
-    Result[Link, String] waits {
+pub fn dial(o: Offer, net: Net, clock: Clock, random: Random, tasks: Tasks, take inbox: Sender[
+    In]) -> Result[Link, String] waits {
     let site = broker_site(o.place) ?=> |_| NO_PLACE
     if site.tls {
         // `runner.client` dials plain TCP only at the pinned toolchain.
@@ -72,8 +71,8 @@ pub fn dial(o: Offer, net: Net, clock: Clock, random: Random, tasks: Tasks, take
     list.append(mut authority, string.as_bytes(site.authority))
     let job = LinkJob(address: Addr(ip: ip, port: site.port), authority: take authority,
         pack: iface.PackRef(run: o.pack.run, pack: o.pack.pack, gen: o.pack.gen),
-        token: string.from(o.token), keys: repo.entry_keys(), net: net, clock: clock, random: random, tasks: tasks,
-        orders: take rx, inbox: take inbox)
+        token: string.from(o.token), keys: repo.entry_keys(), net: net, clock: clock,
+        random: random, tasks: tasks, orders: take rx, inbox: take inbox)
     let session = task.spawn(tasks, bytes LINK_BYTES, take job, link_task)
     Ok(Link(orders: take orders, session: take session))
 }

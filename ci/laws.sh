@@ -1,21 +1,39 @@
 #!/bin/bash
-# Checks every workspace member and runs the laws of each member that declares tests, against
-# the Hirsel in $HIRSEL. `hirsel check` takes a package directory, not the workspace root.
-set -euo pipefail
+# Checks the formatting of every source and manifest, checks every workspace member and runs the
+# laws of each member that declares tests, against the Hirsel in $HIRSEL. Every step runs even
+# after one fails; the script fails at the end, naming each red step. `hirsel check` takes a
+# package directory, not the workspace root.
+set -uo pipefail
 
 hirsel=${HIRSEL:-hirsel}
 cd "$(dirname "$0")/.."
+red=()
+step() {
+    local name=$1
+    shift
+    echo "== $name"
+    if ! "$@"; then
+        red+=("$name")
+    fi
+}
+
 members=$(sed -n '/members:/,/]/p' hirsel.hcfg | grep -o '"[^"]*"' | tr -d '"')
+step "fmt sources" "$hirsel" fmt --check $(git ls-files '*.hirsel')
+step "fmt manifests" "$hirsel" fmt --check --data $(git ls-files '*.hcfg')
 for m in $members; do
-    echo "== check $m"
-    "$hirsel" check "$m" --locked
+    step "check $m" "$hirsel" check "$m" --locked
 done
 for m in $members; do
     if grep -q 'tests:' "$m/hirsel.hcfg"; then
-        echo "== test $m"
-        "$hirsel" test "$m" --locked --test-timeout 300
+        step "test $m" "$hirsel" test "$m" --locked --test-timeout 300
     fi
 done
 # Laws that are compile refusals: each script checks its own pipelines against $HIRSEL.
-echo "== refused evaluator"
-HIRSEL=$hirsel evaluator/refused.sh
+step "refused evaluator" env HIRSEL="$hirsel" evaluator/refused.sh
+
+if [ ${#red[@]} -ne 0 ]; then
+    echo "== red: ${#red[@]}"
+    printf '  %s\n' "${red[@]}"
+    exit 1
+fi
+echo "== all green"

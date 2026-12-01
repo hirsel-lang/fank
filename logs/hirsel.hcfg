@@ -10,5 +10,6 @@ pkg_v1.Package(
         ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../iface", authority: [])),
         ("redact", Path(package: "hirsel.ai/redact", major: 1, path: "../redact", authority: [])),
     ],
-    tests: Some(Tests(sources: [("laws.hirsel", "logs")], root_limit: Some(268435456), grants: [Tasks], runs: [])),
+    tests: Some(Tests(sources: [("laws.hirsel", "logs")], root_limit: Some(268435456), grants: [
+        Tasks], runs: [])),
 )

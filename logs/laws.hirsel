@@ -2,7 +2,6 @@
 // it sends arbitrary slices of it (resends, overlaps, slices past the committed end, any order),
 // each `append` in its own transaction, and the law checks the committed rows against the model.
 // Oracle: the model's string, with the body of every token the generator planted masked by hand.
-
 type Send: send {
     // 0–2: start up to 40 bytes behind what the model last saw acknowledged; 3: anywhere.
     kind: u64,
@@ -41,8 +40,11 @@ fn plant(mut src: std.prop.Source, mut text: Bytes, mut masked: Bytes, prefix: S
 }
 
 const ALNUM: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
 const UPPER: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
 const PAT: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+
 const B64: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\n"
 
 fn draw_log(mut src: std.prop.Source) -> LogCase {
@@ -147,7 +149,8 @@ fn read_tx(tx: store.Tx, e: ReadEnv) -> Result[List[logs.Row], store.Error] {
 fn rows_of(db: store.Db, t: logs.Chunks, at: iface.StepRef, from: u64) -> List[logs.Row] waits {
     let reader = result.unwrap(store.reader(db, store.READER_PIN_MIN))
     let env = ReadEnv(t: clone(t), at: at, from: from)
-    let Seen(take seen) = result.unwrap(store.look(reader, store.snapshot(db), None, env, read_tx)) else {
+    let Seen(take seen) = result.unwrap(store.look(reader, store.snapshot(db), None, env,
+        read_tx)) else {
         fail("log read")
     }
     let store.Seen(value: take value, ..) = take seen
@@ -229,8 +232,8 @@ fn send(mut db: store.Db, t: logs.Chunks, at: iface.StepRef, k: LogCase, mut com
     }
     let mut sent: Bytes = list.new()
     list.append(mut sent, list.slice(k.text, offset, end))
-    let env = Env(t: clone(t), at: at, committed: committed, cap: k.cap, offset: offset, sent: take
-        sent)
+    let env = Env(t: clone(t), at: at, committed: committed, cap: k.cap, offset: offset,
+        sent: take sent)
     let Committed(done) = result.unwrap(store.run(mut db, None, env, append_tx)) else {
         return Error(string.from("append did not commit"))
     }

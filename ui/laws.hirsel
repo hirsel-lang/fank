@@ -1,15 +1,14 @@
 // The observatory served on a loopback listener and read over HTTP the way a browser reads it.
-
 /// bug: a run link the runs list renders names a run other than the row's, as when the list
 /// decodes the slot key with one byte order and the Runner wire carries the other
 /// (`/runs/72057594037927936` for run #1), or a run page that subscribes to another run.
 /// oracle: the fixture's run numbers, 1 through 44 (`seed` writes those runs and returns 44),
 /// written here by hand.
 @test
-fn run_links_reach_their_runs(clock: Clock, random: Random, tasks: Tasks, net: Net,
-    err: Stderr) -> Result[(), String] waits {
-    let (take listener, addr) = host.listen(net, std.net.localhost(0u16), 8u16) ?=> |_|
-        "the law could not listen"
+fn run_links_reach_their_runs(clock: Clock, random: Random, tasks: Tasks, net: Net, err: Stderr) ->
+    Result[(), String] waits {
+    let (take listener, addr) = host.listen(net, std.net.localhost(0u16),
+        8u16) ?=> |_| "the law could not listen"
     let (take front, take owner) = runner.local_http_front(take listener, tasks, clock, http(),
         funding()) ?=> |_| "the observatory front did not open"
     let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
@@ -42,7 +41,8 @@ fn visit(take v: Visitor) -> Result[(), String] waits {
 
 fn walk(n: Net, clock: Clock, addr: Addr) -> Result[(), String] waits {
     // The Idempotency-Key a browser sends (`ui.js`): `"<wall ms, 16 hex><nonce, 16 hex>.0"`.
-    let mut ask_seed = std.http.copy_bytes(b"POST /dev/seed HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 0\r\nIdempotency-Key: \"")
+    let mut ask_seed = std.http.copy_bytes(
+        b"POST /dev/seed HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 0\r\nIdempotency-Key: \"")
     let wall = host.wall_ms(clock)
     for k in 0u64 .. 16u64 {
         let nibble = (wall >> ((15u64 - k) * 4u64)) & 15u64
@@ -53,7 +53,8 @@ fn walk(n: Net, clock: Clock, addr: Addr) -> Result[(), String] waits {
     if !contains(payload(seeded), b"seeded 44") {
         return Error("the fixture did not seed 44 runs")
     }
-    let listed = exchange(n, clock, addr, b"GET /live/runs?datastar=%7B%7D HTTP/1.1\r\nHost: a\r\nConnection: close\r\nDatastar-Request: true\r\nAccept: text/event-stream\r\n\r\n",
+    let listed = exchange(n, clock, addr,
+        b"GET /live/runs?datastar=%7B%7D HTTP/1.1\r\nHost: a\r\nConnection: close\r\nDatastar-Request: true\r\nAccept: text/event-stream\r\n\r\n",
         true)?
     let links = run_links(payload(listed))
     let mut linked: List[bool] = list.new()
@@ -79,7 +80,8 @@ fn walk(n: Net, clock: Clock, addr: Addr) -> Result[(), String] waits {
         let reply = exchange(n, clock, addr, string.as_bytes(ask), false)?
         let mut subscribes = string.from("/live/run?run=")
         string.push_u64(mut subscribes, run)
-        if !starts(reply, b"HTTP/1.1 200 ") || !subscribes_to(payload(reply), string.as_bytes(subscribes)) {
+        if !starts(reply, b"HTTP/1.1 200 ") || !subscribes_to(payload(reply), string.as_bytes(
+            subscribes)) {
             let mut why = string.from("/runs/")
             string.push_u64(mut why, run)
             string.push(mut why, " is not that run's page")
@@ -227,8 +229,8 @@ fn exchange(n: Net, clock: Clock, addr: Addr, request: Bytes, first_event: bool)
             list.reserve(mut received, 65536u64)
         }
         let available = list.capacity(received) - list.len(received)
-        let size = host.recv_bounded(mut input, mut received, available, until) ?=> |_|
-            "the response did not arrive"
+        let size = host.recv_bounded(mut input, mut received, available,
+            until) ?=> |_| "the response did not arrive"
         if size == 0u64 {
             break
         }

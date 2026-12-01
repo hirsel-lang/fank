@@ -4,14 +4,19 @@ pkg_v1.Package(
     version: "1.0.0",
     min_hirsel: "0.4.4",
     charge: ChargeV1,
-    sources: [("agent.hirsel", "agent"), ("spool.hirsel", "agent"), ("run.hirsel", "agent"), ("link.hirsel", "agent")],
+    sources: [("agent.hirsel", "agent"), ("spool.hirsel", "agent"), ("run.hirsel", "agent"), (
+        "link.hirsel", "agent")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../iface", authority: [])),
         ("plan", Path(package: "hirsel.ai/fank_plan", major: 1, path: "../plan", authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
-        ("repo_kernel", Path(package: "hirsel.ai/fank/repo_kernel", major: 1, path: "../kernel/repo", authority: [])),
-        ("repo", Path(package: "hirsel.ai/fank/repo", major: 1, path: "../places/repo", authority: [Clock, Dir, Random, Secret, Tasks])),
+        ("repo_kernel", Path(package: "hirsel.ai/fank/repo_kernel", major: 1,
+            path: "../kernel/repo", authority: [])),
+        ("repo", Path(package: "hirsel.ai/fank/repo", major: 1, path: "../places/repo", authority: [
+            Clock, Dir, Random, Secret, Tasks])),
     ],
-    tests: Some(Tests(sources: [("laws.hirsel", "agent")], root_limit: Some(268435456), grants: [Clock, Tasks, Dir("."), Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)), Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))], runs: [])),
+    tests: Some(Tests(sources: [("laws.hirsel", "agent")], root_limit: Some(268435456), grants: [
+        Clock, Tasks, Dir("."), Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
+        Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))], runs: [])),
 )

@@ -1,7 +1,6 @@
 // The guest wire calls (docs/SPEC.md §4.2) as transitions. The caller is a pack token's subject,
 // `PackRef`; every call names `(run, step, attempt)` and, after `start`, the fence. A call that
 // does not match the rows is answered `Stale` and writes nothing (§3.4 rule 3).
-
 type Seat {
     step: StepRow,
     attempt: AttemptRow,
@@ -139,8 +138,8 @@ pub fn start(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef, at: ifa
     for i in dv.inputs {
         let name: String = string.from(i.1)
         match st(store.fetch(tx, t.artifacts, (at.run, i.0, name)))? {
-            Some(art) => list.push(mut inputs, iface.Artifact(name: string.from(i.1),
-                digest: clone(art.digest), size: art.size)),
+            Some(art) => list.push(mut inputs, iface.Artifact(name: string.from(i.1), digest: clone(
+                art.digest), size: art.size)),
             None => {},
         }
     }
@@ -209,14 +208,16 @@ pub fn append(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef, at: if
     }
     let c = here.attempt.committed[int.widen(stream)]
     let mut a: AttemptRow = clone(here.attempt)
-    let next = match st(logs.append(mut tx, t.log_chunks, at, stream, c, LOG_CAP, offset, data, now))? {
+    let next = match st(logs.append(mut tx, t.log_chunks, at, stream, c, LOG_CAP, offset, data,
+        now))? {
         Ack(n) => n,
         Gap(n) => {
             return Ok(Out(reply: Error(Gap(n)), effects: list.new()))
         },
         LogCap => {
             if started {
-                a.state = Cancelling(AgentError("log cap exceeded"), now + GRACE_MS + CANCEL_SLACK_MS)
+                a.state = Cancelling(AgentError("log cap exceeded"), now + GRACE_MS +
+                    CANCEL_SLACK_MS)
                 st(store.put(mut tx, t.attempts, (at.run, at.step, at.attempt), take a))?
             }
             return Ok(Out(reply: Error(LogCap), effects: list.new()))
@@ -285,8 +286,8 @@ pub fn finish(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef, at: if
     }
     for art in artifacts {
         st(store.put(mut tx, t.artifacts, (at.run, at.step, string.from(art.name)), ArtifactRow(
-            digest: clone(art.digest), size: art.size, attempt: at.attempt,
-            promotable: ok && clean)))?
+            digest: clone(art.digest), size: art.size, attempt: at.attempt, promotable: ok &&
+            clean)))?
     }
     let kept: iface.Exit = clone(ended)
     a.exit = Some(take kept)
@@ -371,8 +372,7 @@ pub fn leave(mut tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef) -> Resu
 
 /// The one row of the `control` subscription: whether the pack still has work, the step being
 /// cancelled, and the shell grant, each read from rows.
-pub fn control(tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef) -> Result[Control,
-    Refusal] {
+pub fn control(tx: store.Tx, t: Tables, now: u64, pack: iface.PackRef) -> Result[Control, Refusal] {
     let mut out = Control(open: false, cancel: None, shell: None)
     let Some(take p) = st(store.fetch(tx, t.packs, (pack.run, pack.pack)))? else {
         return Ok(take out)

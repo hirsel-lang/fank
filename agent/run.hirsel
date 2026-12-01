@@ -93,9 +93,9 @@ pub fn main(args: Args, work: Dir, exec: Exec, net: Net, clock: Clock, random: R
         }
     }
     let m = new(offer.pack, SPOOL_BYTES)
-    let mut d = Driver(m: take m, offer: take offer, caps: take caps, link: take link, helpers: list.new(), inbox: inbox,
-        spools: take spools, readers: list.new(), signals: None, held: None, dir: string.new(),
-        secrets: list.new(), redactor: None, off: false)
+    let mut d = Driver(m: take m, offer: take offer, caps: take caps, link: take link,
+        helpers: list.new(), inbox: inbox, spools: take spools, readers: list.new(), signals: None,
+        held: None, dir: string.new(), secrets: list.new(), redactor: None, off: false)
     drive(mut d, rx)
     Ok(())
 }
@@ -471,7 +471,8 @@ fn fetch_all(job: Fetch) -> Result[List[String], String] waits {
         let until_ns = std.clock.deadline_after_ms(host.mono_ns(job.clock), HTTP_MS)
         let req = std.http_client.Fetch(method: "GET", url: take url, headers: bearer(job.token),
             body: list.new())
-        let head = std.http_client.fetch_all(job.http, mut body, take req, until_ns) ?=> |_| "fank-agent: secret fetch failed"
+        let head = std.http_client.fetch_all(job.http, mut body, take req,
+            until_ns) ?=> |_| "fank-agent: secret fetch failed"
         if std.http_client.status(head) != 200 {
             return Error("fank-agent: secret fetch refused")
         }

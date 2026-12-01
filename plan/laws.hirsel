@@ -9,8 +9,8 @@ fn admitted(s: String) -> bool {
 
 @test
 fn sha_admits_only_object_ids() -> Result[(), ()] {
-    if !admitted("0123456789abcdef0123456789abcdef01234567") ||
-        !admitted("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {
+    if !admitted("0123456789abcdef0123456789abcdef01234567") || !admitted(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {
         fail("refused a valid object id")
     }
     let mut bad: List[String] = list.new()
@@ -37,7 +37,8 @@ fn sha_admits_only_object_ids() -> Result[(), ()] {
 fn glob_matches_whole_text() -> Result[(), ()] {
     let mut cases: List[(String, String, bool)] = list.new()
     list.push(mut cases, (string.from("refs/heads/main"), string.from("refs/heads/main"), true))
-    list.push(mut cases, (string.from("refs/heads/main-evil"), string.from("refs/heads/main"), false))
+    list.push(mut cases, (string.from("refs/heads/main-evil"), string.from("refs/heads/main"),
+        false))
     list.push(mut cases, (string.from("refs/heads/mai"), string.from("refs/heads/main"), false))
     list.push(mut cases, (string.from("refs/tags/v1"), string.from("refs/tags/*"), true))
     list.push(mut cases, (string.from("refs/tags/release/v1"), string.from("refs/tags/*"), true))
@@ -51,8 +52,8 @@ fn glob_matches_whole_text() -> Result[(), ()] {
     list.push(mut cases, (string.from(""), string.from("*"), true))
     list.push(mut cases, (string.from("x"), string.from(""), false))
     for (text, pattern, want) in cases {
-        if forge_matches_glob(forge(string.from(text)), pattern) != want ||
-            tainted_matches_glob(taint(forge(string.from(text))), pattern) != want {
+        if forge_matches_glob(forge(string.from(text)), pattern) != want || tainted_matches_glob(
+            taint(forge(string.from(text))), pattern) != want {
             fail(string.from(pattern))
         }
     }
