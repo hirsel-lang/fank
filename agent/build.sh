@@ -35,6 +35,6 @@ cd "$out"
     --entry hirsel.ai/fank/agent@1/agent/main \
     --dir /work \
     --grant "Exec=exec.policy step" \
-    --grant "Net=Resolve $origins;Connect 0.0.0.0/0 443-443 public;Connect 2000::/3 443-443 public;Tls $origins 443-443 System" \
+    --grant "Net=Resolve $origins;Connect 0.0.0.0/0 443-443 public;Connect 2000::/3 443-443 public;Tls $origins 443-443 System;Listen 127.0.0.1/32 3128-3128" \
     --grant Clock --grant Tasks --grant Random \
     -o "$out/agent.image"

@@ -1,0 +1,255 @@
+// The guest's proxy (docs/SPEC.md §4.5 "Inside the guest"): a plain HTTP proxy on
+// 127.0.0.1:3128 that forwards every request to the broker over TLS with the pack token, so a
+// tool needs no HTTPS-proxy support and never holds the token. The proxy reads one request
+// head, sends it on with the token as its only credential, and then copies bytes both ways
+// until either side closes: a `CONNECT` becomes the broker's tunnel, any other request ends
+// with its response (the head asks the broker to close), so every request the broker reads
+// has a head this proxy wrote.
+//
+// Hirsel gap: `std.http`'s server has no `CONNECT`, so the proxy reads and writes HTTP/1.1
+// heads on raw sockets itself.
+pub const PROXY_PORT: u16 = 3128u16
+
+/// The longest request head the proxy reads.
+pub const HEAD_MAX: u64 = 16_384
+
+const COPY_BYTES: u64 = 65_536
+
+const CONNECT_MS: u64 = 10_000
+
+/// The variables every step starts with, so tools find the proxy.
+pub fn proxy_env() -> List[(String, String)] {
+    let url = "http://127.0.0.1:\(PROXY_PORT)"
+    let mut out: List[(String, String)] = list.new()
+    for name in["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        list.push(mut out, (string.from(name), clone(url)))
+    }
+    take out
+}
+
+/// The broker's host and port, from the offer's `broker` URL `https://host[:port][/path]`.
+pub fn broker_at(broker: String) -> Option[(String, u16)] {
+    let rest = string.strip_prefix(broker, "https://")?
+    let authority = match string.split_once(rest, "/") {
+        Some((a, _)) => string.from(a),
+        None => string.from(rest),
+    }
+    if string.byte_len(authority) == 0 {
+        return None
+    }
+    match string.split_once(authority, ":") {
+        Some((h, p)) => {
+            let Ok(n) = std.int.parse_int(p, 10) else {
+                return None
+            }
+            if n <= 0 || n > 65535 || string.byte_len(h) == 0 {
+                return None
+            }
+            Some((string.from(h), int.narrow(n)))
+        },
+        None => Some((string.from(authority), 443u16)),
+    }
+}
+
+/// Where the head ends: the offset just past its blank line.
+pub fn head_end(b: Bytes) -> Option[u64] {
+    let n = list.len(b)
+    let mut i = 0u64
+    while i + 3 < n {
+        if b[i] == b'\r' && b[i + 1] == b'\n' && b[i + 2] == b'\r' && b[i + 3] == b'\n' {
+            return Some(i + 4)
+        }
+        i += 1
+    }
+    None
+}
+
+fn dropped(name: Bytes) -> bool {
+    for n in[b"authorization", b"proxy-authorization", b"proxy-connection", b"connection"] {
+        if std.http1.equal_ascii(name, n) {
+            return true
+        }
+    }
+    false
+}
+
+/// The head the broker reads for the guest's `head` (which ends with its blank line): the same
+/// request line and fields, less every credential and hop field the guest sent, plus the pack
+/// token as `Authorization` and, except for a `CONNECT`, `Connection: close`. `None` for a head
+/// that is not request line and `name: value` lines.
+pub fn forward_head(head: Bytes, token: String) -> Option[Bytes] {
+    let n = list.len(head)
+    let mut out: Bytes = list.with_capacity(n + string.byte_len(token) + 64)
+    let mut at = 0u64
+    let mut first = true
+    let mut connect = false
+    while at < n {
+        let mut end = at
+        while end + 1 < n && !(head[end] == b'\r' && head[end + 1] == b'\n') {
+            end += 1
+        }
+        if end + 1 >= n {
+            return None
+        }
+        let line = list.slice(head, at, end)
+        at = end + 2
+        if list.len(line) == 0 {
+            break
+        }
+        if first {
+            first = false
+            connect = list.len(line) > 8 && std.http1.equal_ascii(list.slice(line, 0, 8),
+                b"CONNECT ")
+            list.append(mut out, line)
+            list.append(mut out, b"\r\n")
+            continue
+        }
+        let mut colon = 0u64
+        while colon < list.len(line) && line[colon] != b':' {
+            colon += 1
+        }
+        if colon == 0 || colon == list.len(line) {
+            return None
+        }
+        if dropped(list.slice(line, 0, colon)) {
+            continue
+        }
+        list.append(mut out, line)
+        list.append(mut out, b"\r\n")
+    }
+    if first {
+        return None
+    }
+    list.append(mut out, b"Authorization: Bearer ")
+    list.append(mut out, string.as_bytes(token))
+    list.append(mut out, b"\r\n")
+    if !connect {
+        list.append(mut out, b"Connection: close\r\n")
+    }
+    list.append(mut out, b"\r\n")
+    Some(take out)
+}
+
+/// What one proxied connection needs.
+pub type Proxied: send {
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    host: String,
+    port: u16,
+    token: String
+}
+
+/// Accepts guest connections on `listener` until it fails, each on its own task.
+pub fn proxy_task(take job: (Listener, Proxied)) waits {
+    let (take held, p) = take job
+    let mut listener = take held
+    let mut conns: List[Task[()]] = list.new()
+    loop {
+        let Ok((take socket, _)) = host.accept(mut listener, Never) else {
+            return
+        }
+        let one = Proxied(net: p.net, clock: p.clock, tasks: p.tasks, host: clone(p.host),
+            port: p.port, token: clone(p.token))
+        let t = task.spawn(p.tasks, bytes 262_144, (take socket, take one), proxied_task)
+        keep(mut conns, take t)
+    }
+}
+
+fn refuse(mut w: WriteHalf, status: String) waits {
+    let text = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let _ = host.send_pair(mut w, string.as_bytes(text), list.new(), Never)
+}
+
+/// One guest connection: its head, the broker, then both directions until one closes.
+fn proxied_task(take job: (Socket, Proxied)) waits {
+    let (take socket, p) = take job
+    let (take guest_r, take guest_w) = net.split(take socket)
+    let mut gr = take guest_r
+    let mut gw = take guest_w
+    let mut held: Bytes = list.with_capacity(HEAD_MAX)
+    let end = loop {
+        if let Some(e) = head_end(held) {
+            break e
+        }
+        if list.len(held) >= HEAD_MAX {
+            refuse(mut gw, "431 Request Header Fields Too Large")
+            return
+        }
+        let space = HEAD_MAX - list.len(held)
+        match host.recv_bounded(mut gr, mut held, space, Never) {
+            Ok(0) => return,
+            Ok(_) => {},
+            Error(_) => return,
+        }
+    }
+    let Some(head) = forward_head(list.slice(held, 0, end), p.token) else {
+        refuse(mut gw, "400 Bad Request")
+        return
+    }
+    let until = At(p.clock, host.mono_ns(p.clock) + CONNECT_MS * 1_000_000)
+    let mut peers: List[Ip] = list.new()
+    let Ok(found) = host.resolve(p.net, p.host, mut peers, until) else {
+        refuse(mut gw, "502 Bad Gateway")
+        return
+    }
+    if found == 0 {
+        refuse(mut gw, "502 Bad Gateway")
+        return
+    }
+    let Ok(take s) = host.connect(p.net, Addr(ip: peers[0], port: p.port), until) else {
+        refuse(mut gw, "502 Bad Gateway")
+        return
+    }
+    let Ok((take broker_r, take broker_w, _)) = tls.connect(p.net, take s, p.host, System,
+        list.new(), until) else {
+        refuse(mut gw, "502 Bad Gateway")
+        return
+    }
+    let mut bw = take broker_w
+    if !sent_all(mut bw, head) || !sent_all(mut bw, list.slice(held, end, list.len(held))) {
+        refuse(mut gw, "502 Bad Gateway")
+        return
+    }
+    // The broker's side runs on its own task; this one carries the guest's side.
+    let back = task.spawn(p.tasks, bytes 131_072, (take broker_r, take gw), pump_task)
+    pump(mut gr, mut bw)
+    // The guest is done sending: the broker's half closes, so a tunnel's far side sees the end.
+    let _ = take bw
+    let _ = task.join(take back)
+}
+
+fn sent_all(mut w: WriteHalf, b: Bytes) -> bool waits {
+    let mut at = 0u64
+    while at < list.len(b) {
+        match host.send_pair(mut w, list.slice(b, at, list.len(b)), list.new(), Never) {
+            Ok(0) => return false,
+            Ok(n) => {
+                at += n
+            },
+            Error(_) => return false,
+        }
+    }
+    true
+}
+
+fn pump(mut r: ReadHalf, mut w: WriteHalf) waits {
+    let mut buf: Bytes = list.with_capacity(COPY_BYTES)
+    loop {
+        list.truncate(mut buf, 0)
+        match host.recv_bounded(mut r, mut buf, COPY_BYTES, Never) {
+            Ok(0) => return,
+            Ok(_) => if !sent_all(mut w, buf) {
+                return
+            },
+            Error(_) => return,
+        }
+    }
+}
+
+fn pump_task(take job: (ReadHalf, WriteHalf)) waits {
+    let (take r, take w) = take job
+    let mut from = take r
+    let mut to = take w
+    pump(mut from, mut to)
+}

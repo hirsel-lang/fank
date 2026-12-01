@@ -86,6 +86,14 @@ pub fn main(args: Args, work: Dir, exec: Exec, net: Net, clock: Clock, random: R
     let caps = Caps(work: work, exec: exec, clock: clock, tasks: tasks, net: net, pool: take pool)
     let (inbox, rx): (Sender[In], Receiver[In]) = channel.new(64)
     let link = dial(offer, net, clock, random, tasks, channel.sender(inbox))?
+    let Some((broker_host, broker_port)) = broker_at(offer.broker) else {
+        return Error("offer: broker is not an https origin")
+    }
+    let (take listener, _) = host.listen(net, std.net.localhost(PROXY_PORT),
+        64u16) ?=> |_| "fank-agent: cannot listen on the proxy port"
+    let proxy = task.spawn(tasks, bytes 1_048_576, (take listener, Proxied(net: net, clock: clock,
+        tasks: tasks, host: take broker_host, port: broker_port, token: clone(offer.token))),
+        proxy_task)
     let mut spools: List[Spool] = list.new()
     for i in 0u64 .. 3 {
         let mut name = string.from(".fank/spool-")
@@ -96,9 +104,12 @@ pub fn main(args: Args, work: Dir, exec: Exec, net: Net, clock: Clock, random: R
         }
     }
     let m = new(offer.pack, SPOOL_BYTES)
+    let mut helpers: List[Task[()]] = list.new()
+    list.push(mut helpers, take proxy)
     let mut d = Driver(m: take m, offer: take offer, caps: take caps, link: take link,
-        helpers: list.new(), inbox: inbox, spools: take spools, readers: list.new(), signals: None,
-        held: None, dir: string.new(), secrets: list.new(), redactor: None, off: false)
+        helpers: take helpers, inbox: inbox, spools: take spools, readers: list.new(),
+        signals: None, held: None, dir: string.new(), secrets: list.new(), redactor: None,
+        off: false)
     drive(mut d, rx)
     Ok(())
 }
@@ -586,13 +597,17 @@ fn pair(name: String, value: String) -> Bytes {
 }
 
 /// Command `i` of the attempt in the step directory, under the `step` profile:
-/// `/usr/bin/env -i NAME=VALUE… argv…`, so the step sees exactly the spec's environment.
+/// `/usr/bin/env -i NAME=VALUE… argv…`, so the step sees exactly the spec's environment after
+/// the proxy variables, which the spec's own may override for itself.
 fn launch(d: Driver, i: u32) -> Option[Launch] {
     let Some(a) = attempt(d.m) else {
         return None
     }
     let mut args: List[Bytes] = list.new()
     list.push(mut args, clone(string.as_bytes("-i")))
+    for (name, value) in proxy_env() {
+        list.push(mut args, pair(name, value))
+    }
     for e in a.spec.env {
         list.push(mut args, pair(e.name, env_text(e.value)))
     }

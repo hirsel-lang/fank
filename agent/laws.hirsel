@@ -782,3 +782,45 @@ fn a_long_secret_is_hidden_whole() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn shown(b: Option[Bytes]) -> String {
+    match b {
+        Some(v) => match string.from_utf8(clone(v)) {
+            Ok(take t) => take t,
+            Error(_) => string.from("<not UTF-8>"),
+        },
+        None => string.from("<refused>"),
+    }
+}
+
+/// The proxy's head (SPEC §4.5 "Inside the guest"): the broker reads the pack token as the only
+/// credential, never one a tool sent, and every request but a `CONNECT` asks it to close, so a
+/// second request on a kept-alive connection cannot reach the broker without a head the proxy
+/// wrote. Oracle: the expected heads are written out by hand from the rule. Bugs: a tool's own
+/// `Authorization` or `Proxy-Authorization` passed through beside the token, keep-alive left
+/// on, a tunnel told to close, or a head that is not fields forwarded.
+@test
+fn a_proxied_head_carries_only_the_pack_token() -> Result[(), String] {
+    let cases: List[(String, Option[String])] = list.new()
+    let mut all = cases
+    list.push(mut all, (string.from(
+        "GET /slot/gh/repos HTTP/1.1\r\nHost: 127.0.0.1:3128\r\nAuthorization: Bearer mine\r\nProxy-Authorization: Basic eA==\r\nconnection: keep-alive\r\nAccept: */*\r\n\r\n"),
+        Some(string.from(
+        "GET /slot/gh/repos HTTP/1.1\r\nHost: 127.0.0.1:3128\r\nAccept: */*\r\nAuthorization: Bearer TOK\r\nConnection: close\r\n\r\n"))))
+    list.push(mut all, (string.from(
+        "CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\nProxy-Connection: keep-alive\r\n\r\n"),
+        Some(string.from(
+        "CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\nAuthorization: Bearer TOK\r\n\r\n"))))
+    list.push(mut all, (string.from("GET / HTTP/1.1\r\nno colon here\r\n\r\n"), None))
+    for (head, want) in all {
+        let got = forward_head(string.as_bytes(head), "TOK")
+        let expected: Option[Bytes] = match want {
+            Some(w) => Some(clone(string.as_bytes(w))),
+            None => None,
+        }
+        if got != expected {
+            return Error("forwarded \(shown(got)) for \(head)")
+        }
+    }
+    Ok(())
+}
