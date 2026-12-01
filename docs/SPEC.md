@@ -321,7 +321,7 @@ Ids: `run: u64` dense per repository; `step: u32` index in the plan; `attempt: u
 | `timings` | `(step_name, finished_ms, run, step, attempt)` | `{outcome, queue_ms, boot_ms, exec_ms, cached, flaky}` | one row per terminal attempt, written by the transition that ends it; §6.3 |
 | `step_daily` | `(day, step_name)` | `{runs, pass, fail, cancelled, cached, flaky, p50_ms, p95_ms, queue_p95_ms}` | immutable once written: computed exactly from `timings` when the day closes; §6.3 |
 
-No stored counters or queue positions: group holder, waiting counts and quota use are derived by range reads. The only stored aggregates are `step_daily` and `fleet_daily`, which are facts about a closed day and never change after they are written.
+No stored counters or queue positions: group holder, waiting counts and quota use are derived by range reads. The only stored aggregates are `step_daily` and `fleet_daily`, which are facts about a closed day. A `fleet_daily` row is rewritten only when a finished run of its day is reported after the day closed (§6.3), so it always equals the statistic of its day's rows.
 
 **`FleetDirectory` Place**
 
@@ -334,14 +334,17 @@ No stored counters or queue positions: group holder, waiting counts and quota us
 | `deliveries` | `key: EventKey` | `{received_ms, kind, repo: Option[u64], forwarded: bool}`; trimmed after 14 days |
 | `boat_account` | `()` | `{org, access: Bytes (wrapped), refresh: Bytes (wrapped), scopes, expires_ms, linked_by}` (§4.3) |
 | `slots` | `(repo, run, pack, gen)` | `{driver, class, state: SlotState, host: Option, token_exp_ms, submitted_ms}` |
-| `boat_starts` | `(sent_ms, slot)` | `{certainty: Confirmed \| Ambiguous}`; trimmed after 24 h |
+| `boat_starts.open` | `slot` | `sent_ms`: a create charged and not yet settled (§3.6) |
+| `boat_starts` | `(settled_ms, slot)` | a settled start, keyed by the time its answer was applied; trimmed at day close once older than 24 h |
 | `leases` | slot key | `{policy: BrokerPolicy, exp_ms}`; present only while the slot is `Creating` or `Up`; the broker's subscription |
 | `secrets` | `(repo, name)` | `{wrapped: Bytes, host, inject, version, set_by, set_ms}` |
 | `run_heads` | `(repo, run)` | `{sha, ref, state, waiting, updated_ms}`; index `by_updated`; non-terminal runs plus the last 50 per repository |
 | `crons` | `(repo, schedule)` | `{cron, next_ms}` |
-| `slot_spans` | `(host_or_boat, up_ms, slot)` | `{down_ms, vcpus, mem_mib, class}`; written when a slot reaches `Destroyed` (§6.3) |
+| `slot_spans` | `(down_ms, slot)` | `{place: host or Boat, up_ms, vcpus, mem_mib, class}`; written when a slot reaches `Destroyed` (§6.3) |
 | `fleet_timings` | `(finished_ms, repo, run)` | `{outcome, queue_ms, boot_ms, exec_ms, steps, cached_steps, class}`; from terminal `Head` effects |
-| `fleet_daily` | `(day, repo)` | `{runs, pass, fail, p50_ms, p95_ms, queue_p95_ms, boat_starts, vm_seconds}`; immutable once written |
+| `fleet_daily` | `(day, repo)` | `{runs, pass, fail, cancelled, p50_ms, p95_ms, queue_p95_ms, queue/boot/exec totals, steps, cached_steps, boat_starts, vm_seconds}`; exact over the day (§6.3) |
+| `agenda` | `(due_ms, kind, id)` | everything the Directory must do at a time: a slot's next create, delete or poll, a schedule's next fire, an undelivered `slot_event` or tick, the day close. Every transition fires what is due and names the next wake time, so a restart needs only one tick |
+| `outbox` | `id` | `{repo, slot_event or schedule tick, due_ms}`; resent every 5 s until the `Repo` Place has taken it |
 | sessions | — | the `core/programs/auth` tables |
 
 ### 3.3 Trigger intake (idempotent)
@@ -448,12 +451,14 @@ Boat is a scheduled resource with four windows, all derived from rows. Within th
 
 | Window | Limit | Used = |
 |---|---|---|
-| day | 200 | count of `boat_starts` with `sent_ms > now − 86,400,000` |
+| day | 200 | count of `boat_starts.open`, plus `boat_starts` with `settled_ms ≥ now − 86,400,000` |
 | hour | 60 | same, 3,600,000 |
 | minute | 12 | same, 60,000 |
 | active | 100 | count of `slots` with driver `Boat` in `Creating`, `Up`, `Destroying`, `Blocked`, `Ambiguous` |
 
-A Boat slot is granted iff `day_used < 200 − reserve(class)`, `hour_used < 60`, `minute_used < 12`, `active < 100`, where `reserve(Trusted) = 0` and `reserve(other) = 40`. Otherwise `Waiting(Quota(window, retry_ms))` with `retry_ms` = the time the oldest row leaves the tightest window, and an `At(retry_ms)` trigger. Once a minute while any slot waits, the ledger is reconciled against `GET /api/v1/limits` and the smaller remaining count wins.
+A Boat slot is granted iff `day_used < 200 − reserve(class)`, `hour_used < 60`, `minute_used < 12`, `active < 100`, where `reserve(Trusted) = 0` and `reserve(other) = 40`. Otherwise `Waiting(Quota(window, retry_ms))` with `retry_ms` = the time the oldest row leaves the tightest window, and an `At(retry_ms)` trigger. Once a minute while any slot waits on quota, the ledger is reconciled against `GET /api/v1/limits` and the smaller remaining count wins.
+
+A start is counted from its charge until it is settled, and after that as of the time it was settled, not the time it was first sent. Boat accepts a create at some moment between the two (possibly on a resend, minutes after the first send), so counting from `sent_ms` would let a start leave the ledger's window while Boat's own window still holds it. A definite refusal deletes the charge. The price is that the ledger can hold a start slightly longer than Boat does.
 
 Firecracker and `Host` slots are admitted against the host's free vCPU and RAM: `hosts.vcpus − Σ slot.cpu` over that host's live slots, likewise RAM. Otherwise `Waiting(Capacity(class))`.
 
@@ -476,13 +481,14 @@ Laws are cases in this one harness. Each names the bug it alone catches; the ora
 | `one_live_attempt` | At most one attempt per `(run, step)` is `Started` | Two VMs run one step |
 | `effectful_fence` | For an `effectful` step, attempt *n+1* reaches `Started` only after the Boat or fcd model records attempt *n*'s VM as destroyed | A deploy runs twice after a lost lease |
 | `supersede_stops` | After a newer run in a `Supersede` group is admitted, no older run's attempt enters `Started`, and all its VMs reach destroyed | Force-push leaves the old push running and spending starts |
-| `quota_never_exceeded` | In every window of the Boat model's own clock, accepted creates ≤ the limit; non-`Trusted` creates never use the last 40 of a day | Ledger drift under ambiguous creates |
+| `quota_never_exceeded` | In every window of the Boat model's own clock, accepted creates ≤ the limit; a create that is not `Trusted` is never among the last 40 of its day, counting it and every create requested before it | Ledger drift under ambiguous, delayed and resent creates |
 | `no_leaked_vm` | Every VM the model created is, at quiescence, destroyed or named by a slot in `Ambiguous`/`Blocked` | A crash between create and commit leaks a VM |
 | `log_is_exact_prefix` | The concatenation of `log_chunks` for an attempt equals a prefix of the model guest's byte string, with planted token bodies masked, with `committed` its length, under any resend, drop and reorder; nothing past `log_cap`; a resumed read covers the stream from its offset | Duplicate or missing bytes after a reconnect; a token straddling two appends left unmasked |
 | `waits_have_causes` | At quiescence every non-terminal step is `Queued` with a reason whose cause is still true (`Quota`, `Approval`, `Undecided`, `Blocked`), never `Dependency` on a terminal step | A run that hangs silently |
 | `taint_blocks` | No attempt with a `shell_leases` row has a `cache` row or a `promotable` artifact, and no step that depends on it and holds an effectful atom reaches `Started` | A shelled build is signed or deployed |
 | `crash_is_invisible` | For every prefix of a schedule, crash then continue reaches a state satisfying all laws above, and each effect is delivered with the same idempotency key | An effect lost or doubled across a restart |
-| `rollups_match_rows` | Every `step_daily` and `fleet_daily` row equals the same statistic computed by a naive pass over that day's `timings` / `fleet_timings` (oracle: sort and index, written in the law) | A rollup that drifts from the rows it summarises |
+| `rollups_match_rows` | Every `step_daily` row equals the same statistic computed by a naive pass over that day's `timings` (oracle: sort and index, written in the law) | A rollup that drifts from the rows it summarises |
+| `rollup_equals_recompute` | Every `fleet_daily` row of a closed day, every live `fleet_timings` window and every per-step tally equals a recomputation by counting over the finished runs reported so far, with reports duplicated, out of order, and arriving after their day closed | A daily row frozen before a late report; a redelivered report counted twice; an off-by-one rank |
 
 ---
 
@@ -544,7 +550,7 @@ Runs as granted trigger attempts using `hirsel.ai/boat` (Fleet's `harbour/boat_a
 | Charge | Commit `Creating(key, sent_ms)` and the `boat_starts` row **before** sending. `key = hex(SHA-256("fank" ‖ repo ‖ run ‖ pack ‖ gen))[..32]`. |
 | Create | `POST /api/v1/sandboxes?org=<wallet>`, header `Idempotency-Key: <key>`, body frozen per slot: type = size, `noEnv: true`, `ttlSeconds` = token lifetime, labels `fank.slot = <key>`, source snapshot `hirsel-runner-base`, monitoring off, inbound `boat-only`, network `allow` with exactly the broker host and the Front host, snapshots off unless the pack has a `Hold` step, the offer as a create-time file at `/tmp/fank/offer.json`, and a setup script `setsid /opt/fank/hirsel-run /opt/fank/agent.image &` (commands time out at 30 s, so it must detach). 202 or 200 (replay) → `Up(vm_id)`. 409 `idempotency_in_progress`, 429, 503 → retry after 5 s with the same key and body. |
 | Definite refusal | Any other 4xx: delete the `boat_starts` row; slot `Waiting` or the step fails with the message. |
-| Ambiguous | Timeout or 5xx: keep the charge (`Ambiguous`) and retry with the same key for up to 23 h. After that never resend; recover with `GET /api/v1/sandboxes?limit=2&label=fank.slot=<key>`: exactly one owned match → `Up`; none → the charge stays for its rolling day and the slot returns to `Waiting`; more than one → slot `Ambiguous`, operator alert. |
+| Ambiguous | Timeout or 5xx: keep the charge (`Ambiguous`) and retry with the same key for up to 23 h, the gap growing from 5 s to at most 10 min. After that never resend; once the last send's 30 s call timeout has certainly passed, recover with `GET /api/v1/sandboxes?limit=2&label=fank.slot=<key>`: exactly one owned match → `Up`; none → the charge stays for its rolling day and the slot returns to `Waiting`; more than one → slot `Ambiguous`, operator alert. |
 | Destroy | `DELETE /api/v1/sandboxes/{id}?org=` with `X-Ascii-Confirm-Delete: <id>` → operation id; `Destroying(vm, op)`. Poll `GET /api/v1/deletion-operations/{op}?org=` every 2 s: `completed` → `Destroyed`; `pending`, `processing`, `retrying` → keep polling; anything else → `Blocked`, operator alert, the active-quota slot stays held. **`Destroyed` is the side-effect fence.** |
 | TTL | `ttlSeconds` makes Boat reap a VM we lost track of. It is a backstop, not the fence. |
 
@@ -778,12 +784,12 @@ Durations are exact, computed from rows. Two kinds of tables hold them; no count
 | `timings` | `Repo` | the `Repo` kernel, in the transaction that ends an attempt (`finish`, `Lost`, cancel, timeout, cache hit) | one row per terminal attempt: outcome, `queue_ms`, `boot_ms`, `exec_ms`, cached, flaky |
 | `step_daily` | `Repo` | a `Repo` trigger at `At(next UTC midnight)` | per step name per closed day: counts, p50/p95 exec, p95 queue, computed exactly from that day's `timings` |
 | `fleet_timings` | `FleetDirectory` | the `Head` effect of a terminal run (§1.3) | one row per finished run: outcome, queue, boot and exec totals, step and cached-step counts, class |
-| `fleet_daily` | `FleetDirectory` | a `FleetDirectory` trigger at UTC midnight | per repository per closed day, from `fleet_timings`, `boat_starts` and `slot_spans` |
+| `fleet_daily` | `FleetDirectory` | the day close at UTC midnight; a terminal `Head` for an already closed day rewrites that day's row in its own transaction | per repository per closed day, from `fleet_timings`, `boat_starts` and `slot_spans` (spans that ended that day) |
 | `slot_spans` | `FleetDirectory` | the `FleetDirectory` kernel when a slot reaches `Destroyed` | one row per VM lifetime per host (or Boat) for utilisation |
 
 The open day is computed live from `timings` or `fleet_timings` by one range read. A **flaky** attempt is one that failed while a later attempt of the same `(sha, plan_digest, step)` finished `Done(0)`; the later attempt's transaction marks the earlier `timings` row. **Hotspots** rank step names by summed `exec_ms` and by failure share over the chosen window. **Host utilisation** is Σ(vCPU × overlap) over `slot_spans` and live slots divided by vCPU × window. **Boat quota gauges** are the four windows of §3.6, derived live from `boat_starts` and `slots`, and the last `GET /api/v1/limits` reconciliation.
 
-Rollups are checked by the law `rollups_match_rows` (§3.8).
+Percentiles are nearest-rank: the smallest value with at least p % of the values at or below it, over every row of the window. Rollups are checked by the laws `rollups_match_rows` and `rollup_equals_recompute` (§3.8).
 
 ### 6.4 Live streams
 
