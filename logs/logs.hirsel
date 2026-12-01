@@ -1,2 +1,175 @@
-// Offset-addressed log table: append, resume read, cap, retention (SPEC §5.1–5.2).
-// Lane 10003 fills this module.
+// Offset-addressed log table: append, resume read, cap, retention (SPEC §5.1–5.2, D4).
+//
+// One table, `log_chunks`, keyed `(run, step, attempt, stream, offset)`. Each (attempt, stream) has
+// its own byte offset space starting at 0, and its rows are always a gapless prefix of what the
+// guest sent: a row's key is the offset of its first byte. Every function here is a pure step over
+// a `store.Tx`; the Repo kernel owns `attempts.committed` and passes it in.
+
+/// `(run, step, attempt, stream, offset)`.
+pub type Key = (u64, u32, u32, u8, u64)
+
+pub type Chunk: codec + send {
+    time_ms: u64,
+    data: Bytes
+}
+
+pub type Chunks = store.Table[Key, Chunk]
+
+/// The largest row; a longer append is stored as consecutive rows.
+pub const ROW_MAX: u64 = 131072
+
+// Above every offset a stream can reach (`log_cap` is far below it).
+const END: u64 = 0xffffffffffffffff
+
+/// The result of `append`, before the kernel writes `committed` back.
+pub type Appended: codec + send = Ack(u64) | Gap(u64) | LogCap
+
+/// A row returned by `read_from`: its key offset and bytes.
+pub type Row: codec + send {
+    offset: u64,
+    time_ms: u64,
+    data: Bytes
+}
+
+pub fn declare(mut d: store.Declare) -> Result[Chunks, store.Error] {
+    let key: std.codec.Key[Key] = std.codec.key_of()
+    let value: std.codec.Codec[Chunk] = std.codec.of()
+    let decl = store.declare_table(mut d, string.from("log_chunks"), take key, take value)?
+    store.finish(mut d, take decl)
+}
+
+fn chunk_key(at: iface.StepRef, stream: u8, offset: u64) -> Key {
+    (at.run, at.step, at.attempt, stream, offset)
+}
+
+/// The rows of the stream before `end` that hold its last `want` bytes, oldest first.
+fn tail_rows(tx: store.Tx, t: Chunks, at: iface.StepRef, stream: u8, end: u64, want: u64) -> Result[
+    List[(u64, Chunk)], store.Error] {
+    let mut rows: List[(u64, Chunk)] = list.new()
+    if end == 0 {
+        return Ok(rows)
+    }
+    let mut got: u64 = 0
+    let mut back = store.range_reverse(tx, t, Included(chunk_key(at, stream, 0)), Excluded(chunk_key(at, stream,
+        end)))?
+    while got < want {
+        let Some((k, chunk)) = store.next_in(tx, mut back)? else {
+            break
+        }
+        got += list.len(chunk.data)
+        list.push(mut rows, (k.4, chunk))
+    }
+    list.reverse(mut rows)
+    Ok(rows)
+}
+
+/// Appends `sent`, sent by the guest at stream offset `offset`, given `committed`, the stream's
+/// committed length, and `cap`, its `log_cap` (SPEC §5.1):
+///
+/// - `offset > committed`: `Gap(committed)`, nothing written.
+/// - otherwise the prefix already committed is dropped; if the rest would take the stream past
+///   `cap`, `LogCap` and nothing written; else the rest is written at `committed` and the answer is
+///   `Ack(committed + rest)`. A resend therefore writes nothing twice.
+///
+/// Before writing, the format-pattern scrubber (`redact.scrub`) runs over the new bytes together
+/// with the stream's last `redact.SCRUB_REACH` committed bytes, so a token that straddles two
+/// appends is masked; an earlier row it reaches is rewritten in place. Masking keeps lengths, so
+/// offsets are unchanged.
+pub fn append(mut tx: store.Tx, t: Chunks, at: iface.StepRef, stream: u8, committed: u64, cap: u64,
+    offset: u64, sent: Bytes, now_ms: u64) -> Result[Appended, store.Error] {
+    if offset > committed {
+        return Ok(Gap(committed))
+    }
+    let skip = committed - offset
+    let len = list.len(sent)
+    if skip >= len {
+        return Ok(Ack(committed))
+    }
+    let fresh = len - skip
+    if fresh > cap || committed > cap - fresh {
+        return Ok(LogCap)
+    }
+    let tail = tail_rows(tx, t, at, stream, committed, redact.SCRUB_REACH)?
+    let mut buf: Bytes = list.new()
+    for i in 0 .. list.len(tail) {
+        list.append(mut buf, tail[i].1.data)
+    }
+    let old = list.len(buf)
+    list.append(mut buf, list.slice(sent, skip, len))
+    redact.scrub(mut buf)
+    let mut at_buf: u64 = 0
+    for i in 0 .. list.len(tail) {
+        let n = list.len(tail[i].1.data)
+        let now = list.slice(buf, at_buf, at_buf + n)
+        if now != tail[i].1.data {
+            let mut masked: Bytes = list.new()
+            list.append(mut masked, now)
+            store.put(mut tx, t, chunk_key(at, stream, tail[i].0), Chunk(time_ms: tail[i].1.time_ms,
+                data: take masked))?
+        }
+        at_buf += n
+    }
+    let mut from = old
+    while from < list.len(buf) {
+        let to = if list.len(buf) - from > ROW_MAX {
+            from + ROW_MAX
+        } else {
+            list.len(buf)
+        }
+        let mut piece: Bytes = list.new()
+        list.append(mut piece, list.slice(buf, from, to))
+        store.put(mut tx, t, chunk_key(at, stream, committed + (from - old)), Chunk(time_ms: now_ms,
+            data: take piece))?
+        from = to
+    }
+    Ok(Ack(committed + fresh))
+}
+
+/// Up to `max_rows` rows of the stream for a reader resuming at byte `from`: first the row with
+/// the greatest key offset ≤ `from` (one reverse range read), then the rows after it in key order.
+/// The first row may start before `from`; the caller skips `from - row.offset` bytes of it.
+pub fn read_from(tx: store.Tx, t: Chunks, at: iface.StepRef, stream: u8, from: u64,
+    max_rows: u64) -> Result[List[Row], store.Error] {
+    let mut out: List[Row] = list.new()
+    if max_rows == 0 {
+        return Ok(out)
+    }
+    let mut start = from
+    let mut back = store.range_reverse(tx, t, Included(chunk_key(at, stream, 0)), Included(chunk_key(at, stream,
+        from)))?
+    if let Some((k, _)) = store.next_in(tx, mut back)? {
+        start = k.4
+    }
+    let mut rows = store.range(tx, t, Included(chunk_key(at, stream, start)), Included(chunk_key(at, stream,
+        END)))?
+    while list.len(out) < max_rows {
+        let Some((k, chunk)) = store.next_in(tx, mut rows)? else {
+            break
+        }
+        let Chunk(time_ms: time_ms, data: take data) = take chunk
+        list.push(mut out, Row(offset: k.4, time_ms: time_ms, data: take data))
+    }
+    Ok(out)
+}
+
+/// Retention: deletes up to `max_rows` `log_chunks` rows of `run`, every step, attempt and stream.
+/// Returns how many it deleted; fewer than `max_rows` means none are left. Choosing the runs (older
+/// than 90 days, 30 for `Untrusted`) is the kernel's daily trigger.
+pub fn delete_run(mut tx: store.Tx, t: Chunks, run: u64, max_rows: u64) -> Result[u64,
+    store.Error] {
+    let mut keys: List[Key] = list.new()
+    {
+        let mut rows = store.range(tx, t, Included((run, 0u32, 0u32, 0u8, 0u64)), Included((run,
+            0xffffffffu32, 0xffffffffu32, 255u8, END)))?
+        while list.len(keys) < max_rows {
+            let Some((k, _)) = store.next_in(tx, mut rows)? else {
+                break
+            }
+            list.push(mut keys, k)
+        }
+    }
+    for k in keys {
+        let _ = store.delete(mut tx, t, k)?
+    }
+    Ok(list.len(keys))
+}

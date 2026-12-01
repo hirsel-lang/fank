@@ -1,0 +1,277 @@
+// `log_is_exact_prefix` (SPEC §3.8, §8.2) at the table level. A model guest owns one byte string;
+// it sends arbitrary slices of it (resends, overlaps, slices past the committed end, any order),
+// each `append` in its own transaction, and the law checks the committed rows against the model.
+// Oracle: the model's string, with the body of every token the generator planted masked by hand.
+
+type Send: send {
+    // 0–2: start up to 40 bytes behind what the model last saw acknowledged; 3: anywhere.
+    kind: u64,
+    back: u64,
+    anywhere: u64,
+    len: u64
+}
+
+type LogCase: send {
+    text: Bytes,
+    masked: Bytes,
+    sends: List[Send],
+    cap: u64,
+    reads: List[u64]
+}
+
+fn push_text(mut a: Bytes, mut b: Bytes, s: String) {
+    list.append(mut a, string.as_bytes(s))
+    list.append(mut b, string.as_bytes(s))
+}
+
+fn draw_from(mut src: std.prop.Source, alphabet: String) -> u8 {
+    let b = string.as_bytes(alphabet)
+    b[std.prop.below(mut src, list.len(b))]
+}
+
+// A token: its prefix kept, `len` body bytes from `alphabet` masked, then a space that ends it.
+fn plant(mut src: std.prop.Source, mut text: Bytes, mut masked: Bytes, prefix: String, len: u64,
+    alphabet: String) {
+    push_text(mut text, mut masked, prefix)
+    for _ in 0u64 .. len {
+        list.push(mut text, draw_from(mut src, alphabet))
+        list.push(mut masked, b'*')
+    }
+    push_text(mut text, mut masked, " ")
+}
+
+const ALNUM: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+const UPPER: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+const PAT: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+const B64: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\n"
+
+fn draw_log(mut src: std.prop.Source) -> LogCase {
+    let mut text: Bytes = list.new()
+    let mut masked: Bytes = list.new()
+    let pieces = std.prop.below(mut src, 10)
+    for _ in 0u64 .. pieces {
+        match std.prop.below(mut src, 8) {
+            0 => {
+                let len = 36 + std.prop.below(mut src, 5)
+                plant(mut src, mut text, mut masked, "ghp_", len, ALNUM)
+            },
+            1 => {
+                let len = 22 + std.prop.below(mut src, 10)
+                plant(mut src, mut text, mut masked, "github_pat_", len, PAT)
+            },
+            2 => plant(mut src, mut text, mut masked, "AKIA", 16, UPPER),
+            3 => {
+                // The body runs from the header to the END line.
+                push_text(mut text, mut masked, "-----BEGIN RSA PRIVATE KEY-----")
+                let len = 1 + std.prop.below(mut src, 90)
+                for _ in 0u64 .. len {
+                    list.push(mut text, draw_from(mut src, B64))
+                    list.push(mut masked, b'*')
+                }
+                push_text(mut text, mut masked, "-----END RSA PRIVATE KEY----- ")
+            },
+            _ => {
+                // Filler: lowercase, space and newline cannot start or extend a token.
+                let len = std.prop.below(mut src, 50)
+                for _ in 0u64 .. len {
+                    let x = draw_from(mut src, "abcdefghijklmnopqrstuvwxyz \n")
+                    list.push(mut text, x)
+                    list.push(mut masked, x)
+                }
+            },
+        }
+    }
+    let n = list.len(text)
+    let mut sends: List[Send] = list.new()
+    let count = std.prop.below(mut src, 24)
+    for _ in 0u64 .. count {
+        list.push(mut sends, Send(kind: std.prop.below(mut src, 4), back: std.prop.below(mut src,
+            41), anywhere: std.prop.below(mut src, n + 1), len: 1 + std.prop.below(mut src, 96)))
+    }
+    // Usually no cap in reach; sometimes one inside the text.
+    let cap = if std.prop.below(mut src, 4) == 0 {
+        std.prop.below(mut src, n + 1)
+    } else {
+        1073741824u64
+    }
+    let mut reads: List[u64] = list.new()
+    for _ in 0u64 .. 3 {
+        list.push(mut reads, std.prop.below(mut src, n + 1))
+    }
+    LogCase(text: take text, masked: take masked, sends: take sends, cap: cap, reads: take reads)
+}
+
+fn show_log(c: LogCase, mut out: String) {
+    string.push(mut out, "text ")
+    string.push_uint(mut out, list.len(c.text), 10, 0, ' ')
+    string.push(mut out, " B, cap ")
+    string.push_uint(mut out, c.cap, 10, 0, ' ')
+    string.push(mut out, ", sends [")
+    for s in c.sends {
+        string.push(mut out, "(")
+        string.push_uint(mut out, s.kind, 10, 0, ' ')
+        string.push(mut out, " ")
+        string.push_uint(mut out, s.back, 10, 0, ' ')
+        string.push(mut out, " ")
+        string.push_uint(mut out, s.anywhere, 10, 0, ' ')
+        string.push(mut out, " ")
+        string.push_uint(mut out, s.len, 10, 0, ' ')
+        string.push(mut out, ") ")
+    }
+    string.push(mut out, "]")
+}
+
+type Env: send {
+    t: logs.Chunks,
+    at: iface.StepRef,
+    committed: u64,
+    cap: u64,
+    offset: u64,
+    sent: Bytes
+}
+
+fn append_tx(mut tx: store.Tx, e: Env) -> Result[logs.Appended, store.Error] {
+    logs.append(mut tx, e.t, e.at, 0, e.committed, e.cap, e.offset, e.sent, 7)
+}
+
+type ReadEnv: send {
+    t: logs.Chunks,
+    at: iface.StepRef,
+    from: u64
+}
+
+fn read_tx(tx: store.Tx, e: ReadEnv) -> Result[List[logs.Row], store.Error] {
+    logs.read_from(tx, e.t, e.at, 0, e.from, 1000000)
+}
+
+fn rows_of(db: store.Db, t: logs.Chunks, at: iface.StepRef, from: u64) -> List[logs.Row] waits {
+    let reader = result.unwrap(store.reader(db, store.READER_PIN_MIN))
+    let env = ReadEnv(t: clone(t), at: at, from: from)
+    let Seen(take seen) = result.unwrap(store.look(reader, store.snapshot(db), None, env, read_tx)) else {
+        fail("log read")
+    }
+    let store.Seen(value: take value, ..) = take seen
+    result.unwrap(take value)
+}
+
+fn log_law(k: LogCase) -> Result[(), String] waits {
+    let (c, _hand) = provide.clock(0u64, 0u64)
+    let r = provide.random(5)
+    let mut db = result.unwrap(store.memory(c, r, store.writer_opening(Memory, 16777216u64,
+        store.default_settings())))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let t = result.unwrap(logs.declare(mut d))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    let at = iface.StepRef(run: 3, step: 1, attempt: 2)
+    let n = list.len(k.text)
+    let mut committed: u64 = 0
+    let mut capped = false
+    for s in k.sends {
+        let offset = if s.kind < 3 {
+            committed - order.min(committed, s.back)
+        } else {
+            s.anywhere
+        }
+        if send(mut db, t, at, k, mut committed, offset, order.min(n, offset + s.len))? {
+            capped = true
+            break
+        }
+    }
+    // Before `finish` the guest flushes the rest (SPEC §4.2), unless the step already failed.
+    while !capped && committed < n {
+        capped = send(mut db, t, at, k, mut committed, committed, order.min(n, committed + 50))?
+    }
+    let mut joined: Bytes = list.new()
+    let mut expect: u64 = 0
+    for row in rows_of(db, t, at, 0) {
+        if row.offset != expect {
+            return Error(string.from("rows are not keyed by their offset"))
+        }
+        expect += list.len(row.data)
+        list.append(mut joined, row.data)
+    }
+    if list.len(joined) != committed {
+        return Error(string.from("rows do not hold exactly the committed bytes"))
+    }
+    for i in 0 .. committed {
+        // A token cut off by `LogCap` may be too short to recognise; every other byte is exact.
+        let loose = capped && k.text[i] != k.masked[i] && joined[i] == k.text[i]
+        if joined[i] != k.masked[i] && !loose {
+            return Error(string.from("rows differ from the masked prefix of the model's string"))
+        }
+    }
+    for from in k.reads {
+        if from > committed {
+            continue
+        }
+        let rows = rows_of(db, t, at, from)
+        let mut got: Bytes = list.new()
+        let mut first: u64 = committed
+        for row in rows {
+            if list.len(got) == 0 && first == committed {
+                first = row.offset
+            }
+            list.append(mut got, row.data)
+        }
+        if first > from || got != list.slice(joined, first, committed) {
+            return Error(string.from("a resumed read does not cover the stream from its offset"))
+        }
+    }
+    Ok(())
+}
+
+// One `append` of `text[offset..end]` in its own transaction, checked against the model. True when
+// it returned `LogCap`.
+fn send(mut db: store.Db, t: logs.Chunks, at: iface.StepRef, k: LogCase, mut committed: u64,
+    offset: u64, end: u64) -> Result[bool, String] waits {
+    if offset > list.len(k.text) {
+        return Ok(false)
+    }
+    let mut sent: Bytes = list.new()
+    list.append(mut sent, list.slice(k.text, offset, end))
+    let env = Env(t: clone(t), at: at, committed: committed, cap: k.cap, offset: offset, sent: take
+        sent)
+    let Committed(done) = result.unwrap(store.run(mut db, None, env, append_tx)) else {
+        return Error(string.from("append did not commit"))
+    }
+    match done.value {
+        Ack(next) => {
+            if offset > committed || next != order.max(committed, end) {
+                return Error(string.from("Ack is not the end of the gapless prefix"))
+            }
+            if next > k.cap {
+                return Error(string.from("committed past the cap"))
+            }
+            committed = next
+            Ok(false)
+        },
+        Gap(at_gap) => {
+            if offset <= committed || at_gap != committed {
+                return Error(string.from("Gap without a gap, or not at committed"))
+            }
+            Ok(false)
+        },
+        LogCap => {
+            if end <= committed || end <= k.cap {
+                return Error(string.from("LogCap for an append within the cap"))
+            }
+            // The kernel fails the step: nothing more is appended.
+            Ok(true)
+        },
+    }
+}
+
+/// bug: duplicate or missing bytes after a reconnect (resend, overlap, slice past the end, any
+/// order); a row written past `log_cap`; a resumed read that starts after its offset; a token that
+/// straddles two appends left unmasked by the Repo's format-pattern scrubber.
+/// oracle: the model guest's byte string, with each planted token's body masked by the generator.
+@test
+fn log_is_exact_prefix(tasks: Tasks) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.cases = 150
+    cfg.case_bytes = 33554432
+    std.prop.check_tasks(tasks, cfg, std.prop.make(draw_log, show_log), fn(take k: std.prop.Case[
+        LogCase]) -> Result[(), String] waits {
+        log_law(k.value)
+    })
+}

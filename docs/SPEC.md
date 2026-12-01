@@ -312,7 +312,7 @@ Ids: `run: u64` dense per repository; `step: u32` index in the plan; `attempt: u
 | `steps` | `(run, step)` | `{pack, attempt, state: StepState, cache_key: Option[Digest]}` | `attempt` is the current one |
 | `attempts` | `(run, step, attempt)` | `{state: AttemptState, lease: u32, pack_gen, queued_ms, offered_ms, started_ms, renewed_ms, finished_ms, committed: [u64; 3], exit: Option[Exit], taint: Option[Taint]}` | `committed[s]` = durable byte count of stream `s`; the four `_ms` stamps are the waterfall (§6.2) |
 | `packs` | `(run, pack)` | `{gen, steps: List[u32], driver, policy: Digest, state: PackState, vm: Option[String], requested_ms, creating_ms, up_ms, destroyed_ms}` | |
-| `log_chunks` | `(run, step, attempt, stream: u8, offset: u64)` | `{time_ms, bytes}` | ≤ 131,072 B per row; §5 |
+| `log_chunks` | `(run, step, attempt, stream: u8, offset: u64)` | `{time_ms, data}` (`bytes` is a reserved word) | ≤ 131,072 B per row; §5 |
 | `artifacts` | `(run, step, name)` | `{digest, size, attempt, promotable: bool}` | |
 | `cache` | `(scope, key: Digest)` | `{run, step, attempt, artifacts, written_ms, hit_ms}` | scope = `Ref(name) \| Pr(n) \| Shared` |
 | `approvals` | `run` | `{by, at_ms, sha, plan, diff}` | |
@@ -478,7 +478,7 @@ Laws are cases in this one harness. Each names the bug it alone catches; the ora
 | `supersede_stops` | After a newer run in a `Supersede` group is admitted, no older run's attempt enters `Started`, and all its VMs reach destroyed | Force-push leaves the old push running and spending starts |
 | `quota_never_exceeded` | In every window of the Boat model's own clock, accepted creates ≤ the limit; non-`Trusted` creates never use the last 40 of a day | Ledger drift under ambiguous creates |
 | `no_leaked_vm` | Every VM the model created is, at quiescence, destroyed or named by a slot in `Ambiguous`/`Blocked` | A crash between create and commit leaks a VM |
-| `log_is_exact_prefix` | The concatenation of `log_chunks` for an attempt equals a prefix of the model guest's byte string, with `committed` its length, under any resend, drop and reorder | Duplicate or missing bytes after a reconnect |
+| `log_is_exact_prefix` | The concatenation of `log_chunks` for an attempt equals a prefix of the model guest's byte string, with planted token bodies masked, with `committed` its length, under any resend, drop and reorder; nothing past `log_cap`; a resumed read covers the stream from its offset | Duplicate or missing bytes after a reconnect; a token straddling two appends left unmasked |
 | `waits_have_causes` | At quiescence every non-terminal step is `Queued` with a reason whose cause is still true (`Quota`, `Approval`, `Undecided`, `Blocked`), never `Dependency` on a terminal step | A run that hangs silently |
 | `taint_blocks` | No attempt with a `shell_leases` row has a `cache` row or a `promotable` artifact, and no step that depends on it and holds an effectful atom reaches `Started` | A shelled build is signed or deployed |
 | `crash_is_invisible` | For every prefix of a schedule, crash then continue reaches a state satisfying all laws above, and each effect is delivered with the same idempotency key | An effect lost or doubled across a restart |
@@ -677,17 +677,17 @@ Built only if the measured p95 from byte written to byte on screen exceeds 3 s a
 Package `hirsel.ai/redact`: a streaming multi-pattern replacer.
 
 - **Algorithm.** An Aho-Corasick automaton built once per attempt. Its state carries across frames, so a needle split at any chunk boundary is matched. Output is held back only while the automaton is in a state that is a proper prefix of some needle, so the hold-back is bounded by the longest needle. Overlapping matches become one `***`.
-- **Needles.** Each secret value, minimum length 6, split per line, in the encoder set GitHub Actions uses: raw, Base64 at three alignments, JSON-escaped, URI-escaped, XML-escaped, shell-quoted, quote-trimmed.
+- **Needles.** Each secret value, split per line; a line shorter than 6 bytes is skipped. Each line goes in the encoder set GitHub Actions uses: raw, Base64 at three alignments (the digits made only of the line's bits, so a 6-byte line can give a 5-digit needle), JSON-escaped (`std.json`, without the quotes), URI-escaped (`std.uri` query part), XML-escaped (`& < > " '`), shell-quoted (POSIX `'\''`), and quote-trimmed (only if it is still 6 bytes or more). The minimum applies to the line, not to its encodings.
 - **Where** (D6):
 
 | Place | Needles | Covers |
 |---|---|---|
 | Broker, response path of every injected route | the injected credential | an upstream that echoes the credential back |
 | Agent, before the spool | every `raw` secret it fetched; its own token | accidents in `Trusted` steps |
-| `Repo` Place, in `append` | format patterns only: `ghp_`, `ghs_`, `ghu_`, `github_pat_`, AWS access key ids, PEM private-key headers, each with a bounded body | a known token shape from any source; needs no secret |
+| `Repo` Place, in `append` | format patterns only (`redact.scrub`): `ghp_`, `ghs_`, `ghu_` with 36–255 body characters, `github_pat_` with 22–255, AWS access key ids (`AKIA`/`ASIA` + 16), PEM private-key headers with up to 8 KiB of body. The body is masked in place with `*` (its `-` bytes kept) and the prefix or header stays, so lengths and offsets do not change. The scrub runs over the stream's last `SCRUB_REACH` (8,320) committed bytes plus the new ones, and rewrites an earlier row a straddling token reaches | a known token shape from any source; needs no secret |
 
 - **Stated limit.** A value a program transforms outside the encoder set, or interleaves with terminal escapes, is not caught. Brokering is the real protection.
-- **Laws** (harness `redact/laws.hirsel`, property cases; oracle = a naive search over the whole unsplit buffer): `split_equals_whole` (for any needle set, input and split into frames, output equals the oracle's); `no_early_release` (no byte is emitted while it can still be part of a match). Bugs caught: a secret straddling two chunks; a suffix of one needle that is a prefix of another.
+- **Laws** (harness `redact/laws.hirsel`, property cases; oracle = a naive search over the whole unsplit buffer): `split_equals_whole` (for any needle set, input and split into frames, output equals the oracle's); `no_early_release` (no byte is emitted while it can still be part of a match). Bugs caught: a secret straddling two chunks; a suffix of one needle that is a prefix of another. `every_base64_alignment_is_caught` (oracle: `std.base64` of the secret between 0–2 arbitrary bytes on each side, and the digits made only of secret bits, found by bit arithmetic): a Base64 needle trimmed or shifted wrongly.
 
 **Terminal bytes.** Rows hold raw bytes. The log view renders SGR colour to spans on the server and drops other escapes.
 

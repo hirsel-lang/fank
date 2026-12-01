@@ -1,2 +1,462 @@
 // Streaming multi-pattern replacer and the encoder set (SPEC §5.4). Published as hirsel.ai/redact@1.
-// Lane 10003 fills this module.
+//
+// Two tools live here:
+//
+// - `Redactor`: an Aho-Corasick automaton over secret needles whose state carries across frames.
+//   Every byte that is part of a needle occurrence is replaced, and each run of overlapping
+//   occurrences becomes one `***`. A byte is released only once no needle occurrence can still
+//   cover it, so the bytes held back never exceed the longest needle.
+// - `scrub`: the format-pattern scrubber for a place that holds no secrets. It masks the body of a
+//   known token shape with `*` in place, keeping the length, so offsets into a log stay valid.
+
+/// Secret lines shorter than this are never registered: a short value would mask ordinary output.
+pub const MIN_NEEDLE: u64 = 6
+
+/// How far back from new bytes `scrub` may need to look to see the start of a pattern whose body
+/// reaches the new bytes: the longest header plus the longest body.
+pub const SCRUB_REACH: u64 = 8320
+
+const PEM_BODY_MAX: u64 = 8192
+const TOKEN_BODY_MAX: u64 = 255
+const NONE: u32 = 0xffffffff
+
+// ---- Needles and the encoder set ------------------------------------------------------------
+
+fn push_needle(mut out: List[Bytes], b: Bytes) {
+    if list.len(b) == 0 {
+        return
+    }
+    for have in out {
+        if have == b {
+            return
+        }
+    }
+    list.push(mut out, clone(b))
+}
+
+/// The Base64 spelling of `raw[shift..]` that does not depend on the bytes around it: a value that
+/// starts `shift` bytes into a 3-byte group encodes its later groups exactly so, and the last
+/// partial group's final digit and padding depend on what follows, so they are cut.
+fn base64_aligned(raw: Bytes, shift: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    if list.len(raw) <= shift {
+        return out
+    }
+    let tail = list.slice(raw, shift, list.len(raw))
+    std.base64.encode(tail, mut out)
+    let cut = match list.len(tail) % 3 {
+        1 => 3u64,
+        2 => 2u64,
+        _ => 0u64,
+    }
+    let keep = list.len(out) - cut
+    list.truncate(mut out, keep)
+    out
+}
+
+fn trim_quotes(raw: Bytes) -> Bytes {
+    let mut lo: u64 = 0
+    let mut hi = list.len(raw)
+    while lo < hi && (raw[lo] == b'"' || raw[lo] == b'\'') {
+        lo += 1
+    }
+    while hi > lo && (raw[hi - 1] == b'"' || raw[hi - 1] == b'\'') {
+        hi -= 1
+    }
+    let mut out: Bytes = list.new()
+    list.append(mut out, list.slice(raw, lo, hi))
+    out
+}
+
+fn push_encodings(mut out: List[Bytes], line: String) {
+    let raw = string.as_bytes(line)
+    if list.len(raw) < MIN_NEEDLE {
+        return
+    }
+    push_needle(mut out, raw)
+    for shift in 0u64 .. 3 {
+        push_needle(mut out, base64_aligned(raw, shift))
+    }
+    let mut json: Bytes = list.new()
+    std.json.append_quoted(mut json, line)
+    let inner = list.slice(json, 1, list.len(json) - 1)
+    push_needle(mut out, inner)
+    let mut uri = string.new()
+    std.uri.encode(mut uri, raw, QueryPart)
+    push_needle(mut out, string.as_bytes(uri))
+    let xml = string.replace(string.replace(string.replace(string.replace(string.replace(line, "&",
+        "&amp;"), "<", "&lt;"), ">", "&gt;"), "\"", "&quot;"), "'", "&apos;")
+    push_needle(mut out, string.as_bytes(xml))
+    // The body of a POSIX single-quoted word, as `set -x` prints it.
+    let shell = string.replace(line, "'", "'\\''")
+    push_needle(mut out, string.as_bytes(shell))
+    // Trimming makes a new, shorter value, so the floor applies to it again.
+    let trimmed = trim_quotes(raw)
+    if list.len(trimmed) >= MIN_NEEDLE {
+        push_needle(mut out, trimmed)
+    }
+}
+
+/// The needles for a set of secret values: each value split per line, each line in the encoder
+/// set GitHub Actions uses (raw, Base64 at three alignments, JSON-, URI- and XML-escaped,
+/// shell-quoted, quote-trimmed). A line or quote-trimmed value shorter than `MIN_NEEDLE` is
+/// dropped; an encoding of an admitted line is kept whatever its length (a 6-byte line starting two
+/// bytes into a Base64 group leaves 5 digits that depend on it alone). Repeats are dropped.
+pub fn needles(secrets: List[String]) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    for secret in secrets {
+        let mut at: u64 = 0
+        while let Some((line, next)) = string.next_line(secret, at) {
+            push_encodings(mut out, line)
+            at = next
+        }
+    }
+    out
+}
+
+// ---- The automaton --------------------------------------------------------------------------
+
+/// A dense Aho-Corasick DFA over byte classes. State 0 is the root.
+pub opaque type Automaton: send {
+    classes: List[u32],
+    width: u64,
+    delta: List[u32],
+    depth: List[u32],
+    longest: List[u32]
+}
+
+/// Builds the automaton for the needles in `set` as given (no encoding, no length floor). Empty needles
+/// are ignored. Cost: O(total needle bytes × distinct needle bytes).
+pub fn automaton(set: List[Bytes]) -> Automaton {
+    // Byte classes: one per distinct needle byte, class 0 for every other byte.
+    let mut classes: List[u32] = list.new()
+    for _ in 0u64 .. 256 {
+        list.push(mut classes, 0u32)
+    }
+    let mut width: u64 = 1
+    for n in set {
+        for b in n {
+            let i: u64 = int.widen(b)
+            if classes[i] == 0 {
+                classes[i] = int.narrow(width)
+                width += 1
+            }
+        }
+    }
+    // The trie, with NONE where it has no edge.
+    let mut delta: List[u32] = list.new()
+    let mut depth: List[u32] = list.new()
+    let mut longest: List[u32] = list.new()
+    for _ in 0u64 .. width {
+        list.push(mut delta, NONE)
+    }
+    list.push(mut depth, 0u32)
+    list.push(mut longest, 0u32)
+    for n in set {
+        if list.len(n) == 0 {
+            continue
+        }
+        let mut s: u64 = 0
+        for b in n {
+            let c: u64 = int.widen(classes[int.widen(b)])
+            let to = delta[s * width + c]
+            if to == NONE {
+                let fresh = list.len(depth)
+                delta[s * width + c] = int.narrow(fresh)
+                for _ in 0u64 .. width {
+                    list.push(mut delta, NONE)
+                }
+                list.push(mut depth, depth[s] + 1)
+                list.push(mut longest, 0u32)
+                s = fresh
+            } else {
+                s = int.widen(to)
+            }
+        }
+        longest[s] = int.narrow(list.len(n))
+    }
+    // Breadth-first: failure links, completed transitions, and the longest needle that ends at
+    // each state through its failure chain.
+    let mut links: List[u32] = list.new()
+    for _ in 0 .. list.len(depth) {
+        list.push(mut links, 0u32)
+    }
+    let mut queue: List[u32] = list.new()
+    for c in 0u64 .. width {
+        let to = delta[c]
+        if to == NONE {
+            delta[c] = 0
+        } else {
+            list.push(mut queue, to)
+        }
+    }
+    let mut head: u64 = 0
+    while head < list.len(queue) {
+        let s: u64 = int.widen(queue[head])
+        head += 1
+        let f: u64 = int.widen(links[s])
+        if longest[f] > longest[s] {
+            longest[s] = longest[f]
+        }
+        for c in 0u64 .. width {
+            let to = delta[s * width + c]
+            let via = delta[f * width + c]
+            if to == NONE {
+                delta[s * width + c] = via
+            } else {
+                links[int.widen(to)] = via
+                list.push(mut queue, to)
+            }
+        }
+    }
+    Automaton(classes: take classes, width: width, delta: take delta, depth: take depth,
+        longest: take longest)
+}
+
+// ---- The streaming replacer -----------------------------------------------------------------
+
+type Span {
+    start: u64,
+    end: u64
+}
+
+/// Streaming state for one stream. Positions are absolute byte offsets into the input.
+pub opaque type Redactor: send {
+    ac: Automaton,
+    state: u64,
+    // Input position of the next byte.
+    pos: u64,
+    // Input bytes from `held_at` to `pos` that have not been released.
+    held: Bytes,
+    held_at: u64,
+    // Disjoint, in order; every one ends after the current release point.
+    open: List[Span],
+    // The first open span's `***` has been written.
+    starred: bool
+}
+
+pub fn redactor(take ac: Automaton) -> Redactor {
+    Redactor(ac: take ac, state: 0, pos: 0, held: list.new(), held_at: 0, open: list.new(),
+        starred: false)
+}
+
+fn release(mut r: Redactor, upto: u64, mut out: Bytes) {
+    if upto > r.held_at {
+        list.append(mut out, list.slice(r.held, 0, upto - r.held_at))
+        list.drop_prefix(mut r.held, upto - r.held_at)
+        r.held_at = upto
+    }
+}
+
+fn discard(mut r: Redactor, upto: u64) {
+    if upto > r.held_at {
+        list.drop_prefix(mut r.held, upto - r.held_at)
+        r.held_at = upto
+    }
+}
+
+fn star(mut r: Redactor, mut out: Bytes) {
+    let first = r.open[0].start
+    release(mut r, first, mut out)
+    list.append(mut out, string.as_bytes("***"))
+    r.starred = true
+}
+
+/// Releases everything no future occurrence can cover: every future occurrence starts at or after
+/// `safe`, so a span ending at or before it is final and a byte before it is settled.
+fn settle(mut r: Redactor, safe: u64, mut out: Bytes) {
+    loop {
+        if list.len(r.open) == 0 {
+            release(mut r, safe, mut out)
+            return
+        }
+        if !r.starred {
+            if r.open[0].start > safe {
+                release(mut r, safe, mut out)
+                return
+            }
+            star(mut r, mut out)
+        }
+        let end = r.open[0].end
+        if end > safe {
+            discard(mut r, safe)
+            return
+        }
+        discard(mut r, end)
+        let _ = list.remove(mut r.open, 0)
+        r.starred = false
+    }
+}
+
+/// Redacts the next frame of the stream, appending what can be released to `out`.
+pub fn feed(mut r: Redactor, frame: Bytes, mut out: Bytes) {
+    list.append(mut r.held, frame)
+    let width = r.ac.width
+    for b in frame {
+        let c: u64 = int.widen(r.ac.classes[int.widen(b)])
+        r.state = int.widen(r.ac.delta[r.state * width + c])
+        r.pos += 1
+        let n: u64 = int.widen(r.ac.longest[r.state])
+        if n > 0 {
+            // One span for every occurrence ending here: the longest contains the rest. It joins
+            // every open span it overlaps, which are the last ones.
+            let mut start = r.pos - n
+            while list.len(r.open) > 0 {
+                let last = list.len(r.open) - 1
+                if r.open[last].end <= start {
+                    break
+                }
+                if r.open[last].start < start {
+                    start = r.open[last].start
+                }
+                let _ = list.remove(mut r.open, last)
+            }
+            list.push(mut r.open, Span(start: start, end: r.pos))
+        }
+        let held: u64 = int.widen(r.ac.depth[r.state])
+        settle(mut r, r.pos - held, mut out)
+    }
+}
+
+/// Ends the stream: releases every held byte and resets the redactor for a new stream.
+pub fn finish(mut r: Redactor, mut out: Bytes) {
+    while list.len(r.open) > 0 {
+        if !r.starred {
+            star(mut r, mut out)
+        }
+        discard(mut r, r.open[0].end)
+        let _ = list.remove(mut r.open, 0)
+        r.starred = false
+    }
+    release(mut r, r.pos, mut out)
+    r.state = 0
+}
+
+// ---- The format-pattern scrubber ------------------------------------------------------------
+
+fn alnum(b: u8) -> bool {
+    b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9'
+}
+
+fn at_text(b: Bytes, i: u64, text: String) -> bool {
+    list.starts_with_at(b, i, string.as_bytes(text))
+}
+
+/// Length of the run at `i` of body bytes (`*` counts: a masked body stays one body), at most `max`.
+fn token_run(b: Bytes, i: u64, max: u64, underscore: bool) -> u64 {
+    let mut n: u64 = 0
+    while n < max && i + n < list.len(b) {
+        let x = b[i + n]
+        if !(alnum(x) || x == b'*' || underscore && x == b'_') {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+fn aws_run(b: Bytes, i: u64) -> u64 {
+    let mut n: u64 = 0
+    while n < 16 && i + n < list.len(b) {
+        let x = b[i + n]
+        if !(x >= b'A' && x <= b'Z' || x >= b'0' && x <= b'9' || x == b'*') {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+/// End of a `-----BEGIN … PRIVATE KEY-----` header at `i`, if one starts there.
+fn pem_header(b: Bytes, i: u64) -> Option[u64] {
+    if !at_text(b, i, "-----BEGIN ") {
+        return None
+    }
+    let mut j = i + 11
+    let limit = j + 40
+    loop {
+        if at_text(b, j, "PRIVATE KEY-----") {
+            return Some(j + 16)
+        }
+        if j >= limit || j >= list.len(b) {
+            return None
+        }
+        let x = b[j]
+        if !(x >= b'A' && x <= b'Z' || x == b' ') {
+            return None
+        }
+        j += 1
+    }
+}
+
+fn pem_body(b: Bytes, i: u64) -> u64 {
+    let mut n: u64 = 0
+    while n < PEM_BODY_MAX && i + n < list.len(b) {
+        let x = b[i + n]
+        if x == b'-' && at_text(b, i + n, "-----") {
+            break
+        }
+        if !(alnum(x) || x == b'+' || x == b'/' || x == b'=' || x == b'*' || x == b'\r' || x ==
+            b'\n' || x == b' ' || x == b':' || x == b',' || x == b'-') {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+fn mask(mut b: Bytes, from: u64, n: u64) {
+    for k in from .. from + n {
+        b[k] = b'*'
+    }
+}
+
+/// Masks, in place and keeping the length, the body of every known token shape in `b`:
+/// `ghp_`, `ghs_` and `ghu_` with 36–255 body characters, `github_pat_` with 22–255, AWS access
+/// key ids (`AKIA`/`ASIA` and 16 characters), and the body of a PEM private key (up to 8 KiB after
+/// its header; its `-` bytes stay). Prefixes and headers stay readable. A masked body still counts
+/// as a body, so scrubbing is idempotent and scrubbing `old ‖ new` masks a token that straddles
+/// the two as long as `old` keeps its last `SCRUB_REACH` bytes.
+pub fn scrub(mut b: Bytes) {
+    let n = list.len(b)
+    let mut i: u64 = 0
+    while i < n {
+        let x = b[i]
+        if x == b'g' && i + 4 <= n && b[i + 1] == b'h' && (b[i + 2] == b'p' || b[i + 2] == b's' || b[
+            i + 2] == b'u') && b[i + 3] == b'_' {
+            let run = token_run(b, i + 4, TOKEN_BODY_MAX, false)
+            if run >= 36 {
+                mask(mut b, i + 4, run)
+                i += 4 + run
+                continue
+            }
+        } else if x == b'g' && at_text(b, i, "github_pat_") {
+            let run = token_run(b, i + 11, TOKEN_BODY_MAX, true)
+            if run >= 22 {
+                mask(mut b, i + 11, run)
+                i += 11 + run
+                continue
+            }
+        } else if x == b'A' && (at_text(b, i, "AKIA") || at_text(b, i, "ASIA")) {
+            if aws_run(b, i + 4) == 16 {
+                mask(mut b, i + 4, 16)
+                i += 20
+                continue
+            }
+        } else if x == b'-' {
+            if let Some(body) = pem_header(b, i) {
+                let run = pem_body(b, body)
+                // `-` stays visible: masked, the first `-` of an END line cut off at the end of
+                // one append would hide that line from the next scrub.
+                for k in body .. body + run {
+                    if b[k] != b'-' {
+                        b[k] = b'*'
+                    }
+                }
+                i = body + run
+                continue
+            }
+        }
+        i += 1
+    }
+}
