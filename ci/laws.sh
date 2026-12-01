@@ -9,6 +9,12 @@ hirsel=${HIRSEL:-hirsel}
 # Hirsel gap: compiling the `laws` member's tests peaks at 5.4G resident at the pinned Hirsel,
 # past the compiler's default 4G limit.
 export HIRSEL_MEMORY_LIMIT=${HIRSEL_MEMORY_LIMIT:-8G}
+# The key-encryption keys `places/directory/serve`'s signing law is granted. They are law
+# constants, not secrets: an entry grant is what makes a KEK opaque (TLS-5).
+# Hirsel gap: a test's `Secret(source: File(..))` resolves against the test's fresh scratch
+# directory, so a package cannot ship a law's secret as a file; it comes from the environment.
+export FANK_LAW_KEK=${FANK_LAW_KEK:-the-law-key-encryption-key-one..}
+export FANK_LAW_OTHER_KEK=${FANK_LAW_OTHER_KEK:-the-law-key-encryption-key-two..}
 cd "$(dirname "$0")/.."
 red=()
 step() {

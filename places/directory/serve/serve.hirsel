@@ -77,15 +77,28 @@ fn signing_key(state: Dir, random: Random, kek: Secret) -> Result[Secret, String
             let mut public: Bytes = list.with_capacity(PUBLIC_BYTES)
             let made = secret.sign_key(Ed25519, random, KEY_USE,
                 mut public) ?=> |_| "fank-directory: cannot make the signing key"
-            let mut wrapped: Bytes = list.with_capacity(FILE_MAX)
-            let _ = secret.wrap(kek, made,
-                mut wrapped) ?=> |_| "fank-directory: cannot wrap the signing key"
+            let wrapped = wrap(kek, made) ?=> |_| "fank-directory: cannot wrap the signing key"
             if let Error(_) = std.file.replace(state, KEY_FILE, wrapped) {
                 return Error("fank-directory: cannot keep signing.key")
             }
             Ok(take made)
         },
         Error(_) => Error("fank-directory: cannot read signing.key"),
+    }
+}
+
+/// `s` wrapped under `kek`. `wrap` never grows `out`: an empty one is answered with the blob's
+/// length, and the blob goes into exactly that much room.
+fn wrap(kek: Secret, s: Secret) -> Result[Bytes, KeyError] {
+    let mut out: Bytes = list.new()
+    match secret.wrap(kek, s, mut out) {
+        Ok(_) => Ok(take out),
+        Error(Capacity(c)) => {
+            let mut sized: Bytes = list.with_capacity(c.requested)
+            let _ = secret.wrap(kek, s, mut sized)?
+            Ok(take sized)
+        },
+        Error(why) => Error(why),
     }
 }
 

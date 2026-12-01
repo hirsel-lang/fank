@@ -219,7 +219,12 @@ fn seal(p: Provider, take raw: Bytes) -> Result[Secret, Error] {
 
 pub fn wrap(p: Provider, take raw: Bytes) -> Result[Bytes, Error] {
     let token = seal(p, take raw)?
-    let mut wrapped: Bytes = list.with_capacity(SECRET_LIMIT + 128)
+    // `wrap` never grows its out list: an empty one is answered with the blob's length.
+    let mut probe: Bytes = list.new()
+    let Error(Capacity(room)) = secret.wrap(p.wrapping_key, token, mut probe) else {
+        return Error(Config)
+    }
+    let mut wrapped: Bytes = list.with_capacity(room.requested)
     secret.wrap(p.wrapping_key, token, mut wrapped) ?=> |_| Config
     Ok(take wrapped)
 }

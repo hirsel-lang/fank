@@ -2,16 +2,12 @@
 // verifies under the public key a later start publishes, and a key file that does not open
 // under the key-encryption key refuses the start and stays as it was.
 // Oracle: Ed25519 verification of the token under the published key (`token.verify`), which
-// knows nothing of how the key was kept.
+// knows nothing of how the key was kept. The key is drawn from the host's `Random` and wrapped
+// under granted KEKs, as the Directory's is, so the law runs the opaque path the program does
+// (`ci/laws.sh` sets `FANK_LAW_KEK` and `FANK_LAW_OTHER_KEK`).
 // Bug: a start that makes a new key, or that replaces a key file it cannot open. Every `Repo`
 // Place holds the first key's public half in its seed, so after either no Place admits the
 // Directory, an agent or the CLI again.
-fn law_kek(fill: u8) -> Secret {
-    let mut raw: Bytes = list.new()
-    list.fill(mut raw, 32, fill)
-    result.unwrap(secret.seal(take raw, "wrap"))
-}
-
 fn admitted(text: String, public: Bytes, now_ms: u64) -> bool {
     let Ok(key) = std.jwt.ed25519_key(clone(public)) else {
         return false
@@ -23,29 +19,26 @@ fn admitted(text: String, public: Bytes, now_ms: u64) -> bool {
 }
 
 @test
-fn a_later_start_signs_with_the_first_key(state: Dir, clock: Clock) -> Result[(), String] waits {
+fn a_later_start_signs_with_the_first_key(state: Dir, clock: Clock, random: Random, kek: Secret,
+    other_kek: Secret) -> Result[(), String] waits {
     let now_ms = host.wall_ms(clock)
-    // A key drawn from a tape may be wrapped under a sealed key-encryption key; one drawn
-    // from the host's `Random` only under a granted one, which a law does not hold (TLS-8).
-    let mut draws: Bytes = list.new()
-    for i in 0u64 .. 4096 {
-        list.push(mut draws, int.narrow(i * 37 % 251))
-    }
-    let random = provide.random_tape(take draws)
-    let first = signing_key(state, random, law_kek(7u8))?
+    // The key is drawn from the host's `Random`, so it is opaque, and each key-encryption key is
+    // an entry grant, as the Directory's is: wrapping an opaque key under a KEK the program
+    // could open itself is `Denied` (TLS-5).
+    let first = signing_key(state, random, kek)?
     let Some(text) = token.mint(std.jwt.signer(EdDsa, random, secret.share(first)), token.Token(
         audience: string.from("fleet"), action: Directory, subject: list.new(), expires_ms: now_ms +
         60_000)) else {
         return Error("the first start's key signs nothing")
     }
-    let later = verify_key(signing_key(state, random, law_kek(7u8))?)?
+    let later = verify_key(signing_key(state, random, kek)?)?
     if !admitted(text, later, now_ms) {
         return Error("a later start published another key than the first start signed with")
     }
-    if let Ok(_) = signing_key(state, random, law_kek(9u8)) {
+    if let Ok(_) = signing_key(state, random, other_kek) {
         return Error("a start under another key-encryption key was not refused")
     }
-    let kept = verify_key(signing_key(state, random, law_kek(7u8))?)?
+    let kept = verify_key(signing_key(state, random, kek)?)?
     if !admitted(text, kept, now_ms) {
         return Error("a refused start replaced the key file")
     }
