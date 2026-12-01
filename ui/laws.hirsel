@@ -1,4 +1,5 @@
-// The observatory served on a loopback listener and read over HTTP the way a browser reads it.
+// The observatory served by Runner on a loopback listener and read over HTTP the way a browser
+// reads it.
 /// bug: a run link the runs list renders names a run other than the row's, as when the list
 /// decodes the slot key with one byte order and the Runner wire carries the other
 /// (`/runs/72057594037927936` for run #1), or a run page that subscribes to another run.
@@ -7,56 +8,94 @@
 @test
 fn run_links_reach_their_runs(clock: Clock, random: Random, tasks: Tasks, net: Net, err: Stderr) ->
     Result[(), String] waits {
-    let (take listener, addr) = host.listen(net, std.net.localhost(0u16),
-        8u16) ?=> |_| "the law could not listen"
-    let (take front, take owner) = runner.local_http_front(take listener, tasks, clock, http(),
-        funding()) ?=> |_| "the observatory front did not open"
-    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let visiting = task.spawn(tasks, bytes 16777216, Visitor(addr, net, clock, stop: take stop),
-        visit)
-    let served = runner.operate_http(config(clock, random, tasks, take front, err, true),
-        take stopping)
-    let _ = take owner
-    let seen = result.unwrap(task.join(take visiting))
-    if let Error(_) = served {
-        return Error("the observatory stopped before the law finished")
+    let served = match runner.fixture.start(config(net, clock, random, tasks, std.net.localhost(
+        0u16), err, true), 5000u64) {
+        Ok(take served) => take served,
+        Error(Start(why)) => return Error(runner.start_text(why)),
+        Error(_) => return Error("the observatory did not start"),
     }
-    seen
+    let addr = option.unwrap(runner.fixture.status(served).addr)
+    let seen = walk(net, clock, addr)
+    let ended = runner.fixture.end(take served, 5000u64)
+    seen?
+    let Ok(Stopped(_)) = ended else {
+        return Error("the observatory did not stop in order")
+    }
+    Ok(())
 }
 
 const SEEDED: u64 = 44u64
 
-type Visitor: send {
-    addr: Addr,
-    net: Net,
-    clock: Clock,
-    stop: Sender[()]
+fn header(name: String, value: Bytes) -> std.http_client.Header {
+    std.http_client.Header(name: clone(name), value: Public(std.http.copy_bytes(value)))
 }
 
-fn visit(take v: Visitor) -> Result[(), String] waits {
-    let seen = walk(v.net, v.clock, v.addr)
-    result.unwrap(channel.send(v.stop, ()))
-    seen
+// One request on its own connection, read through its response head.
+fn dial(n: Net, clock: Clock, addr: Addr, method: String, target: String, take headers: List[
+    std.http_client.Header]) -> Result[std.http_client.Connection, String] waits {
+    let req = std.http_client.Request(method: clone(method), target: clone(target),
+        headers: take headers, body: Fixed(0u64))
+    let mut client = std.http_client.dial(n, addr, "observatory", clock, take req,
+        std.clock.deadline_after_ms(host.mono_ns(clock),
+        60000u64)) ?=> |_| "the law could not connect"
+    std.http_client.finish_request(mut client, 16777216u64) ?=> |_| "the response did not arrive"
+    Ok(take client)
+}
+
+// More of the response body into `got`: false at its end.
+fn more(mut client: std.http_client.Connection, mut got: Bytes) -> Result[bool, String] waits {
+    if list.len(got) == list.capacity(got) {
+        list.reserve(mut got, 65536u64)
+    }
+    let size = std.http_client.read(mut client, mut got) ?=> |_| "the response body did not arrive"
+    Ok(size != 0u64)
+}
+
+fn rest(take answered: std.http_client.Connection) -> Result[Bytes, String] waits {
+    let mut client = take answered
+    let mut got: Bytes = list.with_capacity(65536u64)
+    while more(mut client, mut got)? {}
+    Ok(take got)
+}
+
+// The first Datastar event on the stream. Heartbeat comments and the retry field are not events.
+fn first_event(take answered: std.http_client.Connection) -> Result[Bytes, String] waits {
+    let mut client = take answered
+    let mut got: Bytes = list.with_capacity(65536u64)
+    let mut from = 0u64
+    loop {
+        while let Some(end) = find(got, b"\n\n", from) {
+            if got[from] != b':' && got[from] != b'r' {
+                return Ok(std.http.copy_bytes(list.slice(got, from, end)))
+            }
+            from = end + 2u64
+        }
+        if !more(mut client, mut got)? {
+            return Error("the runs stream ended before an event")
+        }
+    }
 }
 
 fn walk(n: Net, clock: Clock, addr: Addr) -> Result[(), String] waits {
     // The Idempotency-Key a browser sends (`ui.js`): `"<wall ms, 16 hex><nonce, 16 hex>.0"`.
-    let mut ask_seed = std.http.copy_bytes(
-        b"POST /dev/seed HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 0\r\nIdempotency-Key: \"")
+    let mut key = std.http.copy_bytes(b"\"")
     let wall = host.wall_ms(clock)
     for k in 0u64 .. 16u64 {
         let nibble = (wall >> ((15u64 - k) * 4u64)) & 15u64
-        list.push(mut ask_seed, b"0123456789abcdef"[nibble])
+        list.push(mut key, b"0123456789abcdef"[nibble])
     }
-    list.append(mut ask_seed, b"0123456789abcdef.0\"\r\n\r\n")
-    let seeded = exchange(n, clock, addr, ask_seed, false)?
-    if !contains(payload(seeded), b"seeded 44") {
+    list.append(mut key, b"0123456789abcdef.0\"")
+    let mut keyed: List[std.http_client.Header] = list.new()
+    list.push(mut keyed, header("Idempotency-Key", key))
+    let seeded = rest(dial(n, clock, addr, "POST", "/dev/seed", take keyed)?)?
+    if !contains(seeded, b"seeded 44") {
         return Error("the fixture did not seed 44 runs")
     }
-    let listed = exchange(n, clock, addr,
-        b"GET /live/runs?datastar=%7B%7D HTTP/1.1\r\nHost: a\r\nConnection: close\r\nDatastar-Request: true\r\nAccept: text/event-stream\r\n\r\n",
-        true)?
-    let links = run_links(payload(listed))
+    let mut live: List[std.http_client.Header] = list.new()
+    list.push(mut live, header("Datastar-Request", b"true"))
+    list.push(mut live, header("Accept", b"text/event-stream"))
+    let listed = first_event(dial(n, clock, addr, "GET", "/live/runs?datastar=%7B%7D", take live)?)?
+    let links = run_links(listed)
     let mut linked: List[bool] = list.new()
     list.fill(mut linked, SEEDED + 1u64, false)
     for run in links {
@@ -74,14 +113,14 @@ fn walk(n: Net, clock: Clock, addr: Addr) -> Result[(), String] waits {
             string.push_u64(mut why, run)
             return Error(take why)
         }
-        let mut ask = string.from("GET /runs/")
-        string.push_u64(mut ask, run)
-        string.push(mut ask, " HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
-        let reply = exchange(n, clock, addr, string.as_bytes(ask), false)?
+        let mut target = string.from("/runs/")
+        string.push_u64(mut target, run)
+        let answered = dial(n, clock, addr, "GET", target, list.new())?
+        let found = std.http_client.status(std.http_client.head(answered)) == 200u16
+        let shell = rest(take answered)?
         let mut subscribes = string.from("/live/run?run=")
         string.push_u64(mut subscribes, run)
-        if !starts(reply, b"HTTP/1.1 200 ") || !subscribes_to(payload(reply), string.as_bytes(
-            subscribes)) {
+        if !found || !subscribes_to(shell, string.as_bytes(subscribes)) {
             let mut why = string.from("/runs/")
             string.push_u64(mut why, run)
             string.push(mut why, " is not that run's page")
@@ -147,96 +186,4 @@ fn contains(hay: Bytes, needle: Bytes) -> bool {
         Some(_) => true,
         None => false,
     }
-}
-
-fn starts(hay: Bytes, prefix: Bytes) -> bool {
-    list.len(hay) >= list.len(prefix) && list.slice(hay, 0u64, list.len(prefix)) == prefix
-}
-
-fn hex_digit(c: u8) -> Option[u64] {
-    if int.is_ascii_digit(c) {
-        return Some(int.widen(c - b'0'))
-    }
-    if c >= b'a' && c <= b'f' {
-        let v: u64 = int.widen(c - b'a')
-        return Some(v + 10u64)
-    }
-    if c >= b'A' && c <= b'F' {
-        let v: u64 = int.widen(c - b'A')
-        return Some(v + 10u64)
-    }
-    None
-}
-
-/// The response body after the head, with chunked framing removed; an incomplete last chunk is
-/// cut off.
-fn payload(raw: Bytes) -> Bytes {
-    let Some(head_end) = find(raw, b"\r\n\r\n", 0u64) else {
-        return list.new()
-    }
-    let start = head_end + 4u64
-    let head = list.slice(raw, 0u64, start)
-    if !contains(head, b"Transfer-Encoding: chunked") && !contains(head,
-        b"transfer-encoding: chunked") {
-        return std.http.copy_bytes(list.slice(raw, start, list.len(raw)))
-    }
-    let mut out: Bytes = list.new()
-    let mut at = start
-    loop {
-        let Some(line_end) = find(raw, b"\r\n", at) else {
-            break
-        }
-        let mut size = 0u64
-        let mut i = at
-        while i < line_end {
-            let Some(d) = hex_digit(raw[i]) else {
-                break
-            }
-            size = size * 16u64 + d
-            i += 1u64
-        }
-        let data = line_end + 2u64
-        if size == 0u64 || data + size > list.len(raw) {
-            break
-        }
-        list.append(mut out, list.slice(raw, data, data + size))
-        at = data + size + 2u64
-    }
-    take out
-}
-
-/// One request on its own connection: the whole response, or for an event stream the response
-/// up to the end of its first event.
-fn exchange(n: Net, clock: Clock, addr: Addr, request: Bytes, first_event: bool) -> Result[Bytes,
-    String] waits {
-    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 60000u64))
-    let socket = host.connect(n, addr, until) ?=> |_| "the law could not connect"
-    let (take read_half, take write_half) = net.split(take socket)
-    let mut input = take read_half
-    let mut output = take write_half
-    let mut at = 0u64
-    while at < list.len(request) {
-        let sent = host.send_pair(mut output, list.slice(request, at, list.len(request)), b"",
-            until) ?=> |_| "the request did not write"
-        if sent == 0u64 {
-            return Error("the request did not write")
-        }
-        at += sent
-    }
-    let mut received: Bytes = list.with_capacity(65536u64)
-    loop {
-        if list.len(received) == list.capacity(received) {
-            list.reserve(mut received, 65536u64)
-        }
-        let available = list.capacity(received) - list.len(received)
-        let size = host.recv_bounded(mut input, mut received, available,
-            until) ?=> |_| "the response did not arrive"
-        if size == 0u64 {
-            break
-        }
-        if first_event && contains(payload(received), b"\n\n") {
-            break
-        }
-    }
-    Ok(take received)
 }

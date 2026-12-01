@@ -15,6 +15,13 @@ source = "git:https://github.com/hirsel-lang/cron#7ab48f1f71dee5afeaa43ae0d3488c
 edges = ["std@1"]
 
 [[package]]
+id = "hirsel.ai/datastar@2"
+version = "2.0.0"
+root = "sha256:37321aa7093077e7ed4864dcf11805d1f909c988cd9f3438716bce2b7b736ecf"
+source = "git:https://github.com/hirsel-lang/datastar#97cbc5a17452fdb7a15944f22fa385afae807142"
+edges = ["hirsel.ai/html@1", "runner@1", "std@1"]
+
+[[package]]
 id = "hirsel.ai/fank/agent@1"
 version = "1.0.0"
 source = "member:agent"
@@ -123,6 +130,12 @@ source = "member:token"
 edges = ["std@1"]
 
 [[package]]
+id = "hirsel.ai/fank/ui@1"
+version = "1.0.0"
+source = "member:ui"
+edges = ["hirsel.ai/datastar@2", "hirsel.ai/fank/iface@1", "hirsel.ai/html@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
 id = "hirsel.ai/fank/webhook@1"
 version = "1.0.0"
 source = "member:webhook"
@@ -138,6 +151,13 @@ edges = ["hirsel.ai/fank/agent@1", "hirsel.ai/fank/broker@1", "hirsel.ai/fank/cl
 id = "hirsel.ai/fank_plan@1"
 version = "1.0.0"
 source = "member:plan"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/html@1"
+version = "1.1.0"
+root = "sha256:cc338718281977001b78ba05d61cdeef342d13f2b67e986b22ccd23e2c963d43"
+source = "git:https://github.com/hirsel-lang/html#af2cb2568d6b70f4bbeb6c4f1029a3404b544201"
 edges = ["std@1"]
 
 [[package]]

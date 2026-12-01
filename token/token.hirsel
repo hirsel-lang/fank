@@ -32,8 +32,8 @@ pub fn mint(signer: std.jwt.Signer, t: Token) -> Option[String] {
 }
 
 /// The payload of a token that `key` signed and that has not ended at `now_ms`.
-pub fn verify(text: String, key: std.jwt.Key, now_ms: u64) -> Option[Token] {
-    let Ok(take signed) = std.jwt.verify_jws(text, std.jwt.allow(EdDsa), key) else {
+pub fn verify(text: String, key: std.jwt.PublicKey, now_ms: u64) -> Option[Token] {
+    let Ok(take signed) = std.jwt.verify_jws_public(text, std.jwt.allow(EdDsa), key) else {
         return None
     }
     if signed.header.typ != Some("fank-v1") {

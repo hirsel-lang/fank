@@ -322,15 +322,18 @@ fn refusal(why: ActRefusal) -> String {
     }
 }
 
-// Runs one action under the request's Idempotency-Key and decodes its own result.
-fn run_action[A: codec, R: codec](req: std.http.Request, context: runner.Ctx, take key: Bytes,
-    want: A) -> Result[R, String] waits {
+// Where a stored action runs: the stream and position its request's Idempotency-Key names.
+fn identity(req: std.http.Request) -> Option[(runner.StreamId, u64)] {
     let Some(raw) = std.http.field(req, b"idempotency-key") else {
-        return Error(string.from("The action carries no Idempotency-Key."))
+        return None
     }
-    let Some((stream, p)) = runner.http_identity(raw) else {
-        return Error(string.from("The Idempotency-Key is malformed."))
-    }
+    runner.http_identity(raw)
+}
+
+// Runs one action at `at` and decodes its own result.
+fn run_action[A: codec, R: codec](context: runner.Ctx, take key: Bytes, at: (runner.StreamId, u64),
+    want: A) -> Result[R, String] waits {
+    let (stream, p) = at
     let outcome = runner.ctx.call(context, runner.CallWant(key: take key, stream, p, arg: encoded(
         want), deadline_ms: 2000u32))
     let Returned(reply) = outcome else {
@@ -346,10 +349,13 @@ fn run_action[A: codec, R: codec](req: std.http.Request, context: runner.Ctx, ta
 
 fn post_cancel(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(at) = identity(req) else {
+        return Ok(Reply(runner.http_identity_refusal()?))
+    }
     let Some(run) = param(req, "run") else {
         return say(string.from("Which run?"))
     }
-    let done: Result[(), String] = run_action(req, context, cancel_key(), run)
+    let done: Result[(), String] = run_action(context, cancel_key(), at, run)
     match done {
         Ok(_) => say(string.from("Cancelled.")),
         Error(why) => say(why),
@@ -358,10 +364,13 @@ fn post_cancel(req: std.http.Request, _scratch: Region, mut _out: std.http.Respo
 
 fn post_rerun(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(at) = identity(req) else {
+        return Ok(Reply(runner.http_identity_refusal()?))
+    }
     let Some(run) = param(req, "run") else {
         return say(string.from("Which run?"))
     }
-    let made: Result[u64, String] = run_action(req, context, rerun_key(), run)
+    let made: Result[u64, String] = run_action(context, rerun_key(), at, run)
     match made {
         Ok(fresh) => {
             let mut text = string.from("Started run #")
@@ -374,13 +383,8 @@ fn post_rerun(req: std.http.Request, _scratch: Region, mut _out: std.http.Respon
 
 fn post_seed(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let Some(raw) = std.http.field(req, b"idempotency-key") else {
-        return Ok(Reply(std.http.response(400u16, std.http.copy_bytes(b"no Idempotency-Key\n"),
-            false)?))
-    }
-    let Some((stream, p)) = runner.http_identity(raw) else {
-        return Ok(Reply(std.http.response(400u16, std.http.copy_bytes(b"bad Idempotency-Key\n"),
-            false)?))
+    let Some((stream, p)) = identity(req) else {
+        return Ok(Reply(runner.http_identity_refusal()?))
     }
     let outcome = runner.ctx.call(context, runner.CallWant(key: seed_key(), stream, p, arg: encoded(
         ()), deadline_ms: 60000u32))
@@ -480,7 +484,7 @@ fn mint(_seed: (), _h: Tables, _request: ()) -> Result[(), Capacity] {
 }
 
 // ---------------------------------------------------------------- the Place
-pub fn http() -> std.http.Config {
+fn http() -> std.http.Config {
     std.http.Config(ingress: list.new(), sockets_max: 64u64, http_max: 8u64, upgrades_max: 0u64,
         conns_max: 64u64, ip_sockets_max: 64u64, refuse_max: 8u64, refuse_ms: 1000u64,
         inbox_cap: 16u64, head_max: 8192u64, fields_max: 64u64, pipeline_max: 8192u64,
@@ -499,34 +503,33 @@ pub fn http() -> std.http.Config {
 /// `publisher_bytes / (reads_max + streams_max + 1)` = 160 MiB / 17.
 const SUBSCRIPTION_READ_BYTES: u64 = 8u64 * MIB
 
-pub fn funding() -> runner.FrontFunding {
-    runner.FrontFunding(frame_limit: 16384u64, row_bytes: 16356u64, group_bytes: 4194304u64,
-        reader_bytes: 262144u64, writer_bytes: 131072u64, service_bytes: 262144u64)
-}
-
-/// The observatory as one Runner HTTP Place behind `front`, kept in memory. `dev` registers
-/// the fixture generator and its route.
-pub fn config(c: Clock, r: Random, tasks: Tasks, take front: std.http_front.Front, err: Stderr,
-    dev: bool) -> runner.HttpPlaceConfig[(), Tables, ()] {
+/// The observatory as one Runner Place serving its app HTTP on `listen`, kept in memory. `dev`
+/// registers the fixture generator and its route.
+pub fn config(n: Net, c: Clock, r: Random, tasks: Tasks, listen: Addr, err: Stderr, dev: bool) ->
+    runner.PlaceConfig[(), Tables, ()] {
     let mut raw: std.router.Builder[runner.HttpConnection[(), Tables]] = std.router.builder()
     pages(mut raw)
-    let grants = runner.HttpGrants(check: runner.wire(code.describe(bind), 8192u64,
-        runner.DEFAULT_STEPS), bind: runner.Mint(seed: (), mint: mint, mint_bytes: 8192u64,
-        mint_steps: runner.DEFAULT_STEPS), claim: None)
     let registered = if dev {
         code.describe(dev_place)
     } else {
         code.describe(place)
     }
-    runner.HttpPlaceConfig(backing: runner.memory_backing(), options: store.writer_opening(Memory,
-        268435456u64, store.default_settings()), selection: Reopen, place: registered,
-        schema: code.describe(schema), front: take front, raw: take raw, managed: routes(dev),
-        http: http(), err, relay: runner.RelayConfig(http_max: 16u64, sends_max: 16u64,
-        positions_max: 16u64, arg_max: 4096u64), grants: Some(take grants), triggers: None,
-        clock: c, tasks, random: r, n_place: 4194304u64, allowances: runner.HttpAllowances(
-        publisher_bytes: Some(160u64 * MIB), server_bytes: Some(256u64 * MIB), state_bytes: Some(
-        4194304u64), request_bytes: Some(2097152u64), subscription_read_bytes: Some(
-        SUBSCRIPTION_READ_BYTES), frame_bytes: Some(524288u64), stream_queue: Some(4u64)))
+    let app = runner.PlaceHttp(raw: take raw, managed: routes(dev), http: http(), err,
+        relay: runner.RelayConfig(http_max: 16u64, sends_max: 16u64, positions_max: 16u64,
+        arg_max: 4096u64), server_bytes: Some(256u64 * MIB), state_bytes: Some(4194304u64),
+        request_bytes: Some(2097152u64), subscription_read_bytes: Some(SUBSCRIPTION_READ_BYTES),
+        frame_bytes: Some(524288u64), stream_queue: Some(4u64))
+    let minting = runner.Mint(seed: (), mint: mint, mint_bytes: 8192u64,
+        mint_steps: runner.DEFAULT_STEPS)
+    runner.PlaceConfig(startup: None, backing: runner.memory_backing(),
+        sizes: store.default_settings(), selection: Reopen, place: registered, n_place: 4194304u64,
+        schema: code.describe(schema), session: runner.wire_defaults(262144u64,
+        std.http_origin.native_origin()), max_sessions: 4u64, proxies: list.new(),
+        publisher_bytes: Some(160u64 * MIB), listen: Tcp(listen), net: n, tasks, clock: c,
+        random: r, stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64), wire: Some(runner.wire(
+        code.describe(bind), 8192u64, runner.DEFAULT_STEPS)), grants: Some(runner.Grants(
+        attempt: None, call: None, claim: None, bind: Some(take minting))), triggers: None,
+        idle: None, http: Some(take app), members: None)
 }
 
 // ---------------------------------------------------------------- page shells (§6.1)

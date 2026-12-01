@@ -4,35 +4,16 @@ const PORT: u16 = 8788u16
 
 /// Serves the observatory until the process is stopped.
 pub fn main(n: Net, c: Clock, r: Random, tasks: Tasks, report: Stderr) -> Result[(), Exit] waits {
-    let (take listener, _) = host.listen(n, std.net.localhost(PORT), 64u16) ?=> |_| Exit(
-        status: 2u8)
-    let (take front, take owner) = runner.local_http_front(take listener, tasks, c, ui.http(),
-        ui.funding()) ?=> |_| Exit(status: 2u8)
     let (_stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let served = runner.operate_http(ui.config(c, r, tasks, take front, report, true),
-        take stopping)
-    let _ = take owner
-    let Error(take why) = served else {
+    let status = runner.status_root() ?=> |_| Exit(status: 2u8)
+    let config = ui.config(n, c, r, tasks, std.net.localhost(PORT), report, true)
+    let Error(take why) = runner.operate_report(take config, take stopping, status, None,
+        report) else {
         return Ok(())
     }
-    let _ = stderr.write(report, explain(take why))
-    Error(Exit(status: 1u8))
-}
-
-fn explain(take why: runner.HttpPlaceError) -> String {
     let mut text = string.from("fank observatory stopped: ")
-    match take why {
-        PlaceStart(take e) => string.push(mut text, runner.start_text(take e)),
-        Route(take e) => {
-            string.push(mut text, "route binding refused for ")
-            string.push(mut text, e.op)
-        },
-        RelayFailure(_) => string.push(mut text, "relay failure"),
-        Server(_) => string.push(mut text, "server"),
-        RelayBudget(_) => string.push(mut text, "relay budget"),
-        ServerTask => string.push(mut text, "server task"),
-        Forced => string.push(mut text, "forced"),
-    }
+    string.push(mut text, runner.start_text(take why))
     string.push(mut text, "\n")
-    text
+    let _ = stderr.write(report, take text)
+    Error(Exit(status: 1u8))
 }
