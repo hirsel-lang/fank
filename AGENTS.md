@@ -58,6 +58,8 @@ Lane 10000 proved the scaffold with the toolchain at `HIRSEL-PIN` built by Buck2
 | `plan/` | `hirsel.ai/fank_plan` (published) | 10004 | §2.3 |
 | `kernel/repo/` | `hirsel.ai/fank/repo_kernel` | 10001 | §3.1–3.6, §6.3 |
 | `kernel/directory/` | `hirsel.ai/fank/directory_kernel` | 10002 | §3.2, §3.6, §6.3 |
+| `token/` | `hirsel.ai/fank/token` | 10010 | §1.3, §4.1 |
+| `places/repo/` | `hirsel.ai/fank/repo` | 10010 | §1.3, §3.5, §4.2 |
 | `evaluator/` | `hirsel.ai/fank/evaluator` | 10004 | §2 |
 | `logs/` | `hirsel.ai/fank/logs` | 10003 | §5.1–5.2 |
 | `redact/` | `hirsel.ai/redact` (published) | 10003 | §5.4 |

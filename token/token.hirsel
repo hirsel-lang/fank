@@ -1,0 +1,49 @@
+// fank tokens (docs/SPEC.md §1.3, §4.1, §6.5): what `FleetDirectory` signs with its Ed25519 key
+// and every `Repo` Place and broker verifies with the public half.
+
+/// What a fank token lets its bearer do: `Directory` is `FleetDirectory` calling a `Repo` Place,
+/// `Pack` a guest agent, `User` a browser session and `Cli` the command line.
+pub type Action: codec + send = Directory | Pack | User | Cli
+
+/// The payload of a fank token, signed with `FleetDirectory`'s Ed25519 key. `audience` is the
+/// `Repo` Place the token is for (empty for a `User` or `Cli` token, which every Place takes),
+/// `subject` is `iface.pack_subject` for `Pack` and the `Subject` id otherwise, and `expires_ms` is
+/// exclusive.
+pub type Token: codec + send {
+    audience: String,
+    action: Action,
+    subject: Bytes,
+    expires_ms: u64
+}
+
+const TOKEN_HEADER: String = "{\"typ\":\"fank-v1\",\"alg\":\"EdDSA\"}"
+
+/// The compact token for `t`, or `None` when the signer is not an Ed25519 key.
+pub fn mint(signer: std.jwt.Signer, t: Token) -> Option[String] {
+    let mut payload: Bytes = list.new()
+    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[Token]), t, mut payload) {
+        return None
+    }
+    let mut out = string.new()
+    match std.jwt.sign_jws(signer, mut out, TOKEN_HEADER, payload) {
+        Ok(()) => Some(take out),
+        Error(_) => None,
+    }
+}
+
+/// The payload of a token that `key` signed and that has not ended at `now_ms`.
+pub fn verify(text: String, key: std.jwt.Key, now_ms: u64) -> Option[Token] {
+    let Ok(take signed) = std.jwt.verify_jws(text, std.jwt.allow(EdDsa), key) else {
+        return None
+    }
+    if signed.header.typ != Some("fank-v1") {
+        return None
+    }
+    let Ok(take t) = std.codec.decode((std.codec.of() : std.codec.Codec[Token]), signed.payload) else {
+        return None
+    }
+    if now_ms >= t.expires_ms {
+        return None
+    }
+    Some(take t)
+}

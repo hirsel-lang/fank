@@ -1,0 +1,1086 @@
+// The `Repo` Place (docs/SPEC.md §1, §3.1, §3.5): a thin shell over `repo_kernel`. Each wire entry
+// names its caller, runs one kernel transition, and in the same transaction writes what the
+// transition asked for: every effect as an item of the `directory` queue, every step on offer
+// as an item of its pack's queue, and the Place's one wake-up trigger.
+
+// ---- Callers (§1.3) ---------------------------------------------------------------------------
+
+/// The Place's own trigger runs.
+pub const SELF: u8 = 0u8
+
+/// `FleetDirectory`, bound by a `Directory` token. Not 1: Runner keeps issuer 1 for its own
+/// anonymous sessions and refuses a binding that returns it.
+pub const DIRECTORY: u8 = 4u8
+
+/// A guest agent, bound by a pack token (subject `iface.pack_subject`), or the anonymous reader.
+pub const GUEST: u8 = 2u8
+
+/// A person, bound by a `User` or `Cli` token (subject: the `Subject` id).
+pub const PERSON: u8 = 3u8
+
+const ANONYMOUS: String = "anonymous"
+
+/// Why an entry changed nothing. A refusal a guest must see with the transaction committed is in
+/// the reply instead (`iface.Refused`).
+pub type Fault: codec + send = Unknown(String) | Denied(String) | Invalid(String) | Stored | Queue
+
+fn fault(take why: repo_kernel.Refusal) -> Fault {
+    match why {
+        Unknown(what) => Unknown(string.from(what)),
+        Denied(what) => Denied(string.from(what)),
+        Invalid(what) => Invalid(string.from(what)),
+        Store(_) => Stored,
+    }
+}
+
+fn stored(take _why: store.Error) -> Fault {
+    Stored
+}
+
+fn queue(take _why: runner.triggers.Error) -> Fault {
+    Queue
+}
+
+fn guest(caller: runner.Caller) -> Result[iface.PackRef, Fault] {
+    if caller.issuer == GUEST {
+        if let Some(pack) = iface.subject_pack(caller.subject) {
+            return Ok(pack)
+        }
+    }
+    Error(Denied("a pack token is needed"))
+}
+
+fn person(caller: runner.Caller) -> Result[iface.Subject, Fault] {
+    if caller.issuer == PERSON {
+        if let Ok(take id) = string.from_utf8(clone(caller.subject)) {
+            return Ok(iface.Subject(id: take id))
+        }
+    }
+    Error(Denied("a session is needed"))
+}
+
+fn directory(caller: runner.Caller) -> Result[(), Fault] {
+    if caller.issuer == DIRECTORY {
+        return Ok(())
+    }
+    Error(Denied("only FleetDirectory calls this"))
+}
+
+// ---- Rows -------------------------------------------------------------------------------------
+
+/// The queue item of one step attempt (§3.5). `fence` is 0 until a guest has claimed it.
+pub type Item: codec + send {
+    id: runner.triggers.Id,
+    fence: u64
+}
+
+/// The armed wake-up: the `tick` trigger and the instant it runs at.
+pub type Wake: codec + send {
+    at_ms: u64,
+    id: runner.triggers.Id
+}
+
+/// What `FleetDirectory` sets at creation and on change. `public` admits readers who are not
+/// members (D10).
+pub type Setup: codec + send {
+    config: repo_kernel.Config,
+    public: bool
+}
+
+pub type Tables: shareable + send {
+    k: repo_kernel.Tables,
+    q: runner.triggers.Tables,
+    items: store.Table[(u64, u32, u32), Item],
+    wake: store.Cell[Wake],
+    public: store.Cell[bool]
+}
+
+pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let q = runner.triggers.declare_tables(mut d)?
+    let k = repo_kernel.declare_tables(mut d)?
+    let items_decl = store.declare_table(mut d, "queue_items", (std.codec.key_of() : std.codec.Key[(
+        u64, u32, u32)]), (std.codec.of() : std.codec.Codec[Item]))?
+    let items = store.finish(mut d, take items_decl)?
+    let wake = store.declare_cell(mut d, "wake", (std.codec.of() : std.codec.Codec[Wake]))?
+    let public = store.declare_cell(mut d, "public", (std.codec.of() : std.codec.Codec[bool]))?
+    Ok(Tables(k: take k, q: take q, items: take items, wake: take wake, public: take public))
+}
+
+// ---- Queues and triggers (§3.5) ---------------------------------------------------------------
+
+/// The queue `FleetDirectory` claims this Place's effects from.
+pub fn effects_queue() -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes("directory"))
+    take out
+}
+
+/// The queue of one pack: every generation of the pack claims from it, and `claim` hands an item
+/// only to the generation the step is on offer to.
+pub fn pack_queue(run: u64, pack: u32) -> Bytes {
+    let mut out: Bytes = list.with_capacity(16)
+    list.put_word_be(mut out, run)
+    let wide: u64 = int.widen(pack)
+    list.put_word_be(mut out, wide)
+    take out
+}
+
+fn step_release() -> runner.triggers.Entry[runner.triggers.Released[iface.StepRef]] {
+    result.unwrap(runner.triggers.transact(code.describe(step_released)))
+}
+
+fn effect_release() -> runner.triggers.Entry[runner.triggers.Released[iface.Effect]] {
+    result.unwrap(runner.triggers.transact(code.describe(effect_released)))
+}
+
+fn tick_entry() -> runner.triggers.Entry[u64] {
+    result.unwrap(runner.triggers.transact(code.describe(tick)))
+}
+
+fn evaluate_entry() -> runner.triggers.Entry[EvalJob] {
+    result.unwrap(runner.triggers.granted(code.describe(evaluate)))
+}
+
+/// Every trigger target of the Place.
+pub fn entries() -> runner.triggers.Entries {
+    let mut out = runner.triggers.empty_entries()
+    result.unwrap(runner.triggers.allow(mut out, step_release()))
+    result.unwrap(runner.triggers.allow(mut out, effect_release()))
+    result.unwrap(runner.triggers.allow(mut out, tick_entry()))
+    result.unwrap(runner.triggers.allow(mut out, evaluate_entry()))
+    take out
+}
+
+/// One hand-out per item: the kernel, not the queue, decides what a lost attempt becomes.
+fn steps() -> runner.triggers.Family[iface.StepRef] {
+    result.unwrap(runner.triggers.family(b"pack", repo_kernel.LEASE_MS, 1u64, step_release()))
+}
+
+/// `FleetDirectory` holds an effect for 30 s and is handed it again after that until it completes
+/// it.
+fn effects() -> runner.triggers.Family[iface.Effect] {
+    result.unwrap(runner.triggers.family(b"directory", 30000u64, 1000000000u64, effect_release()))
+}
+
+fn item_key(at: iface.StepRef) -> (u64, u32, u32) {
+    (at.run, at.step, at.attempt)
+}
+
+fn same_step(a: iface.StepRef, b: iface.StepRef) -> bool {
+    a.run == b.run && a.step == b.step && a.attempt == b.attempt
+}
+
+/// Whether an attempt can still be claimed or is held by a guest.
+fn attempt_live(tx: store.Tx, h: Tables, key: (u64, u32, u32)) -> Result[bool, Fault] {
+    let Some(a) = store.fetch(tx, h.k.attempts, key) ?=> stored else {
+        return Ok(false)
+    }
+    Ok(match a.state {
+        Offered => true,
+        Started => true,
+        Cancelling(_, _) => true,
+        _ => false,
+    })
+}
+
+/// Writes what a transition left to do. Effects go to the `directory` queue. Each step on offer
+/// gets one queue item, and the item of an attempt that ended is withdrawn. The wake-up trigger
+/// is moved when the kernel's next deadline is earlier than the armed one.
+fn settle(mut tx: store.Tx, h: Tables, take fx: List[iface.Effect]) -> Result[(), Fault] {
+    for e in fx {
+        let _ = runner.triggers.enqueue(mut tx, h.q, entries(), effects(), effects_queue(), clone(
+            e), AfterCommit) ?=> queue
+    }
+    let ended = ended_items(tx, h)?
+    for gone in ended {
+        // The item may already be consumed (its lease ran out); only the row is left then.
+        let _ = runner.triggers.request_cancel(mut tx, h.q, gone.1)
+        let _ = store.delete(mut tx, h.items, gone.0) ?=> stored
+    }
+    let offers = repo_kernel.offers(tx, h.k) ?=> fault
+    for o in offers {
+        let key = item_key(o.1)
+        if let Some(_) = store.fetch(tx, h.items, key) ?=> stored {
+            continue
+        }
+        let id = runner.triggers.enqueue(mut tx, h.q, entries(), steps(), pack_queue(o.0.run,
+            o.0.pack), clone(o.1), AfterCommit) ?=> queue
+        store.put(mut tx, h.items, key, Item(id: id, fence: 0u64)) ?=> stored
+    }
+    arm(mut tx, h)
+}
+
+/// The queue items of attempts that are no longer on offer or held.
+fn ended_items(tx: store.Tx, h: Tables) -> Result[List[((u64, u32, u32), runner.triggers.Id)],
+    Fault] {
+    let mut ended: List[((u64, u32, u32), runner.triggers.Id)] = list.new()
+    let mut rows = store.range(tx, h.items, Unbounded, Unbounded) ?=> stored
+    while let Some((key, item)) = store.next_in(tx, mut rows) ?=> stored {
+        if !attempt_live(tx, h, key)? {
+            list.push(mut ended, (key, item.id))
+        }
+    }
+    Ok(take ended)
+}
+
+fn arm(mut tx: store.Tx, h: Tables) -> Result[(), Fault] {
+    let want = repo_kernel.next_wake(tx, h.k) ?=> fault
+    let have = store.cell_fetch(tx, h.wake) ?=> stored
+    let Some(at_ms) = want else {
+        return Ok(())
+    }
+    if let Some(armed) = have {
+        if armed.at_ms <= at_ms {
+            // An early wake-up finds nothing due and arms the later one.
+            return Ok(())
+        }
+        let _ = runner.triggers.request_cancel(mut tx, h.q, armed.id)
+    }
+    let id = runner.triggers.write(mut tx, h.q, entries(), tick_entry(), at_ms, At(
+        at_ms)) ?=> queue
+    store.cell_set(mut tx, h.wake, Wake(at_ms: at_ms, id: id)) ?=> stored
+    Ok(())
+}
+
+/// The wake-up: applies every deadline that has passed (§3.1).
+fn tick(mut tx: store.Tx, h: Tables, _author: runner.Caller, take at_ms: u64) -> Result[(),
+    Fault] {
+    let now = store.info(mut tx).at
+    if let Some(armed) = store.cell_fetch(tx, h.wake) ?=> stored {
+        if armed.at_ms == at_ms {
+            store.cell_clear(mut tx, h.wake) ?=> stored
+        }
+    }
+    let fx = repo_kernel.tick(mut tx, h.k, now) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+/// A claimed step whose lease ran out. An attempt that never started goes back on offer; a
+/// started one is the kernel's to judge, by the same deadline (`Lost`, §3.5).
+fn step_released(mut tx: store.Tx, h: Tables, _author: runner.Caller,
+    take item: runner.triggers.Released[iface.StepRef]) -> Result[(), Fault] {
+    let now = store.info(mut tx).at
+    let key = item_key(item.arg)
+    if let Some(row) = store.fetch(tx, h.items, key) ?=> stored {
+        if row.id == item.id {
+            let _ = store.delete(mut tx, h.items, key) ?=> stored
+        }
+    }
+    let fx = repo_kernel.tick(mut tx, h.k, now) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+/// An effect `FleetDirectory` never completed is queued again: no effect is dropped.
+fn effect_released(mut tx: store.Tx, h: Tables, _author: runner.Caller,
+    take item: runner.triggers.Released[iface.Effect]) -> Result[(), Fault] {
+    let mut again: List[iface.Effect] = list.new()
+    list.push(mut again, clone(item.arg))
+    settle(mut tx, h, take again)
+}
+
+// ---- Guest entries (§4.2) ---------------------------------------------------------------------
+
+fn ready_table(h: Tables) -> store.Table[runner.triggers.Slot, ()] {
+    runner.triggers.ready_table(h.q)
+}
+
+fn ready_slots() -> Result[runner.Slots[Tables], runner.RegisterError] {
+    runner.table_slot(runner.triggers.ready_slot(), code.describe(ready_table))
+}
+
+/// The ready view of the caller's own pack queue.
+pub fn ready(tx: store.Tx, h: Tables, caller: runner.Caller, take _key: Bytes) -> Result[
+    runner.Answer[()], Capacity] {
+    let key = match guest(caller) {
+        Ok(pack) => pack_queue(pack.run, pack.pack),
+        Error(_) => list.new(),
+    }
+    runner.triggers.ready_answer(h.q, steps(), key)
+}
+
+/// Hands the caller's pack generation one step on offer to it, or `None`. An item whose attempt
+/// is no longer on offer to anyone is consumed on the way.
+pub fn claim(mut tx: store.Tx, h: Tables, caller: runner.Caller, take _key: Bytes) -> Result[
+    Option[iface.StepRef], Fault] {
+    let pack = guest(caller)?
+    let key = pack_queue(pack.run, pack.pack)
+    for _ in 0u64 .. 16u64 {
+        let due = repo_kernel.due(tx, h.k, pack) ?=> fault
+        if list.len(due) == 0 {
+            // Not the live generation, or nothing on offer: leave the queue as it is.
+            return Ok(None)
+        }
+        let Some(take handed) = runner.triggers.claim(mut tx, h.q, steps(), key,
+            caller) ?=> queue else {
+            return Ok(None)
+        }
+        let mut offered = false
+        for at in due {
+            offered = offered || same_step(at, handed.arg)
+        }
+        if offered {
+            store.put(mut tx, h.items, item_key(handed.arg), Item(id: handed.id,
+                fence: handed.fence)) ?=> stored
+            return Ok(Some(clone(handed.arg)))
+        }
+        runner.triggers.complete(mut tx, h.q, handed.id, handed.fence, caller) ?=> queue
+        let _ = store.delete(mut tx, h.items, item_key(handed.arg)) ?=> stored
+    }
+    Ok(None)
+}
+
+/// Extends the queue lease of the caller's claimed step by the same commit that renews the
+/// kernel's lease, so the two run out together.
+fn hold(mut tx: store.Tx, h: Tables, caller: runner.Caller, at: iface.StepRef) -> Result[(),
+    Fault] {
+    let Some(item) = store.fetch(tx, h.items, item_key(at)) ?=> stored else {
+        return Ok(())
+    }
+    if item.fence == 0u64 {
+        return Ok(())
+    }
+    match runner.triggers.renew(mut tx, h.q, item.id, item.fence, caller) {
+        Ok(_) => Ok(()),
+        // Another holder, a cancel or an expired lease: the kernel's reply says what the
+        // guest does next.
+        Error(StaleAttempt) => Ok(()),
+        Error(NotHeld) => Ok(()),
+        Error(_) => Error(Queue),
+    }
+}
+
+pub fn start(mut tx: store.Tx, h: Tables, caller: runner.Caller, take at: iface.StepRef) -> Result[
+    Result[iface.StepSpec, iface.Refused], Fault] {
+    let pack = guest(caller)?
+    let now = store.info(mut tx).at
+    let out = repo_kernel.start(mut tx, h.k, now, pack, at) ?=> fault
+    let repo_kernel.Out(reply: take reply, effects: take fx) = take out
+    hold(mut tx, h, caller, at)?
+    settle(mut tx, h, take fx)?
+    Ok(take reply)
+}
+
+pub type Renew: codec + send {
+    at: iface.StepRef,
+    fence: u32
+}
+
+pub fn renew(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Renew) -> Result[Result[
+    repo_kernel.RenewReply, iface.Refused], Fault] {
+    let pack = guest(caller)?
+    let now = store.info(mut tx).at
+    let out = repo_kernel.renew(mut tx, h.k, now, pack, a.at, a.fence) ?=> fault
+    let repo_kernel.Out(reply: take reply, effects: take fx) = take out
+    hold(mut tx, h, caller, a.at)?
+    if list.len(fx) != 0 {
+        settle(mut tx, h, take fx)?
+    }
+    Ok(take reply)
+}
+
+pub type Append: codec + send {
+    at: iface.StepRef,
+    fence: u32,
+    stream: u8,
+    offset: u64,
+    data: Bytes
+}
+
+pub fn append(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Append) -> Result[
+    Result[u64, iface.Refused], Fault] {
+    let pack = guest(caller)?
+    let now = store.info(mut tx).at
+    let out = repo_kernel.append(mut tx, h.k, now, pack, a.at, a.fence, a.stream, a.offset,
+        a.data) ?=> fault
+    let repo_kernel.Out(reply: take reply, effects: take fx) = take out
+    hold(mut tx, h, caller, a.at)?
+    if list.len(fx) != 0 {
+        settle(mut tx, h, take fx)?
+    }
+    Ok(take reply)
+}
+
+pub type Finish: codec + send {
+    at: iface.StepRef,
+    fence: u32,
+    exit: iface.Exit,
+    ends: List[u64],
+    artifacts: List[iface.Artifact]
+}
+
+/// The fenced completion (§3.5): the step's end and its queue item are consumed by one commit.
+pub fn finish(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Finish) -> Result[Result[
+    repo_kernel.Finish, iface.Refused], Fault] {
+    let pack = guest(caller)?
+    let now = store.info(mut tx).at
+    let out = repo_kernel.finish(mut tx, h.k, now, pack, a.at, a.fence, clone(a.exit), a.ends,
+        a.artifacts) ?=> fault
+    let repo_kernel.Out(reply: take reply, effects: take fx) = take out
+    let done = match reply {
+        Ok(Done) => true,
+        _ => false,
+    }
+    if done {
+        if let Some(item) = store.fetch(tx, h.items, item_key(a.at)) ?=> stored {
+            // A lease that ran out, or a cancel, already consumed the item.
+            let _ = runner.triggers.complete(mut tx, h.q, item.id, item.fence, caller)
+            let _ = store.delete(mut tx, h.items, item_key(a.at)) ?=> stored
+        }
+    }
+    settle(mut tx, h, take fx)?
+    Ok(take reply)
+}
+
+pub fn leave(mut tx: store.Tx, h: Tables, caller: runner.Caller, take _unit: ()) -> Result[(),
+    Fault] {
+    let pack = guest(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.leave(mut tx, h.k, now, pack) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+fn pack_rows(h: Tables) -> store.Table[(u64, u32), repo_kernel.PackRow] {
+    clone(h.k.packs)
+}
+
+fn step_rows(h: Tables) -> store.Table[(u64, u32), repo_kernel.StepRow] {
+    clone(h.k.steps)
+}
+
+fn attempt_rows(h: Tables) -> store.Table[(u64, u32, u32), repo_kernel.AttemptRow] {
+    clone(h.k.attempts)
+}
+
+fn shell_rows(h: Tables) -> store.Table[(u64, u32, u32), repo_kernel.ShellLease] {
+    clone(h.k.shell_leases)
+}
+
+fn control_slots() -> Result[runner.Slots[Tables], runner.RegisterError] {
+    let mut s: runner.Slots[Tables] = runner.slots()
+    runner.slot(mut s, "packs", code.describe(pack_rows))?
+    runner.slot(mut s, "steps", code.describe(step_rows))?
+    runner.slot(mut s, "attempts", code.describe(attempt_rows))?
+    runner.slot(mut s, "shells", code.describe(shell_rows))?
+    Ok(take s)
+}
+
+fn no_room(take _why: store.Error) -> Capacity {
+    Capacity(requested: 1u64, available: 0u64)
+}
+
+/// The caller's `control` row (§4.2), covering the rows of its run that the row is read from.
+/// The shell grant's own end is the kernel's `ShellEnd` deadline, not this read's clock.
+pub fn control(tx: store.Tx, h: Tables, caller: runner.Caller, take _unit: ()) -> Result[
+    runner.Answer[repo_kernel.Control], Capacity] {
+    let mut covers = runner.covers()
+    let Ok(pack) = guest(caller) else {
+        return Ok(runner.Answer(value: repo_kernel.Control(open: false, cancel: None, shell: None),
+            covers: take covers))
+    }
+    let row = match repo_kernel.control(tx, h.k, 0u64, pack) {
+        Ok(take row) => take row,
+        Error(_) => repo_kernel.Control(open: false, cancel: None, shell: None),
+    }
+    let next = pack.run + 1u64
+    runner.cover(mut covers, "packs", h.k.packs, Included((pack.run, pack.pack)), Included((
+        pack.run, pack.pack))) ?=> no_room
+    runner.cover(mut covers, "steps", h.k.steps, Included((pack.run, 0u32)), Excluded((next,
+        0u32))) ?=> no_room
+    runner.cover(mut covers, "attempts", h.k.attempts, Included((pack.run, 0u32, 0u32)), Excluded((
+        next, 0u32, 0u32))) ?=> no_room
+    runner.cover(mut covers, "shells", h.k.shell_leases, Included((pack.run, 0u32, 0u32)),
+        Excluded((next, 0u32, 0u32))) ?=> no_room
+    Ok(runner.Answer(value: take row, covers: take covers))
+}
+
+// ---- Directory entries (§1.3) -----------------------------------------------------------------
+
+/// The repository's settings, sent at creation (right after `places.ensure`) and on change.
+pub fn configure(mut tx: store.Tx, h: Tables, caller: runner.Caller, take s: Setup) -> Result[(),
+    Fault] {
+    directory(caller)?
+    repo_kernel.configure(mut tx, h.k, s.config) ?=> fault
+    store.cell_set(mut tx, h.public, s.public) ?=> stored
+    Ok(())
+}
+
+pub fn ingest(mut tx: store.Tx, h: Tables, caller: runner.Caller, take ev: iface.ForgeEvent) ->
+    Result[(), Fault] {
+    directory(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.ingest(mut tx, h.k, now, ev) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+pub type SlotNote: codec + send {
+    pack: iface.PackRef,
+    event: iface.SlotEvent
+}
+
+pub fn slot_event(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: SlotNote) -> Result[
+    (), Fault] {
+    directory(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.slot_event(mut tx, h.k, now, a.pack, clone(a.event)) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+pub type Member: codec + send {
+    who: iface.Subject,
+    email: String,
+    grant: Option[iface.Permission],
+    version: u64
+}
+
+pub fn member(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Member) -> Result[(),
+    Fault] {
+    directory(caller)?
+    repo_kernel.member(mut tx, h.k, clone(a.who), string.from(a.email), a.grant,
+        a.version) ?=> fault
+    Ok(())
+}
+
+/// The ready view of the `directory` queue.
+pub fn effects_ready(tx: store.Tx, h: Tables, _caller: runner.Caller, take _key: Bytes) -> Result[
+    runner.Answer[()], Capacity] {
+    runner.triggers.ready_answer(h.q, effects(), effects_queue())
+}
+
+pub fn effect_claim(mut tx: store.Tx, h: Tables, caller: runner.Caller, take _key: Bytes) ->
+    Result[Option[runner.triggers.Claimed[iface.Effect]], Fault] {
+    directory(caller)?
+    let handed = runner.triggers.claim(mut tx, h.q, effects(), effects_queue(), caller) ?=> queue
+    Ok(take handed)
+}
+
+/// The completion of a claimed effect. `run` names the run of a `Fetch`.
+pub type EffectDone: codec + send {
+    id: runner.triggers.Id,
+    fence: u64,
+    run: u64,
+    result: iface.EffectResult
+}
+
+/// Completes a claimed effect. A fetched pipeline is evaluated by a granted run, which commits
+/// the plan with `planned`; a missing one ends the run here.
+pub fn effect_done(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: EffectDone) ->
+    Result[(), Fault] {
+    directory(caller)?
+    let now = store.info(mut tx).at
+    runner.triggers.complete(mut tx, h.q, a.id, a.fence, caller) ?=> queue
+    let EffectDone(run: run, result: take result, ..) = take a
+    match take result {
+        FetchDone(take got) => {
+            if let Some(take job) = eval_job(tx, h, run, take got)? {
+                let _ = runner.triggers.write(mut tx, h.q, entries(), evaluate_entry(), take job,
+                    AfterCommit) ?=> queue
+            }
+            Ok(())
+        },
+        FetchMissing(why) => {
+            let fx = repo_kernel.fetched(mut tx, h.k, now, run, Missing(string.from(
+                why))) ?=> fault
+            settle(mut tx, h, take fx)
+        },
+        _ => Ok(()),
+    }
+}
+
+// ---- Evaluation (§2.2) ------------------------------------------------------------------------
+
+/// A fetched pipeline with the event facts it is evaluated against.
+pub type EvalJob: codec + send {
+    run: u64,
+    kind: repo_kernel.EventKind,
+    schedule: u32,
+    base: Option[plan.Sha],
+    ref_name: plan.Forge,
+    pr: Option[u32],
+    title: Option[plan.Forge],
+    author: plan.Forge,
+    fetched: iface.Fetched
+}
+
+fn eval_job(tx: store.Tx, h: Tables, run: u64, take got: iface.Fetched) -> Result[Option[EvalJob],
+    Fault] {
+    let Some(r) = store.fetch(tx, h.k.runs, run) ?=> stored else {
+        return Ok(None)
+    }
+    let key = repo_kernel.event_key(r.event) ?=> fault
+    let Some(e) = store.fetch(tx, h.k.events, key) ?=> stored else {
+        return Ok(None)
+    }
+    let schedule = match r.event {
+        Tick(n, _) => n,
+        _ => 0u32,
+    }
+    Ok(Some(EvalJob(run: run, kind: clone(e.kind), schedule: schedule, base: clone(r.base),
+        ref_name: clone(r.ref_name), pr: r.pr, title: clone(e.title), author: clone(e.author),
+        fetched: take got)))
+}
+
+/// Turns pipeline source into its plan for one event. The Place's designation supplies it:
+/// `compiler.evaluate` over the `fank_plan` closure (§2.2).
+pub type Evaluator = fn(Bytes, plan.Event) -> Result[plan.Plan, String]
+
+pub type PlanOut: codec + send = NoPipeline(String) | Plans(plan.Sha, String, List[iface.OidPath],
+    plan.Plan, Option[plan.Plan])
+
+pub type Planned: codec + send {
+    run: u64,
+    out: PlanOut
+}
+
+fn event_of(repo: u64, job: EvalJob) -> plan.Event {
+    let kind: plan.EventKind = match job.kind {
+        PushEvent => if plan.forge_starts_with(job.ref_name, "refs/tags/") {
+            Tag
+        } else {
+            Push
+        },
+        PullRequestEvent => PullRequest,
+        ManualEvent => Manual,
+        ScheduleEvent => Schedule(job.schedule),
+    }
+    let mut changed: List[plan.Tainted] = list.new()
+    for path in job.fetched.changed {
+        list.push(mut changed, plan.taint(path))
+    }
+    let title = match job.title {
+        Some(text) => Some(plan.taint(text)),
+        None => None,
+    }
+    plan.Event(kind: take kind, repo: repo, sha: clone(job.fetched.sha), base: clone(job.base),
+        ref_name: plan.taint(job.ref_name), pr: job.pr, title: take title, author: plan.taint(
+        job.author), changed: take changed)
+}
+
+fn plan_out(g: Grant, job: EvalJob) -> PlanOut {
+    let head_src: Bytes = match job.fetched.head_src {
+        Some(src) => clone(src),
+        None => return NoPipeline(".fank/pipeline.hirsel is absent"),
+    }
+    let run = g.evaluate
+    let head = match run(take head_src, event_of(g.repo, job)) {
+        Ok(take p) => take p,
+        Error(why) => return NoPipeline(string.from(why)),
+    }
+    // A base pipeline that does not evaluate is no base: everything the head asks for is new.
+    let base = match job.fetched.base_src {
+        Some(src) => match run(clone(src), event_of(g.repo, job)) {
+            Ok(take p) => Some(take p),
+            Error(_) => None,
+        },
+        None => None,
+    }
+    Plans(clone(job.fetched.sha), string.from(job.fetched.author_email), clone(job.fetched.oids),
+        take head, take base)
+}
+
+/// The granted run of one evaluation: evaluates outside any transaction, then commits the
+/// result through `planned`.
+fn evaluate(g: Grant, _caller: runner.Caller, take job: EvalJob) -> Result[(), Capacity] waits {
+    let ctx = match g.attempt {
+        Some(held) => runner.share_trigger_context(held),
+        None => return Ok(()),
+    }
+    let done = Planned(run: job.run, out: plan_out(g, job))
+    let mut arg: Bytes = list.new()
+    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[Planned]), done, mut arg) {
+        return Error(Capacity(requested: 1u64, available: 0u64))
+    }
+    let key = runner.client.entry_key(planned_entry())
+    let _ = runner.trigger_call(ctx, take key, take arg)
+    Ok(())
+}
+
+fn planned_entry() -> runner.client.Callee[Planned, Result[(), Fault]] {
+    runner.client.transact_entry(code.describe(planned))
+}
+
+/// Commits an evaluation. Only the Place's own granted run calls it.
+pub fn planned(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Planned) -> Result[(),
+    Fault] {
+    if caller.issuer != SELF {
+        return Error(Denied("only the Place's evaluation calls this"))
+    }
+    let now = store.info(mut tx).at
+    let Planned(run: run, out: take out) = take a
+    let outcome: repo_kernel.FetchOutcome = match take out {
+        NoPipeline(why) => Missing(string.from(why)),
+        Plans(take sha, take author_email, take oids, take head, take base) => Planned(
+            repo_kernel.Evaluated(sha: take sha, author_email: take author_email, oids: take oids,
+            head: take head, base: take base)),
+    }
+    let fx = repo_kernel.fetched(mut tx, h.k, now, run, take outcome) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+// ---- People (§3.3, §6.5) ----------------------------------------------------------------------
+
+pub type Submit: codec + send {
+    ref_name: String,
+    sha: Option[String],
+    nonce: Bytes
+}
+
+/// `fank run`: a manual event by the caller. The reply is the run it started, or `None` when the
+/// event started none (the kernel needs `Write`; a repeated nonce answers the first run).
+pub fn submit(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Submit) -> Result[
+    Option[u64], Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    let sha = match a.sha {
+        Some(text) => match plan.sha(string.from(text)) {
+            Some(take s) => Some(take s),
+            None => return Error(Invalid("sha")),
+        },
+        None => None,
+    }
+    let key: iface.EventKey = Manual(clone(a.nonce))
+    let ev = iface.ForgeEvent(key: clone(key), received_ms: now, body: Manual(iface.ManualBody(
+        by: take by, ref_name: plan.forge(string.from(a.ref_name)), sha: take sha)))
+    let fx = repo_kernel.ingest(mut tx, h.k, now, ev) ?=> fault
+    settle(mut tx, h, take fx)?
+    let ek = repo_kernel.event_key(key) ?=> fault
+    match store.fetch(tx, h.k.events, ek) ?=> stored {
+        Some(row) => Ok(row.run),
+        None => Ok(None),
+    }
+}
+
+pub fn cancel_run(mut tx: store.Tx, h: Tables, caller: runner.Caller, take run: u64) -> Result[(),
+    Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.cancel_run(mut tx, h.k, now, take by, run) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+pub type StepAsk: codec + send {
+    run: u64,
+    step: u32
+}
+
+pub fn cancel_step(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: StepAsk) -> Result[
+    (), Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.cancel_step(mut tx, h.k, now, take by, a.run, a.step) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+pub fn approve(mut tx: store.Tx, h: Tables, caller: runner.Caller, take run: u64) -> Result[(),
+    Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.approve(mut tx, h.k, now, take by, run) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+pub type Resolve: codec + send {
+    run: u64,
+    step: u32,
+    how: repo_kernel.Resolution
+}
+
+pub fn resolve(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Resolve) -> Result[(),
+    Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.resolve(mut tx, h.k, now, take by, a.run, a.step, clone(
+        a.how)) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+pub fn rerun_failed(mut tx: store.Tx, h: Tables, caller: runner.Caller, take run: u64) -> Result[
+    (), Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.rerun_failed(mut tx, h.k, now, take by, run) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+pub type Rerun: codec + send {
+    run: u64,
+    nonce: Bytes
+}
+
+pub fn rerun_all(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Rerun) -> Result[(),
+    Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.rerun_all(mut tx, h.k, now, take by, a.run, Manual(clone(
+        a.nonce))) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+pub type Attach: codec + send {
+    run: u64,
+    step: u32,
+    attempt: u32,
+    reason: String
+}
+
+pub fn attach(mut tx: store.Tx, h: Tables, caller: runner.Caller, take a: Attach) -> Result[(),
+    Fault] {
+    let by = person(caller)?
+    let now = store.info(mut tx).at
+    let fx = repo_kernel.attach(mut tx, h.k, now, take by, a.run, a.step, a.attempt, string.from(
+        a.reason)) ?=> fault
+    settle(mut tx, h, take fx)
+}
+
+pub fn revoke(mut tx: store.Tx, h: Tables, caller: runner.Caller, take at: iface.StepRef) ->
+    Result[(), Fault] {
+    let by = person(caller)?
+    repo_kernel.revoke(mut tx, h.k, take by, at.run, at.step, at.attempt) ?=> fault
+    settle(mut tx, h, list.new())
+}
+
+// ---- Logs (§5.1, `fank logs`) -----------------------------------------------------------------
+
+pub type LogAsk: codec + send {
+    at: iface.StepRef,
+    stream: u8,
+    from: u64
+}
+
+/// Rows of one stream from `from` on, and whether the attempt has ended (no more will come).
+pub type LogPage: codec + send {
+    rows: List[logs.Row],
+    ended: bool
+}
+
+const LOG_ROWS: u64 = 4u64
+
+fn chunk_rows(h: Tables) -> logs.Chunks {
+    clone(h.k.log_chunks)
+}
+
+fn log_slots() -> Result[runner.Slots[Tables], runner.RegisterError] {
+    let mut s: runner.Slots[Tables] = runner.slots()
+    runner.slot(mut s, "chunks", code.describe(chunk_rows))?
+    runner.slot(mut s, "attempts", code.describe(attempt_rows))?
+    Ok(take s)
+}
+
+/// Whether the caller may read runs and logs: a member, or anyone when the repository is public.
+fn reads(tx: store.Tx, h: Tables, caller: runner.Caller) -> Result[bool, store.Error] {
+    if let Some(true) = store.cell_fetch(tx, h.public)? {
+        return Ok(true)
+    }
+    let Ok(who) = person(caller) else {
+        return Ok(false)
+    }
+    match store.fetch(tx, h.k.members, who.id)? {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+pub fn log(tx: store.Tx, h: Tables, caller: runner.Caller, take ask: LogAsk) -> Result[
+    runner.Answer[LogPage], Capacity] {
+    let mut covers = runner.covers()
+    if !(reads(tx, h, caller) ?=> no_room) {
+        return Ok(runner.Answer(value: LogPage(rows: list.new(), ended: true), covers: take covers))
+    }
+    let rows = logs.read_from(tx, h.k.log_chunks, ask.at, ask.stream, ask.from,
+        LOG_ROWS) ?=> no_room
+    let key = item_key(ask.at)
+    let ended = match store.fetch(tx, h.k.attempts, key) ?=> no_room {
+        Some(a) => match a.state {
+            Finished(_) => true,
+            Lost(_) => true,
+            Cancelled => true,
+            Superseded => true,
+            _ => false,
+        },
+        None => true,
+    }
+    runner.cover(mut covers, "chunks", h.k.log_chunks, Included((ask.at.run, ask.at.step,
+        ask.at.attempt, ask.stream, ask.from)), Excluded((ask.at.run, ask.at.step, ask.at.attempt,
+        ask.stream + 1u8, 0u64))) ?=> no_room
+    runner.cover(mut covers, "attempts", h.k.attempts, Included(key), Included(key)) ?=> no_room
+    Ok(runner.Answer(value: LogPage(rows: take rows, ended: ended), covers: take covers))
+}
+
+// ---- What a client names (§4.2, §6.5) ---------------------------------------------------------
+
+pub fn ready_view() -> runner.client.ViewEntry[Bytes, ()] {
+    runner.client.query_as_entry(code.describe(ready), result.unwrap(ready_slots()))
+}
+
+pub fn effects_view() -> runner.client.ViewEntry[Bytes, ()] {
+    runner.client.query_as_entry(code.describe(effects_ready), result.unwrap(ready_slots()))
+}
+
+pub fn control_view() -> runner.client.ViewEntry[(), repo_kernel.Control] {
+    runner.client.query_as_entry(code.describe(control), result.unwrap(control_slots()))
+}
+
+pub fn log_view() -> runner.client.ViewEntry[LogAsk, LogPage] {
+    runner.client.query_as_entry(code.describe(log), result.unwrap(log_slots()))
+}
+
+/// The Place's entry keys, as a client's Hello lists them.
+pub fn entry_keys() -> List[Bytes] {
+    result.unwrap(runner.client.entry_keys(code.describe(place)))
+}
+
+// ---- Binding and registration -----------------------------------------------------------------
+
+/// What a binding and a granted run hold: `FleetDirectory`'s Ed25519 public key, this Place's own
+/// key (the audience of every `Directory` and `Pack` token for it), and the evaluator.
+pub type Grant: send {
+    directory_key: Bytes,
+    audience: String,
+    repo: u64,
+    clock: Clock,
+    evaluate: Evaluator,
+    attempt: Option[runner.TriggerContext]
+}
+
+fn grant_copy(g: Grant, take attempt: Option[runner.TriggerContext]) -> Grant {
+    Grant(directory_key: clone(g.directory_key), audience: string.from(g.audience), repo: g.repo,
+        clock: g.clock, evaluate: g.evaluate, attempt: take attempt)
+}
+
+fn on_bind(g: Grant, _h: Tables, _unit: ()) -> Result[Grant, Capacity] {
+    Ok(grant_copy(g, None))
+}
+
+fn on_attempt(g: Grant, _h: Tables, ctx: runner.TriggerContext) -> Result[Grant, Capacity] {
+    Ok(grant_copy(g, Some(runner.share_trigger_context(ctx))))
+}
+
+fn bytes_of(text: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(text))
+    take out
+}
+
+/// Admits a connection as its Caller (§1.3). No credential is the anonymous reader. A token must
+/// be signed by `FleetDirectory`, be unexpired, and, for `Directory` and `Pack`, name this Place.
+pub fn bind(g: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
+    if list.len(credential) == 0 {
+        return Ok(runner.BoundCaller(caller: store.Caller(issuer: GUEST, subject: bytes_of(
+            ANONYMOUS)), expires_at_ms: None))
+    }
+    let Ok(take text) = string.from_utf8(clone(credential)) else {
+        return Error(Rejected)
+    }
+    let Ok(take key) = std.jwt.ed25519_key(clone(g.directory_key)) else {
+        return Error(Unavailable)
+    }
+    let Some(take t) = token.verify(text, key, host.wall_ms(g.clock)) else {
+        return Error(Rejected)
+    }
+    let here = t.audience == g.audience
+    let issuer = match t.action {
+        Directory => if here {
+            DIRECTORY
+        } else {
+            return Error(Rejected)
+        },
+        Pack => if here && list.len(t.subject) == 16 {
+            GUEST
+        } else {
+            return Error(Rejected)
+        },
+        User => PERSON,
+        Cli => PERSON,
+    }
+    runner.check_subject_length(list.len(t.subject))?
+    Ok(runner.BoundCaller(caller: store.Caller(issuer: issuer, subject: clone(t.subject)),
+        expires_at_ms: Some(t.expires_ms)))
+}
+
+/// Room and steps for one Ed25519 token verification at bind, as `jwtbind` sizes its own.
+const BIND_BYTES: u64 = 262144u64
+
+const BIND_STEPS: u64 = 1048576u64
+
+const ENTRY_BYTES: u64 = 65536u64
+
+/// Room for one `CHUNK_MAX` append or one `LOG_ROWS` page, with its framing.
+const WIDE_BYTES: u64 = 1048576u64
+
+pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(mut r, fn(h: Tables) -> runner.triggers.Tables {
+        clone(h.q)
+    })
+    runner.transact_recovered(mut r, code.describe(step_released), ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(effect_released), ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(tick), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.granted(mut r, code.describe(evaluate), 8388608u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(planned), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(ready), ready_slots()?, ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(claim), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(start), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(renew), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(append), WIDE_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(finish), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(leave), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(control), control_slots()?, ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(configure), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(ingest), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(slot_event), ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(member), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(effects_ready), ready_slots()?, ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(effect_claim), ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(effect_done), WIDE_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(submit), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(cancel_run), ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(cancel_step), ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(approve), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(resolve), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(rerun_failed), ENTRY_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(rerun_all), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(attach), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(revoke), ENTRY_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(log), log_slots()?, WIDE_BYTES, runner.DEFAULT_STEPS)
+}
+
+/// What the Place is started with: who signs its tokens, its own key, and where it listens.
+pub type Start: send {
+    directory_key: Bytes,
+    audience: String,
+    repo: u64,
+    evaluate: Evaluator,
+    backing: runner.Backing,
+    listen: runner.Listen
+}
+
+pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: Net) ->
+    runner.PlaceConfig[Grant, Tables, Grant] {
+    let Start(directory_key: take directory_key, audience: take audience, repo: repo,
+        evaluate: evaluator, backing: take backing, listen: take listen) = take s
+    let seed = Grant(directory_key: take directory_key, audience: take audience, repo: repo,
+        clock: clock, evaluate: evaluator, attempt: None)
+    let grants = runner.Grants(attempt: Some(runner.Mint(seed: grant_copy(seed, None),
+        mint: on_attempt, mint_bytes: 65536u64, mint_steps: 200000u64)), call: None, claim: None,
+        bind: Some(runner.Mint(seed: take seed, mint: on_bind, mint_bytes: 65536u64,
+        mint_steps: 200000u64)))
+    let mut session = runner.wire_defaults(WIDE_BYTES, std.http_origin.native_origin())
+    session.n_pool = 4194304u64
+    runner.PlaceConfig(startup: None, backing: take backing, sizes: store.default_settings(),
+        selection: Current(0u64), place: code.describe(place), n_place: 16777216u64,
+        on_migrate: None, schema: code.describe(schema), session: session, max_sessions: 64u64,
+        proxies: list.new(), publisher_bytes: Some(1048576u64), listen: take listen, net: net,
+        tasks: tasks, clock: clock, random: random, stop: runner.Stop(lag_ms: 0u64,
+        grace_ms: 1000u64), wire: Some(runner.wire(code.describe(bind), BIND_BYTES, BIND_STEPS)),
+        grants: Some(take grants), triggers: Some(runner.TriggerConfig(entries: entries(),
+        author: store.Caller(issuer: SELF, subject: list.new()))), idle: None, http: None)
+}

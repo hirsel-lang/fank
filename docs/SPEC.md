@@ -126,7 +126,7 @@ Each names the `/wholehog` option. All are reversible until M1 ships unless mark
 
 ### 1.3 Cross-Place interface (the only one)
 
-Every call is made by `FleetDirectory` with an EdDSA scoped bearer (`auth.mint_scoped`, issuer `fank`, audience the Place key, action `directory`). The `Repo` Place verifies it in `bind_app` with the public key it received at creation (`auth.scoped_credential`, the pattern in `core/programs/auth/README.md`). Caller issuer `1`, empty subject.
+Every call is made by `FleetDirectory` with a **fank token** (package `token/`): a JWS with header `{"typ":"fank-v1","alg":"EdDSA"}` over the codec bytes of `Token{audience, action: Directory | Pack | User | Cli, subject, expires_ms}`, signed with `FleetDirectory`'s Ed25519 key. Here the audience is the Place key and the action `Directory`. The `Repo` Place verifies it in its wire bind with the public key it received at creation. Caller issuer `4`, empty subject. fank signs its own token because `auth.mint_scoped` refuses a lifetime over 300 s and a pack token outlives its steps (§4.1); the issuer is not `1` because Runner keeps issuer 1 for its anonymous sessions and refuses a binding that returns it. The Place's own trigger runs are Caller issuer `0`.
 
 **Directory → Repo entries** (each `transact_recovered`, keyed as shown):
 
@@ -135,6 +135,7 @@ Every call is made by `FleetDirectory` with an EdDSA scoped bearer (`auth.mint_s
 | `ingest(ev: ForgeEvent)` | `ev.key` | Insert `events` row; run §3.3 intake. Duplicate returns the committed reply. |
 | `slot_event(pack: PackRef, ev: SlotEvent)` | `(pack, ev seq)` | `SlotEvent = Waiting(reason) \| Up(vm) \| Destroyed \| Stuck(reason)`; mirrors the slot into `packs`. |
 | `member(subject: Subject, grant: Option[Permission], version: u64)` | `(subject, version)` | Upsert or delete the `members` mirror row (§6.5). An older `version` changes nothing. |
+| `configure(config: Config, public: bool)` | — | Set the trusted refs, default ref and plan closure digest, and whether anonymous callers may read (§6.5). Sent at creation and at every settings change. |
 
 `ForgeEvent` is the one trigger shape, whatever its source:
 
@@ -153,7 +154,7 @@ type ManualBody { by: Subject, ref: Forge, sha: Option[Sha] }
 
 Schedules are `ForgeEvent{key: Tick(..), body: Schedule(..)}` sent through `ingest` by the cron trigger in `FleetDirectory` (§3.3).
 
-**Repo → Directory effects.** A `Repo` transaction that needs outside work appends an item to its 3953 queue `directory`. `FleetDirectory` claims and completes each item; the completion is the fenced 3953 complete entry and carries the result.
+**Repo → Directory effects.** A `Repo` transaction that needs outside work appends an item to its 3953 queue `directory`. `FleetDirectory` claims and completes each item; the completion is the fenced 3953 complete entry and carries the result. In the Place the family is `directory` with the one key `directory`: `effects_ready` is its readiness view, `effect_claim` hands out an item with its id and fence, and `effect_done{id, fence, run, result}` completes it. A lease that lapses re-enqueues the effect.
 
 | Effect item | Directory does | Completion result |
 |---|---|---|
@@ -196,7 +197,7 @@ It imports only `hirsel.ai/fank_plan@1` and the pure std modules in that package
 
 ### 2.2 Evaluation
 
-In the `Repo` Place, with a `Compiler` grant. The plan is a value, so evaluation is one pure interpreted call (`compile-module-design/DESIGN.md`): no code generation, no stored module, no `admit_module`, no `code.load`, no `Loader` pool.
+In the `Repo` Place, with a `Compiler` grant. A completed `Fetch` writes a granted trigger (`evaluate`) that evaluates outside any transaction and commits the result through the Place's own `planned` entry, which only Caller issuer `0` may call. The Place takes its evaluator as a function `fn(source, Event) -> Result[Plan, String]` in its grant, because `compiler.evaluate` does not exist at the pinned toolchain (§7.2 `compile-evaluate`). The plan is a value, so evaluation is one pure interpreted call (`compile-module-design/DESIGN.md`): no code generation, no stored module, no `admit_module`, no `code.load`, no `Loader` pool.
 
 1. The closure archive for `fank_plan@1` is built at release time with `hirsel prepare-closure` and shipped as an asset of the `Repo` image, pinned by digest. `compiler.closure(c, archive)` holds it once per designation.
 2. `compiler.evaluate(k, Guest{sources: [Source{path: ".fank/pipeline.hirsel", text: source}], module: "pipeline", export: "plan", source_limit: 262144}, compiler.export_abi[fn(Event) -> Plan](), event, 50_000_000, 64 MiB)` checks the guest, applies the hook admission rule to `plan` (no wait, grant or host operation reachable), runs it on the flat executor and returns the `Plan` value **[compile-module slice 2]**. The two limits may not exceed the designation's `host.compiler.evaluate_steps` and `host.compiler.evaluate_bytes`; fank's `Repo` designation sets those to exactly these values, and a larger request is `Refused(Limit(Input))`.
@@ -451,6 +452,8 @@ Addenda, to be written into `m1b2/3953-client-claimed-work.md` before the lane l
 
 With (a) and (c), §3.4 rules 4–6 are 3953's lease with fank's release entry, and fank keeps no second lease table: `attempts.lease` is the fence 3953 hands out, and `renewed_ms` is its renewal time, stored on the attempt row so the observatory can show it.
 
+As built on 3953 (`runner.triggers` family, `runner.client` `serve`/`claim`): the family is `pack`, keyed by the two big-endian words `(run, pack)`, `max_attempts = 1`, lease `LEASE_MS`. The 3953 item id and its fence never leave the Place: `queue_items[(run, step, attempt)]` holds them, and `start`, `renew`, `append` and `finish` name the `StepRef` and the kernel's fence. Every transition that changes what is offered enqueues the new offers and cancels the items of ended attempts in its own transaction. A claim checks the claimant's `PackRef` against the kernel before it hands a step out, so a token of another generation is handed nothing. The family's release entry runs the kernel's `tick`, which is what decides `Lost`.
+
 ### 3.6 Scheduling
 
 **Groups** (`Repo` kernel). On admission of run `r` with group `(key, strategy)`:
@@ -516,7 +519,7 @@ Crash and restart is a turn in every schedule of the `Repo` harness, so each `Re
 
 ### 4.1 Offer, token and agent start
 
-At `Waiting → Creating`, `FleetDirectory` mints the **pack token**: an EdDSA scoped JWT (`auth.mint_scoped`), issuer `fank`, audience the `Repo` Place key, action `pack`, subject `PackRef{run, pack, gen}` (16 bytes), expiry `now + 600 s + Σ timeout_s + 300 s`. It names one generation of one pack. It is single-use in effect: each step can be started once (§3.4 rule 2), and it dies when the slot leaves `Up` (the `leases` row is deleted, and every `Repo` entry answers `Stale`).
+At `Waiting → Creating`, `FleetDirectory` mints the **pack token**: a fank token (§1.3), audience the `Repo` Place key, action `Pack`, subject `iface.pack_subject(PackRef{run, pack, gen})` (16 bytes: the run, then pack and generation, big-endian), expiry `now + 600 s + Σ timeout_s + 300 s`. It names one generation of one pack. It is single-use in effect: each step can be started once (§3.4 rule 2), and it dies when the slot leaves `Up` (the `leases` row is deleted, and every `Repo` entry answers `Stale`).
 
 The token is within reach of the step's processes (same OS user; an `Exec`-bearing entry must be unprivileged, EXEC-7). That is by design: **a pack token's authority equals the authority of the pack's steps**, which is why a pack never mixes policies (§3.6).
 
@@ -533,7 +536,7 @@ The offer is the file `/work/.fank/offer.json`; the agent's log spools are `/wor
 
 ### 4.2 Guest wire protocol
 
-Transport: one wire session (current subprotocol) to `<place>/hirsel` over TLS, opened by the agent, credential = the pack token in Hello. `bind_app` returns Caller issuer `2`, subject `PackRef`. No inbound port on the guest. Client: the generated Hirsel client.
+Transport: one wire session (current subprotocol) to `<place>/hirsel` over TLS, opened by the agent, credential = the pack token in Hello. The bind returns Caller issuer `2`, subject the token's 16 bytes. No inbound port on the guest. Client: the generated Hirsel client.
 
 ```
 type StepRef { run: u64, step: u32, attempt: u32 }
@@ -992,6 +995,8 @@ fank/
   plan/                hirsel.ai/fank_plan@1 (published): Event, Plan, Step, Tainted, Forge, builders (no grants)
   kernel/repo/         pure Repo kernel: tables, transitions, effects, packing, cache keys, timings and step_daily
   kernel/directory/    pure Directory kernel: slots, quota windows, host capacity, catalog, members, fleet rollups
+  token/               fank tokens: mint with FleetDirectory's Ed25519 key, verify with its public half (§1.3)
+  places/repo/         the Repo Place: wire bind, entries over the Repo kernel, 3953 queues, triggers (§1.3, §3.5, §4.2)
   evaluator/           compiler.evaluate, validate, authority, admit, diff
   logs/                offset-addressed log table: append, resume read, cap, retention (§5.1)
   redact/              hirsel.ai/redact@1 (published): format-pattern log scrubber

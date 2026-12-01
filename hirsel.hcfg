@@ -15,5 +15,7 @@ pkg_v1.Workspace(
         "ui",
         "agent",
         "laws",
+        "token",
+        "places/repo",
     ],
 )

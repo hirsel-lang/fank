@@ -488,6 +488,23 @@ fn open_run_ids(tx: store.Tx, t: Tables) -> Result[List[u64], Refusal] {
     Ok(take out)
 }
 
+/// Every step on offer in an open run, with the pack generation that may claim it: `due` over
+/// every pack. The Place shell keeps one queue item for each (§3.5).
+pub fn offers(tx: store.Tx, t: Tables) -> Result[List[(iface.PackRef, iface.StepRef)], Refusal] {
+    let mut out: List[(iface.PackRef, iface.StepRef)] = list.new()
+    let runs = open_run_ids(tx, t)?
+    for run in runs {
+        let packs = run_packs(tx, t, run)?
+        for p in packs {
+            let steps = due(tx, t, iface.PackRef(run: run, pack: p.0, gen: p.1.gen))?
+            for s in steps {
+                list.push(mut out, (iface.PackRef(run: run, pack: p.0, gen: p.1.gen), clone(s)))
+            }
+        }
+    }
+    Ok(take out)
+}
+
 /// The earliest pending deadline, for the shell's one `At` trigger: a deadline of an open run, or
 /// the UTC midnight that closes the earliest day with unrolled `timings`.
 pub fn next_wake(tx: store.Tx, t: Tables) -> Result[Option[u64], Refusal] {

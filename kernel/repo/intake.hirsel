@@ -6,7 +6,7 @@ pub fn configure(mut tx: store.Tx, t: Tables, cfg: Config) -> Result[(), Refusal
     st(store.cell_set(mut tx, t.config, take next))
 }
 
-pkg fn event_key(k: iface.EventKey) -> Result[Bytes, Refusal] {
+pub fn event_key(k: iface.EventKey) -> Result[Bytes, Refusal] {
     let mut out: Bytes = list.new()
     std.codec.encode((std.codec.of() : std.codec.Codec[iface.EventKey]), k, mut out) ?=> |_| Invalid(
         "event key")

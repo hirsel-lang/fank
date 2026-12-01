@@ -197,3 +197,28 @@ pub type Fetched: codec + send {
 
 pub type EffectResult: codec + send = FetchDone(Fetched) | FetchMissing(String) | Accepted |
     Releasing | Narrowed | Done
+
+// ---- Pack identity (§4.1) ---------------------------------------------------------------------
+
+/// A pack token's subject, and the Caller subject of the guest it binds.
+pub fn pack_subject(p: PackRef) -> Bytes {
+    let mut out: Bytes = list.with_capacity(16)
+    list.put_word_be(mut out, p.run)
+    let pack: u64 = int.widen(p.pack)
+    let gen: u64 = int.widen(p.gen)
+    list.put_word_be(mut out, pack << 32 | gen)
+    take out
+}
+
+pub fn subject_pack(b: Bytes) -> Option[PackRef] {
+    if list.len(b) != 16 {
+        return None
+    }
+    let mut run: u64 = 0
+    let mut rest: u64 = 0
+    for i in 0u64 .. 8u64 {
+        run = run << 8 | int.widen(b[i])
+        rest = rest << 8 | int.widen(b[i + 8])
+    }
+    Some(PackRef(run: run, pack: int.narrow(rest >> 32), gen: int.narrow(rest & 4294967295)))
+}
