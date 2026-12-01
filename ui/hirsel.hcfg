@@ -27,6 +27,10 @@ pkg_v1.Package(
         ("iface", Path(package: "hirsel.ai/fank/iface", major: 1, path: "../iface", authority: [])),
     ],
     build: Some(Build(root_limit: Some(1073741824))),
+    tests: Some(Tests(sources: [("laws.hirsel", "ui")], root_limit: Some(1073741824),
+        grants: [Clock, Random, Tasks, Stderr,
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535))], runs: [])),
     program: Some(Program(
         module: Some("dev"),
         grants: Some([

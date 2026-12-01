@@ -1,5 +1,5 @@
 // The local development serve: the observatory with the fixture generator, in memory, on
-// 127.0.0.1:8788. Seed it once with `POST /dev/seed` (Idempotency-Key `<32 hex>.0`).
+// 127.0.0.1:8788. Seed it once with `POST /dev/seed` (Idempotency-Key `"<32 hex>.0"`, quoted).
 const PORT: u16 = 8788u16
 
 /// Serves the observatory until the process is stopped.

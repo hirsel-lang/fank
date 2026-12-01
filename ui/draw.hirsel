@@ -1251,7 +1251,8 @@ pub fn draw_runs(part: datastar.Part, mut el: datastar.Element) {
             })
         },
         Row(key, value, ..) => {
-            let run = result.unwrap(std.codec.decode_key(std.codec.key_u64(), key))
+            // A Runner slot row carries its key in the value codec, not the ordered key form.
+            let run = result.unwrap(std.codec.decode(std.codec.of_u64(), key))
             let codec: std.codec.Codec[RunRow] = std.codec.of()
             let r = result.unwrap(std.codec.decode(codec, value))
             datastar.div(mut el, html.plain, scoped fn(mut h: html.Writer) {
