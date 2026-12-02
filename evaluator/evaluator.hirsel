@@ -33,8 +33,13 @@ pub type Diagnostic: codec + send {
 /// the compiler service.
 // Hirsel gap: `compiler.EvaluateError.Failed` names each cause's kind (`Fail`) and drops the
 // text given to `fail`, so a run cannot show why its pipeline failed.
-pub type Stop: codec + send = Checker(List[Diagnostic], u64) | OutOfSteps(u64) | OutOfBytes(u64)
-    | Failed(List[String]) | OverLimit | Host(String)
+pub type Stop: codec + send =
+    Checker(List[Diagnostic], u64)
+    | OutOfSteps(u64)
+    | OutOfBytes(u64)
+    | Failed(List[String])
+    | OverLimit
+    | Host(String)
 
 fn limit_name(r: compiler.ResourceLimit) -> String {
     match r {
@@ -75,9 +80,19 @@ pub fn stop_of(e: compiler.EvaluateError) -> Stop {
 
 // ---- Validation (§2.4) -----------------------------------------------------------------------
 /// Why a plan is refused. A `String` is the step's name, a `u64` its position.
-pub type Invalid: codec + send = TooManySteps | TooLarge | BadName(u64) | DuplicateName(String)
-    | UnknownStep(String, String) | Cycle(String) | BadTimeout(String) | RawOnBoat(String, String)
-    | HoldOnBoat(String) | HoldTooLong(String) | HostNotTrusted(String) | TooManyPatterns
+pub type Invalid: codec + send =
+    TooManySteps
+    | TooLarge
+    | BadName(u64)
+    | DuplicateName(String)
+    | UnknownStep(String, String)
+    | Cycle(String)
+    | BadTimeout(String)
+    | RawOnBoat(String, String)
+    | HoldOnBoat(String)
+    | HoldTooLong(String)
+    | HostNotTrusted(String)
+    | TooManyPatterns
     | PatternTooLong(u64)
 
 fn name_ok(name: String) -> bool {
@@ -252,9 +267,15 @@ pub type DriverKind: codec + send + key = OnBoat | OnFirecracker | OnHost(String
 
 /// One unit of authority a step declares. `Secret(slot, host, methods, paths)` has its methods
 /// and paths sorted and without repeats, so two routes that allow the same requests are equal.
-pub type AtomKind: codec + send + key = Secret(String, String, List[plan.Method], List[String])
-    | Raw(String) | Egress(String, u16) | Oidc(String) | Driver(DriverKind) | CacheWrite(
-    plan.CacheScope) | Hold | Image(plan.Digest)
+pub type AtomKind: codec + send + key =
+    Secret(String, String, List[plan.Method], List[String])
+    | Raw(String)
+    | Egress(String, u16)
+    | Oidc(String)
+    | Driver(DriverKind)
+    | CacheWrite(plan.CacheScope)
+    | Hold
+    | Image(plan.Digest)
 
 pub type Atom: codec + send + key {
     step: String,

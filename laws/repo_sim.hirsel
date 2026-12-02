@@ -36,13 +36,28 @@ pub fn schema(mut d: store.Declare) -> Result[SimTables, store.Error] {
 }
 
 /// One input to the Repo Place.
-pub type Call: send = Setup | Deliver(iface.ForgeEvent) | Answer(u64, repo_kernel.FetchOutcome)
-    | SlotSays(iface.PackRef, iface.SlotEvent) | Wake | Claim(iface.PackRef) | Begin(iface.PackRef,
-    iface.StepRef) | Renew(iface.PackRef, iface.StepRef, u32) | Log(iface.PackRef, iface.StepRef,
-    u32, u8, u64, Bytes) | End(iface.PackRef, iface.StepRef, u32, iface.Exit, List[u64], List[
-    iface.Artifact]) | Leave(iface.PackRef) | Ask(iface.PackRef) | CancelRun(u64) | Approve(u64)
-    | Attach(u64, u32, u32) | Resolve(u64, u32, bool) | RerunFailed(u64) | RerunAll(u64,
-    iface.EventKey) | Ack(u64) | Look | Join(iface.Subject, String, Option[iface.Permission], u64)
+pub type Call: send =
+    Setup
+    | Deliver(iface.ForgeEvent)
+    | Answer(u64, repo_kernel.FetchOutcome)
+    | SlotSays(iface.PackRef, iface.SlotEvent)
+    | Wake
+    | Claim(iface.PackRef)
+    | Begin(iface.PackRef, iface.StepRef)
+    | Renew(iface.PackRef, iface.StepRef, u32)
+    | Log(iface.PackRef, iface.StepRef, u32, u8, u64, Bytes)
+    | End(iface.PackRef, iface.StepRef, u32, iface.Exit, List[u64], List[iface.Artifact])
+    | Leave(iface.PackRef)
+    | Ask(iface.PackRef)
+    | CancelRun(u64)
+    | Approve(u64)
+    | Attach(u64, u32, u32)
+    | Resolve(u64, u32, bool)
+    | RerunFailed(u64)
+    | RerunAll(u64, iface.EventKey)
+    | Ack(u64)
+    | Look
+    | Join(iface.Subject, String, Option[iface.Permission], u64)
 
 /// One `timings` row with its key.
 pub type Timed: send {
@@ -347,8 +362,11 @@ pub type Began {
 /// Something in flight: the fetch of a commit on its way to the Repo Place, an order on its way
 /// to fank-fcd, an answer on its way to the Directory, or a Directory outbox message (with its
 /// id) on its way to the Repo Place.
-pub type Wire = FetchBack(u64, String, bool) | Order(directory_kernel.Act) | Heard(
-    directory_kernel.Outcome) | Told(u64, directory_kernel.OutItem)
+pub type Wire =
+    FetchBack(u64, String, bool)
+    | Order(directory_kernel.Act)
+    | Heard(directory_kernel.Outcome)
+    | Told(u64, directory_kernel.OutItem)
 
 /// A trigger the forge or a person sent: 0 push to main, 1 and 2 pull request update, 3 pull
 /// request closed, 4 `fank run`, 5 schedule tick, 6 rerun all of `run`. Kinds 0 to 3 are webhook
@@ -690,7 +708,11 @@ fn host_id() -> Bytes {
 
 /// One input to the Directory: its founding (an admin, a host, this repository), an effect
 /// claimed from the Repo Place's queue, an answer from outside, hostd reaching it, a webhook.
-type FleetCall: send = Found | Handle(iface.Effect) | Hear(directory_kernel.Outcome) | Beat
+type FleetCall: send =
+    Found
+    | Handle(iface.Effect)
+    | Hear(directory_kernel.Outcome)
+    | Beat
     | Hooked(directory_kernel.Hook)
 
 type FleetEnv: send {

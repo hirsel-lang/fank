@@ -55,9 +55,16 @@ fn root() -> iface.Subject {
     iface.Subject(id: "google:root")
 }
 
-type DirCall: send = DoEffect(directory_kernel.EffectItem) | DoOutcome(directory_kernel.Outcome)
-    | DoTick | DoHost(directory_kernel.HostEnrol) | DoAlive(Bytes) | DoConnect | DoMember(
-    directory_kernel.MemberSet) | DoSignIn(directory_kernel.SignIn) | DoHook(directory_kernel.Hook)
+type DirCall: send =
+    DoEffect(directory_kernel.EffectItem)
+    | DoOutcome(directory_kernel.Outcome)
+    | DoTick
+    | DoHost(directory_kernel.HostEnrol)
+    | DoAlive(Bytes)
+    | DoConnect
+    | DoMember(directory_kernel.MemberSet)
+    | DoSignIn(directory_kernel.SignIn)
+    | DoHook(directory_kernel.Hook)
 
 type DirEnv: send {
     t: directory_kernel.Tables,

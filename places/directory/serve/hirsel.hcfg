@@ -6,6 +6,8 @@ pkg_v1.Package(
     version: "1.0.0",
     min_hirsel: "0.4.4",
     charge: ChargeV1,
+    place: Some(Place(n_place: Some(16777216))),
+    program: Some(Program(module: Some("serve"))),
     sources: [("serve.hirsel", "serve")],
     guest_archives: Some([("closure", "pipeline")]),
     dependencies: [

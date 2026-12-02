@@ -390,7 +390,13 @@ pub fn revoke(mut tx: store.Tx, t: Tables, by: iface.Subject, run: u64, at: u32,
 }
 
 // ---- Deadlines ---------------------------------------------------------------------------------
-type Due = LeaseOut(u32) | TimeOut(u32) | Kill(u32) | QueueOut(u32) | Unclaimed(u32) | HoldEnd(u32)
+type Due =
+    LeaseOut(u32)
+    | TimeOut(u32)
+    | Kill(u32)
+    | QueueOut(u32)
+    | Unclaimed(u32)
+    | HoldEnd(u32)
     | ShellEnd(u32, u32)
 
 /// Every pending deadline of one run, each derived from rows.

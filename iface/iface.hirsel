@@ -104,7 +104,10 @@ pub type ManualBody: codec + send {
     sha: Option[plan.Sha]
 }
 
-pub type EventBody: codec + send = Push(PushBody) | PullRequest(PrBody) | Manual(ManualBody)
+pub type EventBody: codec + send =
+    Push(PushBody)
+    | PullRequest(PrBody)
+    | Manual(ManualBody)
     | Schedule(u32)
 
 /// The one trigger shape, whatever its source: signed webhook, `fank run` or schedule.
@@ -235,9 +238,13 @@ pub type RunSummary: codec + send {
     class: Class
 }
 
-pub type Effect: codec + send = Fetch(FetchReq) | Demand(DemandReq) | Release(PackRef,
-    ReleaseReason) | Narrow(PackRef, List[String]) | Head(u64, RunSummary) | Schedules(List[
-    plan.Cron])
+pub type Effect: codec + send =
+    Fetch(FetchReq)
+    | Demand(DemandReq)
+    | Release(PackRef, ReleaseReason)
+    | Narrow(PackRef, List[String])
+    | Head(u64, RunSummary)
+    | Schedules(List[plan.Cron])
 
 pub type OidPath: codec + send {
     path: String,
@@ -253,8 +260,13 @@ pub type Fetched: codec + send {
     author_email: String
 }
 
-pub type EffectResult: codec + send = FetchDone(Fetched) | FetchMissing(String) | Accepted
-    | Releasing | Narrowed | Done
+pub type EffectResult: codec + send =
+    FetchDone(Fetched)
+    | FetchMissing(String)
+    | Accepted
+    | Releasing
+    | Narrowed
+    | Done
 
 // ---- Pack identity (§4.1) ---------------------------------------------------------------------
 /// A pack token's subject, and the Caller subject of the guest it binds.

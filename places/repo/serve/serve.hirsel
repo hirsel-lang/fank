@@ -10,9 +10,23 @@ fn usage() -> runner.MainError {
 pub fn main(d: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, a: Args, process: Process,
     errors: Stderr, seed: places.Seed, pipelines: Compiler, telemetry: Telemetry) -> Result[(),
     Exit] waits {
-    runner.main(a, process, errors, tasks, c, code.describe(repo.place), code.describe(repo.schema),
-        scoped fn() -> Result[runner.PlaceConfig[repo.Grant, repo.Tables, repo.Grant],
-        runner.MainError] {
+    let Some(_) = runner.launch_factory(c, code.describe(repo.place), code.describe(repo.schema),
+        code.describe(serve))? else {
+        return Ok(())
+    }
+    runner.store_place(process, errors, tasks, scoped fn() -> Result[runner.PlaceSetup[repo.Grant,
+        repo.Tables], runner.MainError] {
+        let selection = runner.launch_selection(a) ?=> Usage
+        Ok(serving.setup(runner.disk_backing(d), take selection, Network(std.net.localhost(0u16)),
+            c, random, tasks, n, telemetry))
+    })
+}
+
+fn serve(d: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, a: Args, process: Process,
+    errors: Stderr, seed: places.Seed, pipelines: Compiler, telemetry: Telemetry) -> Result[(),
+    Exit] waits {
+    runner.serve_main(process, errors, tasks, scoped fn(take stop: Receiver[()]) -> Result[
+        runner.Ended, runner.MainError] waits {
         let Some(born) = tenants.child.open(places.seed_bytes(seed)) else {
             return Error(usage())
         }
@@ -21,11 +35,10 @@ pub fn main(d: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, a: Args, pro
         }
         let started = serving.Start(directory_key: clone(born.body), audience: iface.place_name(
             repo_id, epoch), repo: repo_id, compiler: pipelines, backing: runner.disk_backing(d),
-            selection: runner.launch_selection(a) ?=> Usage, listen: Tcp(std.net.localhost(0u16)))
-        Ok(serving.settings(take started, c, random, tasks, n, telemetry))
-    }, scoped fn(take configured: runner.PlaceConfig[repo.Grant, repo.Tables, repo.Grant],
-        take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
-        Ok(runner.operate_report(take configured, take stop, result.unwrap(runner.status_root()),
-            None, errors) ?=> Start)
+            selection: runner.launch_selection(a) ?=> Usage, listen: Network(std.net.localhost(
+            0u16)))
+        let configured = serving.settings(take started, c, random, tasks, n, telemetry)
+        let status = runner.status_root() ?=> |take cap| Start(runner.hosting_shortage(take cap))
+        Ok(runner.serve_installed(a, take configured, take stop, status, errors) ?=> Start)
     })
 }

@@ -7,8 +7,12 @@
 // a response, `unpack` resolves its objects, and `commit`, `changed` and `lookup` read them.
 // `read` is the whole of it over one `Remote`, the function that carries a request.
 /// `Unreached`: the remote did not answer the request; the same read may be made again.
-pub type GitError = Protocol(String) | Remote(String) | Pack(String) | Missing(String) | Unreached(
-    String)
+pub type GitError =
+    Protocol(String)
+    | Remote(String)
+    | Pack(String)
+    | Missing(String)
+    | Unreached(String)
 
 // ---- pkt-line ---------------------------------------------------------------------------------
 fn pkt(mut out: Bytes, line: String) {

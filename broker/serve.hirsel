@@ -39,8 +39,10 @@ pub type Held: send {
 
 /// What the registry is asked: a new `leases` answer, a lookup, or a CAS charge of `n` bytes
 /// (answered whether it fits the lease's quota, and charged when it does).
-pub type Ask: send = Leases(List[directory.LeaseAt]) | Find(directory_kernel.SlotKey, Sender[Option[
-    Held]]) | Charge(directory_kernel.SlotKey, u64, Sender[bool])
+pub type Ask: send =
+    Leases(List[directory.LeaseAt])
+    | Find(directory_kernel.SlotKey, Sender[Option[Held]])
+    | Charge(directory_kernel.SlotKey, u64, Sender[bool])
 
 type Row {
     key: directory_kernel.SlotKey,

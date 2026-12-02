@@ -25,7 +25,12 @@ pub const AUDIENCE: String = "fleet"
 const ANONYMOUS: String = "anonymous"
 
 // ---- Refusals ---------------------------------------------------------------------------------
-pub type Fault: codec + send = Unknown(String) | Denied(String) | Invalid(String) | Taken | Stored
+pub type Fault: codec + send =
+    Unknown(String)
+    | Denied(String)
+    | Invalid(String)
+    | Taken
+    | Stored
     | Queue
 
 fn fault(take why: directory_kernel.Refusal) -> Fault {
@@ -148,8 +153,9 @@ pub fn job_key(j: directory_kernel.Act) -> Option[Bytes] {
         Alert(k, _) => put_slot(mut out, 9u8, k),
         Child(job) => {
             list.push(mut out, match job.call {
-                Ensure(_) => 10u8,
+                Ensure(_, _) => 10u8,
                 Remove => 11u8,
+                Upgrade(_, _) => 12u8,
             })
             list.append(mut out, job.key)
         },
@@ -270,7 +276,8 @@ fn forget(mut tx: store.Tx, h: Tables, j: directory_kernel.Act, id: runner.trigg
 fn again(tx: store.Tx, h: Tables, j: directory_kernel.Act) -> Result[bool, Fault] {
     let key = match j {
         Child(job) => match job.call {
-            Ensure(_) => (clone(job.key) : Bytes),
+            Ensure(_, _) => (clone(job.key) : Bytes),
+            Upgrade(_, _) => return Ok(true),
             Remove => return Ok(true),
         },
         _ => return Ok(false),
@@ -1036,15 +1043,23 @@ pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: 
     let grants: runner.Grants[Grant, Tables, Grant] = runner.Grants(attempt: None, call: None,
         claim: None, bind: Some(runner.Mint(seed: take seed, mint: on_bind, mint_bytes: 65536u64,
         mint_steps: 200000u64)))
+    let configured = setup(take backing, take selection, take listen, clock, random, tasks, net,
+        telemetry)
+    runner.place_config(take configured, Some(runner.wire(code.describe(bind), BIND_BYTES,
+        BIND_STEPS)), Some(take grants))
+}
+
+pub fn setup(take backing: runner.Backing, take selection: runner.Selection,
+    take listen: runner.Listen, clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> runner.PlaceSetup[Grant, Tables] {
     let mut session = runner.wire_defaults(WIDE_BYTES, std.http_origin.native_origin())
     session.n_pool = 4194304u64
-    runner.PlaceConfig(startup: None, backing: take backing, sizes: store.default_settings(),
+    runner.PlaceSetup(startup: None, backing: take backing, sizes: store.default_settings(),
         selection: take selection, place: code.describe(place), n_place: 16777216u64,
         schema: code.describe(schema), session: session, max_sessions: 64u64, proxies: list.new(),
-        publisher_bytes: Some(1048576u64), listen: take listen, net: net, tasks: tasks,
+        publisher_bytes: Some(2u64 * VIEW_BYTES), listen: take listen, net: net, tasks: tasks,
         clock: clock, random: random, telemetry: telemetry, stop: runner.Stop(lag_ms: 0u64,
-        grace_ms: 1000u64), wire: Some(runner.wire(code.describe(bind), BIND_BYTES, BIND_STEPS)),
-        grants: Some(take grants), triggers: Some(runner.TriggerConfig(entries: entries(),
+        grace_ms: 1000u64), triggers: Some(runner.TriggerConfig(entries: entries(),
         author: store.Caller(issuer: SELF, subject: list.new()))), idle: None, http: None,
         members: None)
 }

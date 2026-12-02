@@ -12,11 +12,15 @@ pub fn child(grant: tenants.effects.Grant, job: tenants.effects.Job) ->
         return Refused(Denied)
     }
     match job.call {
-        Ensure(body) => {
+        Ensure(body, template) => {
             let Ok(seed) = tenants.child.seed(grant.hub, job.directory, job.key, body) else {
                 return Refused(Denied)
             }
-            match places.ensure(class, job.key, seed) {
+            let ensured = match template {
+                Some(t) => places.ensure(places.on(class, t), job.key, seed),
+                None => places.ensure(class, job.key, seed),
+            }
+            match ensured {
                 Ok(Created(reach)) => Reached(clone(reach)),
                 Ok(Exists(reach)) => Reached(clone(reach)),
                 Error(why) => Refused(clone(why)),
@@ -25,6 +29,11 @@ pub fn child(grant: tenants.effects.Grant, job: tenants.effects.Job) ->
         Remove => match places.remove(class, job.key) {
             Ok(()) => Removed,
             Error(why) => Refused(clone(why)),
+        },
+        Upgrade(template, fates) => match places.upgrade(places.on(class, template), job.key,
+            fates) {
+            Ok(how) => Moved(clone(how)),
+            Error(why) => Unmoved(clone(why)),
         },
     }
 }
@@ -39,8 +48,6 @@ pub fn census(grant: tenants.effects.Grant) -> directory_work.Told waits {
 
 /// The wire route to the class child whose `places.Reach` has `base`, the child's path on
 /// the Front at `front` (`wss://host[:port]`), verified under `trust`.
-// Hirsel gap: runner.wire_client.route admits only the path /hirsel, so the Front route of a
-// class child, /place/<PlaceKey>/hirsel, is InvalidUrl and the child has no route.
 pub fn way(net: Net, clock: Clock, front: String, base: String, trust: Trust, within_ms: u64) ->
     directory_work.Told waits {
     let until = At(clock, host.mono_ns(clock) + within_ms * 1_000_000)

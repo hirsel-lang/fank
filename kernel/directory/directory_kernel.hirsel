@@ -89,8 +89,14 @@ pub type SlotKey: codec + key + send {
 
 /// The VM's life (§3.4). `Creating(sent_ms)`; `Up(vm, up_ms)`; `Destroying(vm, op, up_ms)`
 /// with `op` the deletion operation once Boat named one; `Blocked(vm, up_ms)`.
-pub type SlotState: codec + send = Waiting(iface.WaitReason) | Creating(u64) | Up(String, u64)
-    | Destroying(String, Option[String], u64) | Destroyed(u64) | Stuck(String) | Ambiguous
+pub type SlotState: codec + send =
+    Waiting(iface.WaitReason)
+    | Creating(u64)
+    | Up(String, u64)
+    | Destroying(String, Option[String], u64)
+    | Destroyed(u64)
+    | Stuck(String)
+    | Ambiguous
     | Blocked(String, u64)
 
 pub type Slot: codec + send {
@@ -267,8 +273,11 @@ pub type Observed: codec + send {
     left: Limits
 }
 
-pub type OutItem: codec + send = SlotEvent(iface.PackRef, u32, iface.SlotEvent) | Tick(u32, u64)
-    | Member(iface.Subject, String, Option[iface.Permission], u64) | Ingest(iface.ForgeEvent)
+pub type OutItem: codec + send =
+    SlotEvent(iface.PackRef, u32, iface.SlotEvent)
+    | Tick(u32, u64)
+    | Member(iface.Subject, String, Option[iface.Permission], u64)
+    | Ingest(iface.ForgeEvent)
 
 /// A message for a `Repo` Place: a `slot_event`, the `ingest` of a schedule tick or of a
 /// webhook delivery, or a `member` row.
@@ -454,31 +463,43 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
 /// One piece of outside work for the Place shell. Each is idempotent under its own key.
 pub type Act: codec + send =
 /// The completion result of the effect item being handled.
-Reply(iface.EffectResult) |
-/// Read the repository over git (D13); the shell completes the item with the result.
-Fetch(u64, iface.FetchReq) |
-/// `POST /sandboxes` with this idempotency key and `ttlSeconds`; the flag is `failFast`
-/// (§4.3 Probe).
-BoatCreate(SlotKey, String, u64, bool) |
-/// `GET /sandboxes?limit=2&label=fank.slot=<key>`.
-BoatFind(SlotKey, String) |
-/// `DELETE /sandboxes/{vm}`.
-BoatDelete(SlotKey, String) |
-/// `GET /deletion-operations/{op}`.
-BoatPoll(SlotKey, String, String) |
-/// `GET /api/v1/limits`.
-BoatLimits |
-/// A provision order on queue `host/<host>` for the VM id given (§4.4).
-HostCreate(Bytes, SlotKey, String, HostVm) | HostDestroy(Bytes, SlotKey, String) |
-/// Call the `Repo` Place (`slot_event` or `ingest`), then report `Delivered(id)`.
-Send(u64, Out) |
-/// Operator alert.
-Alert(SlotKey, String) |
-/// Ensure or remove a `Repo` Place class child (`tenants@1` TEN-4); the shell reports the
-/// platform's answer as `Child`.
-Child(tenants.effects.Job) |
-/// Call `tick` no later than this time.
-Wake(u64)
+    Reply(iface.EffectResult)
+    |
+    /// Read the repository over git (D13); the shell completes the item with the result.
+    Fetch(u64, iface.FetchReq)
+    |
+    /// `POST /sandboxes` with this idempotency key and `ttlSeconds`; the flag is `failFast`
+    /// (§4.3 Probe).
+    BoatCreate(SlotKey, String, u64, bool)
+    |
+    /// `GET /sandboxes?limit=2&label=fank.slot=<key>`.
+    BoatFind(SlotKey, String)
+    |
+    /// `DELETE /sandboxes/{vm}`.
+    BoatDelete(SlotKey, String)
+    |
+    /// `GET /deletion-operations/{op}`.
+    BoatPoll(SlotKey, String, String)
+    |
+    /// `GET /api/v1/limits`.
+    BoatLimits
+    |
+    /// A provision order on queue `host/<host>` for the VM id given (§4.4).
+    HostCreate(Bytes, SlotKey, String, HostVm)
+    | HostDestroy(Bytes, SlotKey, String)
+    |
+    /// Call the `Repo` Place (`slot_event` or `ingest`), then report `Delivered(id)`.
+    Send(u64, Out)
+    |
+    /// Operator alert.
+    Alert(SlotKey, String)
+    |
+    /// Ensure or remove a `Repo` Place class child (`tenants@1` TEN-4); the shell reports the
+    /// platform's answer as `Child`.
+    Child(tenants.effects.Job)
+    |
+    /// Call `tick` no later than this time.
+    Wake(u64)
 
 /// The size and the kill deadline of a host VM: fcd's create request (§4.4).
 pub type HostVm: codec + send {
@@ -492,23 +513,40 @@ pub type Deletion: codec + send = Completed | Pending | Failed(String)
 /// What an outside call returned. A call that timed out reports nothing: the act repeats.
 pub type Outcome: codec + send =
 /// 202, or 200 for a replayed key: the sandbox id.
-BoatCreated(SlotKey, String) |
-/// A definite refusal (a 4xx other than 409 and 429): nothing was created.
-BoatRefused(SlotKey, String) |
-/// `no_ready_machine`, the answer to a fail-fast create: nothing was created or counted.
-BoatNoMachine(SlotKey) |
-/// The owned sandboxes carrying the slot's label.
-BoatFound(SlotKey, List[String]) |
-/// The deletion operation id.
-BoatDeleting(SlotKey, String) |
-/// The sandbox no longer exists (404 on delete: Boat's TTL reaped it).
-BoatGone(SlotKey) | BoatDeletion(SlotKey, Deletion) | BoatLimitsRead(Limits) | HostUp(SlotKey)
-    | HostRefused(SlotKey, String) | HostDestroyed(SlotKey) | Delivered(u64) |
-/// The platform's answer to a `Child` act.
-Child(tenants.effects.Ack)
+    BoatCreated(SlotKey, String)
+    |
+    /// A definite refusal (a 4xx other than 409 and 429): nothing was created.
+    BoatRefused(SlotKey, String)
+    |
+    /// `no_ready_machine`, the answer to a fail-fast create: nothing was created or counted.
+    BoatNoMachine(SlotKey)
+    |
+    /// The owned sandboxes carrying the slot's label.
+    BoatFound(SlotKey, List[String])
+    |
+    /// The deletion operation id.
+    BoatDeleting(SlotKey, String)
+    |
+    /// The sandbox no longer exists (404 on delete: Boat's TTL reaped it).
+    BoatGone(SlotKey)
+    | BoatDeletion(SlotKey, Deletion)
+    | BoatLimitsRead(Limits)
+    | HostUp(SlotKey)
+    | HostRefused(SlotKey, String)
+    | HostDestroyed(SlotKey)
+    | Delivered(u64)
+    |
+    /// The platform's answer to a `Child` act.
+    Child(tenants.effects.Ack)
 
-pub type Refusal = Store(store.Error) | UnknownRepo(u64) | UnknownHost | SlugTaken(u64) | BadCron(
-    u32) | Forbidden | LastAdmin
+pub type Refusal =
+    Store(store.Error)
+    | UnknownRepo(u64)
+    | UnknownHost
+    | SlugTaken(u64)
+    | BadCron(u32)
+    | Forbidden
+    | LastAdmin
 
 fn tenant(take why: tenants.directory.Error) -> Refusal {
     match take why {
@@ -2086,7 +2124,7 @@ pub fn repo_add(mut tx: store.Tx, t: Tables, now_ms: u64, input: RepoAdd) -> Res
     store.put(mut tx, t.repos, id, Repo(slug: clone(input.slug), git_url: clone(input.git_url),
         public: input.public, default_branch: clone(input.default_branch), trusted_refs: clone(
         input.trusted_refs), webhook_secret: clone(input.webhook_secret))) ?=> Store
-    let change = tenants.directory.add(mut tx, t.places, entry, list.new()) ?=> tenant
+    let change = tenants.directory.add(mut tx, t.places, entry, list.new(), None) ?=> tenant
     let mut acts: List[Act] = list.new()
     child(tx, t, id, change, mut acts)?
     write_member(mut tx, t, now_ms, id, input.by.id, admin.email, Some(Admin), input.by.id)?
@@ -2117,7 +2155,7 @@ fn child(tx: store.Tx, t: Tables, repo: u64, change: tenants.lifecycle.Effect, m
             let Some(saved) = tenants.directory.row(tx, t.places, entry) ?=> tenant else {
                 fail("an effect names an entry with no row")
             }
-            (e, (Ensure(clone(saved.seed)) : tenants.effects.Call))
+            (e, (Ensure(clone(saved.seed), clone(saved.template)) : tenants.effects.Call))
         },
         Remove(e) => (e, (Remove : tenants.effects.Call)),
     }
@@ -2141,7 +2179,10 @@ fn repo_row(tx: store.Tx, t: Tables, repo: u64) -> Result[Repo, Refusal] {
 /// listed key no entry wants. A listing older than the rows only repeats an act, which is safe.
 pub fn repo_census(tx: store.Tx, t: Tables, _now_ms: u64, children: List[Bytes]) -> Result[List[
     Act], Refusal] {
-    let rows = tenants.directory.entries(tx, t.places) ?=> tenant
+    let mut rows: List[(Bytes, tenants.lifecycle.Entry)] = list.new()
+    for (id, saved) in tenants.directory.entries(tx, t.places) ?=> tenant {
+        list.push(mut rows, (clone(id), clone(saved.entry)))
+    }
     let mut acts: List[Act] = list.new()
     for drift in tenants.reconcile.plan(rows, children) {
         match drift {
@@ -2151,7 +2192,7 @@ pub fn repo_census(tx: store.Tx, t: Tables, _now_ms: u64, children: List[Bytes])
                 }
                 list.push(mut acts, Child(tenants.effects.Job(directory: tenants.directory.name(
                     t.places), key: tenants.directory.key(id, epoch), call: Ensure(clone(
-                    saved.seed)))))
+                    saved.seed), clone(saved.template)))))
             },
             Unwanted(key) => list.push(mut acts, Child(tenants.effects.Job(
                 directory: tenants.directory.name(t.places), key: clone(key), call: Remove))),

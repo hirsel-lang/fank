@@ -18,7 +18,7 @@ edges = ["std@1"]
 id = "hirsel.ai/datastar@2"
 version = "2.0.0"
 root = "sha256:37321aa7093077e7ed4864dcf11805d1f909c988cd9f3438716bce2b7b736ecf"
-source = "git:https://github.com/hirsel-lang/datastar#97cbc5a17452fdb7a15944f22fa385afae807142"
+source = "git:https://github.com/hirsel-lang/datastar#ef801c5343cdee3ca7cef43c70119c0043004979"
 edges = ["hirsel.ai/html@1", "runner@1", "std@1"]
 
 [[package]]
@@ -166,10 +166,17 @@ source = "member:plan"
 edges = ["std@1"]
 
 [[package]]
+id = "hirsel.ai/h2@4"
+version = "4.1.0"
+root = "sha256:e5a7e611d61e1bffdf4625b72783d528be006aa7b6346a374fb9d2ed676ce389"
+source = "via:runner@1"
+edges = ["std@1"]
+
+[[package]]
 id = "hirsel.ai/html@1"
 version = "1.1.0"
 root = "sha256:cc338718281977001b78ba05d61cdeef342d13f2b67e986b22ccd23e2c963d43"
-source = "git:https://github.com/hirsel-lang/html#af2cb2568d6b70f4bbeb6c4f1029a3404b544201"
+source = "git:https://github.com/hirsel-lang/html#a73964d850d3f59ad4910961793e210139f54b1f"
 edges = ["std@1"]
 
 [[package]]
@@ -181,7 +188,7 @@ edges = ["std@1"]
 [[package]]
 id = "runner@1"
 source = "toolchain"
-edges = ["std@1", "store@1"]
+edges = ["hirsel.ai/h2@4", "std@1", "store@1"]
 
 [[package]]
 id = "std@1"

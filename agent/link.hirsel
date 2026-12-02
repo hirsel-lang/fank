@@ -50,18 +50,13 @@ const IDLE_NS: u64 = 1_000_000_000
 pub fn dial(o: Offer, net: Net, clock: Clock, random: Random, tasks: Tasks, take inbox: Sender[
     In]) -> Result[Link, String] {
     let site = broker_site(o.place) ?=> |_| NO_PLACE
-    // Hirsel gap: `runner.wire_client.route` admits only the path `/hirsel`, so a Place under a
-    // Front path prefix (`/place/<PlaceKey>`, SPEC §1.4) has no wire route yet.
-    if site.base != "" {
-        return Error(NO_PLACE)
-    }
     let scheme = if site.tls {
         "wss"
     } else {
         "ws"
     }
     let (orders, rx): (Sender[Order], Receiver[Order]) = channel.new(64)
-    let job = LinkJob(url: "\(scheme)://\(site.authority)/hirsel", pack: iface.PackRef(
+    let job = LinkJob(url: "\(scheme)://\(site.authority)\(site.base)/hirsel", pack: iface.PackRef(
         run: o.pack.run, pack: o.pack.pack, gen: o.pack.gen), token: string.from(o.token),
         keys: repo.entry_keys(), net: net, clock: clock, random: random, tasks: tasks,
         orders: take rx, inbox: take inbox)

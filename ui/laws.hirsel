@@ -7,8 +7,10 @@
 /// written here by hand.
 @test
 fn run_links_reach_their_runs(clock: Clock, random: Random, tasks: Tasks, net: Net, err: Stderr,
-    telemetry: Telemetry) -> Result[(), String] waits {
-    let served = match runner.fixture.start(config(net, clock, random, tasks, telemetry,
+    telemetry: Telemetry, web: Dir) -> Result[(), String] waits {
+    std.file.write(web, "observatory.css",
+        b"body { color: black }") ?=> |_| "the law could not write its stylesheet"
+    let served = match runner.fixture.start(config(web, net, clock, random, tasks, telemetry,
         std.net.localhost(0u16), err, true), 5000u64) {
         Ok(take served) => take served,
         Error(Start(why)) => return Error(runner.start_text(why)),
@@ -77,6 +79,12 @@ fn first_event(take answered: std.http_client.Connection) -> Result[Bytes, Strin
 }
 
 fn walk(n: Net, clock: Clock, addr: Addr) -> Result[(), String] waits {
+    let fleet_page = rest(dial(n, clock, addr, "GET", "/", list.new())?)?
+    let css = dial(n, clock, addr, "GET", "/ui.css", list.new())?
+    if !contains(fleet_page, b"href=\"/ui.css\"") || std.http_client.status(std.http_client.head(
+        css)) != 200u16 || rest(take css)? != b"body { color: black }" {
+        return Error("the observatory's stylesheet did not load from the page's asset route")
+    }
     // The Idempotency-Key a browser sends (`ui.js`): `"<wall ms, 16 hex><nonce, 16 hex>.0"`.
     let mut key = std.http.copy_bytes(b"\"")
     let wall = host.wall_ms(clock)

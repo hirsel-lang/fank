@@ -1,20 +1,48 @@
 // The observatory reads these rows (docs/SPEC.md §3.2, §3.4, §6.3). Their shapes are the
 // kernels' tables; until kernel/repo and kernel/directory land, the fixture generator in
 // fixture.hirsel writes them into a memory Store and the same views read them.
-pub type RunState: codec + send = Evaluating | NeedsApproval(u32) | Admitted | Running | Done(
-    iface.RunOutcome) | Superseded(u64) | CancelledBy(String) | RefusedFor(String)
+pub type RunState: codec + send =
+    Evaluating
+    | NeedsApproval(u32)
+    | Admitted
+    | Running
+    | Done(iface.RunOutcome)
+    | Superseded(u64)
+    | CancelledBy(String)
+    | RefusedFor(String)
 
-pub type StepState: codec + send = Blocked(u32) | Ready | Active(u32) | DoneExit(i32) | Cached(u64,
-    u32) | Skipped(u32) | Undecided(u32) | Held(u64)
+pub type StepState: codec + send =
+    Blocked(u32)
+    | Ready
+    | Active(u32)
+    | DoneExit(i32)
+    | Cached(u64, u32)
+    | Skipped(u32)
+    | Undecided(u32)
+    | Held(u64)
 
-pub type QueuedReason: codec + send = Dependency(u32) | Group(String, u64) | Approval | Slot(
-    iface.WaitReason)
+pub type QueuedReason: codec + send =
+    Dependency(u32)
+    | Group(String, u64)
+    | Approval
+    | Slot(iface.WaitReason)
 
-pub type AttemptState: codec + send = Queued(QueuedReason) | Offered | Started(u32) | Finished(
-    iface.Exit) | Lost | Cancelling | Superseded
+pub type AttemptState: codec + send =
+    Queued(QueuedReason)
+    | Offered
+    | Started(u32)
+    | Finished(iface.Exit)
+    | Lost
+    | Cancelling
+    | Superseded
 
-pub type PackState: codec + send = Requested | Waiting(iface.WaitReason) | Up(String) | Draining
-    | Destroyed | Lost
+pub type PackState: codec + send =
+    Requested
+    | Waiting(iface.WaitReason)
+    | Up(String)
+    | Draining
+    | Destroyed
+    | Lost
 
 /// `runs[run]`.
 pub type RunRow: codec + send {

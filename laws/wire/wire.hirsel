@@ -268,7 +268,7 @@ fn told(mut world: World, ask: work.Ask) -> work.Told waits {
         Census => work.outside.census(world.grant),
         Way(base) => {
             list.push(mut world.ways, string.from(base))
-            Routed(Tcp(world.net, world.child, b"127.0.0.1"))
+            Routed(Tcp(world.net, world.child, b"127.0.0.1", string.from("/hirsel")))
         },
         Read(remote, req) => {
             list.push(mut world.read, (string.from(remote), clone(req.ref_name)))

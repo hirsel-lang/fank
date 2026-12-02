@@ -16,8 +16,6 @@ pub fn open(tasks: Tasks, clock: Clock, random: Random, take way: runner.wire_cl
 
 /// The route to the Place at `path` of the Front whose wire URL is `front` (`ws://host:port`
 /// or `wss://host`), verified under WebPKI trust.
-// Hirsel gap: runner.wire_client.route admits only the path /hirsel, so a repository's Place at
-// its Front route /place/<PlaceKey>/hirsel has no route.
 pub fn front_route(net: Net, clock: Clock, front: String, path: String) -> Result[
     runner.wire_client.Route, String] waits {
     let until = At(clock, host.mono_ns(clock) + OPEN_MS * 1_000_000)

@@ -10,8 +10,12 @@ pub type Field {
 }
 
 /// What the keyed operation does with a delivery.
-pub type Intake = Unauthorized | NoDelivery | Malformed(Bytes) | Ignored(Bytes) | Event(
-    iface.ForgeEvent)
+pub type Intake =
+    Unauthorized
+    | NoDelivery
+    | Malformed(Bytes)
+    | Ignored(Bytes)
+    | Event(iface.ForgeEvent)
 
 /// The longest delivery id kept as a key (§3.3 step 1).
 pub const DELIVERY_MAX: u64 = 64

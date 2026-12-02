@@ -24,9 +24,13 @@ pub type FinishCall: codec + send {
     artifacts: List[iface.Artifact]
 }
 
-pub type Call: codec + send = Claim(within_ms: u64) | Start(step: iface.StepRef) | Renew(
-    step: iface.StepRef, fence: u32) | Append(AppendCall) | Finish(FinishCall) | Leave(
-    pack: iface.PackRef, reason: String)
+pub type Call: codec + send =
+    Claim(within_ms: u64)
+    | Start(step: iface.StepRef)
+    | Renew(step: iface.StepRef, fence: u32)
+    | Append(AppendCall)
+    | Finish(FinishCall)
+    | Leave(pack: iface.PackRef, reason: String)
 
 pub type ClaimReply: codec + send = Claimed(step: iface.StepRef) | Empty
 
@@ -37,11 +41,18 @@ pub type RenewReply: codec + send = Continue | Cancel(grace_ms: u64) | RenewRefu
 pub type AppendReply: codec + send = Ack(committed: u64) | AppendRefused(iface.Refused)
 
 /// `Behind` is `finish`'s `Gap(stream, committed)`: a stream was not fully committed.
-pub type FinishReply: codec + send = Done | Behind(stream: u8, committed: u64) | FinishRefused(
-    iface.Refused)
+pub type FinishReply: codec + send =
+    Done
+    | Behind(stream: u8, committed: u64)
+    | FinishRefused(iface.Refused)
 
-pub type Reply: codec + send = ClaimDone(ClaimReply) | StartDone(StartReply) | RenewDone(RenewReply)
-    | AppendDone(AppendReply) | FinishDone(FinishReply) | Left
+pub type Reply: codec + send =
+    ClaimDone(ClaimReply)
+    | StartDone(StartReply)
+    | RenewDone(RenewReply)
+    | AppendDone(AppendReply)
+    | FinishDone(FinishReply)
+    | Left
 
 pub type CancelOrder: codec + send {
     step: u32,
@@ -55,16 +66,30 @@ pub type Control: codec + send {
 }
 
 // ---- Machine interface ------------------------------------------------------------------------
-pub type Event: send = Reply(id: u64, reply: Reply) | Lost | ControlRow(Control) | Wrote(stream: u8,
-    len: u64) | Exited(Termination) | SpawnFailed(String) | Prepared(Result[(), String]) | Uploaded(
-    Result[List[iface.Artifact], String]) | Tick
+pub type Event: send =
+    Reply(id: u64, reply: Reply)
+    | Lost
+    | ControlRow(Control)
+    | Wrote(stream: u8, len: u64)
+    | Exited(Termination)
+    | SpawnFailed(String)
+    | Prepared(Result[(), String])
+    | Uploaded(Result[List[iface.Artifact], String])
+    | Tick
 
 /// `SendLog` asks the driver to read `len` spool bytes of `stream` from `offset` and send them
 /// as `append`. `Note` is agent diagnostics for stream 2. `Reconnect` drops the session: every
 /// call in flight is treated as lost.
-pub type Action = Send(id: u64, call: Call) | SendLog(id: u64, step: iface.StepRef, fence: u32,
-    stream: u8, offset: u64, len: u64) | Prepare(iface.StepRef) | Spawn(u32) | Signal(Signal)
-    | Upload | Note(String) | Reconnect | PowerOff
+pub type Action =
+    Send(id: u64, call: Call)
+    | SendLog(id: u64, step: iface.StepRef, fence: u32, stream: u8, offset: u64, len: u64)
+    | Prepare(iface.StepRef)
+    | Spawn(u32)
+    | Signal(Signal)
+    | Upload
+    | Note(String)
+    | Reconnect
+    | PowerOff
 
 pub const STREAMS: u64 = 3
 
@@ -107,8 +132,19 @@ type Stop: key {
 /// Work outside the machine that an abandoned attempt still waits for before claiming again.
 type Pending: key = Nothing | Process | Fetching | Storing
 
-type Phase: key = Idle | Claiming | Starting | Restart | Preparing | Running(u32) | Uploading
-    | Draining | Finishing | Abandoned(Pending) | Leaving | Off
+type Phase: key =
+    Idle
+    | Claiming
+    | Starting
+    | Restart
+    | Preparing
+    | Running(u32)
+    | Uploading
+    | Draining
+    | Finishing
+    | Abandoned(Pending)
+    | Leaving
+    | Off
 
 pub type Attempt {
     step: iface.StepRef,

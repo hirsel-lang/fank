@@ -607,8 +607,10 @@ fn eval_job(tx: store.Tx, h: Tables, run: u64, take got: iface.Fetched) -> Resul
         fetched: take got)))
 }
 
-pub type PlanOut: codec + send = NoPipeline(String) | Stopped(evaluator.Stop) | Plans(plan.Sha,
-    String, List[iface.OidPath], plan.Plan, Option[plan.Plan])
+pub type PlanOut: codec + send =
+    NoPipeline(String)
+    | Stopped(evaluator.Stop)
+    | Plans(plan.Sha, String, List[iface.OidPath], plan.Plan, Option[plan.Plan])
 
 pub type Planned: codec + send {
     run: u64,
@@ -936,6 +938,9 @@ pub const WIDE_BYTES: u64 = 1048576u64
 /// Room for one `LOG_ROWS` page or one step, with its framing. A session's subscriptions hold
 /// their room in one ledger of at most 1 MiB, so a subscribed view is bounded below that.
 const VIEW_BYTES: u64 = 786432u64
+
+/// Half the publisher's grant is the staging area for its largest query.
+pub const PUBLISHER_BYTES: u64 = 2u64 * VIEW_BYTES
 
 pub fn place(mut r: runner.Registry[Grant, Tables]) -> Result[(), runner.RegisterError] {
     runner.use_trigger_tables(mut r, fn(h: Tables) -> runner.triggers.Tables {

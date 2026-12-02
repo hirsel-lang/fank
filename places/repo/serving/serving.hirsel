@@ -212,15 +212,23 @@ pub fn settings(take s: Start, clock: Clock, random: Random, tasks: Tasks, net: 
         mint: on_attempt, mint_bytes: 65536u64, mint_steps: 200000u64)), call: None, claim: None,
         bind: Some(runner.Mint(seed: take seed, mint: on_bind, mint_bytes: 65536u64,
         mint_steps: 200000u64)))
+    let configured = setup(take backing, take selection, take listen, clock, random, tasks, net,
+        telemetry)
+    runner.place_config(take configured, Some(runner.wire(code.describe(bind), BIND_BYTES,
+        BIND_STEPS)), Some(take grants))
+}
+
+pub fn setup(take backing: runner.Backing, take selection: runner.Selection,
+    take listen: runner.Listen, clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> runner.PlaceSetup[repo.Grant, repo.Tables] {
     let mut session = runner.wire_defaults(repo.WIDE_BYTES, std.http_origin.native_origin())
     session.n_pool = 4194304u64
-    runner.PlaceConfig(startup: None, backing: take backing, sizes: store.default_settings(),
+    runner.PlaceSetup(startup: None, backing: take backing, sizes: store.default_settings(),
         selection: take selection, place: code.describe(repo.place), n_place: 16777216u64,
         schema: code.describe(repo.schema), session: session, max_sessions: 64u64,
-        proxies: list.new(), publisher_bytes: Some(1048576u64), listen: take listen, net: net,
-        tasks: tasks, clock: clock, random: random, telemetry: telemetry, stop: runner.Stop(
-        lag_ms: 0u64, grace_ms: 1000u64), wire: Some(runner.wire(code.describe(bind), BIND_BYTES,
-        BIND_STEPS)), grants: Some(take grants), triggers: Some(runner.TriggerConfig(
+        proxies: list.new(), publisher_bytes: Some(repo.PUBLISHER_BYTES), listen: take listen,
+        net: net, tasks: tasks, clock: clock, random: random, telemetry: telemetry,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), triggers: Some(runner.TriggerConfig(
         entries: repo.entries(), author: store.Caller(issuer: repo.SELF, subject: list.new()))),
         idle: None, http: None, members: None)
 }

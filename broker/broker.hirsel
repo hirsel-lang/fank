@@ -17,11 +17,29 @@ pub type Forward {
 }
 
 /// Why a request is refused, as the `refused` field of the JSON body.
-pub type Refusal = NoRoute | BadTarget | TooLarge | LengthRequired | Quota | Credential | Expired
-    | Unsigned | Token | LeaseUnknown | Unreachable | Upstream | NotBuilt
+pub type Refusal =
+    NoRoute
+    | BadTarget
+    | TooLarge
+    | LengthRequired
+    | Quota
+    | Credential
+    | Expired
+    | Unsigned
+    | Token
+    | LeaseUnknown
+    | Unreachable
+    | Upstream
+    | NotBuilt
 
-pub type Decision = Tunnel(String, u16) | Inject(Forward) | CasRead(String) | CasWrite(String, u64)
-    | Raw(String) | Oidc(String) | Refuse(Refusal)
+pub type Decision =
+    Tunnel(String, u16)
+    | Inject(Forward)
+    | CasRead(String)
+    | CasWrite(String, u64)
+    | Raw(String)
+    | Oidc(String)
+    | Refuse(Refusal)
 
 /// Body bound of an injected route (§4.5 row 2).
 pub const SLOT_BODY_MAX: u64 = 1073741824

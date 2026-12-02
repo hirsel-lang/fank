@@ -32,8 +32,12 @@ pub type Offer: send {
 }
 
 /// What reaches the loop.
-pub type In: send = Ev(Event) | Frame(u8, Bytes) | PipeEnd(u8) | Ended(Termination) | Fetched(
-    Result[List[String], String])
+pub type In: send =
+    Ev(Event)
+    | Frame(u8, Bytes)
+    | PipeEnd(u8)
+    | Ended(Termination)
+    | Fetched(Result[List[String], String])
 
 pub type Caps {
     work: Dir,

@@ -322,16 +322,6 @@ fn refusal(why: ActRefusal) -> String {
     }
 }
 
-// Where a stored action runs: the stream and position its request's Idempotency-Key names.
-// Hirsel gap: `runner.http_request_identity` is private, so this reads the header itself and
-// cannot refuse a repeated `Idempotency-Key` header the way the runner does.
-fn identity(req: std.http.Request) -> Option[(runner.StreamId, u64)] {
-    let Some(raw) = std.http.field(req, b"idempotency-key") else {
-        return None
-    }
-    runner.http_identity(raw)
-}
-
 // Runs one action at `at` and decodes its own result.
 fn run_action[A: codec, R: codec](context: runner.Ctx, take key: Bytes, at: (runner.StreamId, u64),
     want: A) -> Result[R, String] waits {
@@ -351,7 +341,7 @@ fn run_action[A: codec, R: codec](context: runner.Ctx, take key: Bytes, at: (run
 
 fn post_cancel(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let Some(at) = identity(req) else {
+    let Some(at) = runner.http_request_identity(req) else {
         return Ok(Reply(runner.http_identity_refusal()?))
     }
     let Some(run) = param(req, "run") else {
@@ -366,7 +356,7 @@ fn post_cancel(req: std.http.Request, _scratch: Region, mut _out: std.http.Respo
 
 fn post_rerun(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let Some(at) = identity(req) else {
+    let Some(at) = runner.http_request_identity(req) else {
         return Ok(Reply(runner.http_identity_refusal()?))
     }
     let Some(run) = param(req, "run") else {
@@ -385,7 +375,7 @@ fn post_rerun(req: std.http.Request, _scratch: Region, mut _out: std.http.Respon
 
 fn post_seed(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     context: runner.Ctx) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let Some((stream, p)) = identity(req) else {
+    let Some((stream, p)) = runner.http_request_identity(req) else {
         return Ok(Reply(runner.http_identity_refusal()?))
     }
     let outcome = runner.ctx.call(context, runner.CallWant(key: seed_key(), stream, p, arg: encoded(
@@ -508,8 +498,8 @@ const SUBSCRIPTION_READ_BYTES: u64 = 8u64 * MIB
 
 /// The observatory as one Runner Place serving its app HTTP on `listen`, kept in memory. `dev`
 /// registers the fixture generator and its route.
-pub fn config(n: Net, c: Clock, r: Random, tasks: Tasks, telemetry: Telemetry, listen: Addr,
-    err: Stderr, dev: bool) -> runner.PlaceConfig[(), Tables, ()] {
+pub fn config(web: Dir, n: Net, c: Clock, r: Random, tasks: Tasks, telemetry: Telemetry,
+    listen: Addr, err: Stderr, dev: bool) -> runner.PlaceConfig[(), Tables, ()] {
     let mut raw: std.router.Builder[runner.HttpConnection[(), Tables]] = std.router.builder()
     pages(mut raw)
     let registered = if dev {
@@ -524,11 +514,12 @@ pub fn config(n: Net, c: Clock, r: Random, tasks: Tasks, telemetry: Telemetry, l
         frame_bytes: Some(524288u64), stream_queue: Some(4u64))
     let minting = runner.Mint(seed: (), mint: mint, mint_bytes: 8192u64,
         mint_steps: runner.DEFAULT_STEPS)
+    let mut session = runner.wire_defaults(262144u64, std.http_origin.native_origin())
+    session.site = Some(std.wsock.Site(dir: web, find: static_asset, sdk: false))
     runner.PlaceConfig(startup: None, backing: runner.memory_backing(),
         sizes: store.default_settings(), selection: Reopen, place: registered, n_place: 4194304u64,
-        schema: code.describe(schema), session: runner.wire_defaults(262144u64,
-        std.http_origin.native_origin()), max_sessions: 4u64, proxies: list.new(),
-        publisher_bytes: Some(160u64 * MIB), listen: Tcp(listen), net: n, tasks, clock: c,
+        schema: code.describe(schema), session: session, max_sessions: 4u64, proxies: list.new(),
+        publisher_bytes: Some(160u64 * MIB), listen: Network(listen), net: n, tasks, clock: c,
         random: r, telemetry: telemetry, stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
         wire: Some(runner.wire(code.describe(bind), 8192u64, runner.DEFAULT_STEPS)), grants: Some(
         runner.Grants(attempt: None, call: None, claim: None, bind: Some(take minting))),
@@ -577,7 +568,7 @@ fn page(title: String, tab: Tab, target: String, init: scoped fn(mut html.Expr),
     let made = html.document(mut out, EN, title, scoped fn(mut h: html.Writer) {
         html.meta(mut h, VIEWPORT, "width=device-width, initial-scale=1")
         html.meta(mut h, THEME_COLOR, "#FBF6EC")
-        html.script(mut h, assets.BOOT)
+        html.script_src(mut h, option.unwrap(html.asset(b"/boot.js")), Blocking)
         html.link(mut h, Stylesheet, option.unwrap(html.asset(b"/ui.css")))
         html.script_src(mut h, option.unwrap(html.asset(b"/ui.js")), Defer)
         html.script_src(mut h, option.unwrap(html.asset(b"/datastar.js")), Module)
@@ -633,17 +624,13 @@ fn page(title: String, tab: Tab, target: String, init: scoped fn(mut html.Expr),
     if let Error(_) = made {
         return Ok(Reply(std.http.response(500u16, std.http.copy_bytes(b"page refused\n"), false)?))
     }
-    asset(out, b"text/html; charset=utf-8")
-}
-
-fn nothing(mut _h: html.Writer) {}
-
-fn asset(body: Bytes, media: Bytes) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let mut response = std.http.response(200u16, std.http.copy_bytes(body), false)?
-    std.http.header(mut response, b"Content-Type", std.http.copy_bytes(media))?
+    let mut response = std.http.response(200u16, take out, false)?
+    std.http.header(mut response, b"Content-Type", b"text/html; charset=utf-8")?
     std.http.header(mut response, b"Cache-Control", b"no-store")?
     Ok(Reply(take response))
 }
+
+fn nothing(mut _h: html.Writer) {}
 
 fn not_found() -> Result[std.http.Outcome, std.http.HandlerError] {
     Ok(Reply(std.http.response(404u16, std.http.copy_bytes(b"not found\n"), false)?))
@@ -745,29 +732,17 @@ fn get_stats(req: std.http.Request, _scratch: Region, mut _out: std.http.Respond
     }, nothing)
 }
 
-fn get_css(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, _state: Conn) ->
-    Result[std.http.Outcome, std.http.HandlerError] {
-    asset(string.as_bytes(assets.CSS), b"text/css; charset=utf-8")
-}
-
-fn get_js(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, _state: Conn) ->
-    Result[std.http.Outcome, std.http.HandlerError] {
-    asset(string.as_bytes(assets.SCRIPT), b"text/javascript; charset=utf-8")
-}
-
-fn get_datastar(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    _state: Conn) -> Result[std.http.Outcome, std.http.HandlerError] {
-    asset(string.as_bytes(assets.DATASTAR), b"text/javascript; charset=utf-8")
-}
-
-fn get_inter(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    _state: Conn) -> Result[std.http.Outcome, std.http.HandlerError] {
-    asset(bytebuf.as_bytes(assets.INTER), b"font/woff2")
-}
-
-fn get_archivo(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    _state: Conn) -> Result[std.http.Outcome, std.http.HandlerError] {
-    asset(bytebuf.as_bytes(assets.ARCHIVO), b"font/woff2")
+fn static_asset(path: Bytes) -> Option[std.wsock.Asset] {
+    let (name, content_type) = match path {
+        b"/ui.css" => ("observatory.css", "text/css; charset=utf-8"),
+        b"/boot.js" => ("boot.js", "text/javascript; charset=utf-8"),
+        b"/ui.js" => ("ui.js", "text/javascript; charset=utf-8"),
+        b"/datastar.js" => ("datastar.js", "text/javascript; charset=utf-8"),
+        b"/fonts/inter-latin.woff2" => ("fonts/inter-latin.woff2", "font/woff2"),
+        b"/fonts/archivo-black-latin.woff2" => ("fonts/archivo-black-latin.woff2", "font/woff2"),
+        _ => return None,
+    }
+    Some(std.wsock.Asset(name: string.from(name), content_type: string.from(content_type)))
 }
 
 fn pages(mut raw: std.router.Builder[Conn]) {
@@ -779,11 +754,4 @@ fn pages(mut raw: std.router.Builder[Conn]) {
     result.unwrap(std.router.add(mut raw, "GET", "/runs/{run}/steps/{step}/a/{attempt}/log",
         std.router.raw(get_attempt_log)))
     result.unwrap(std.router.add(mut raw, "GET", "/stats", std.router.raw(get_stats)))
-    result.unwrap(std.router.add(mut raw, "GET", "/ui.css", std.router.raw(get_css)))
-    result.unwrap(std.router.add(mut raw, "GET", "/ui.js", std.router.raw(get_js)))
-    result.unwrap(std.router.add(mut raw, "GET", "/datastar.js", std.router.raw(get_datastar)))
-    result.unwrap(std.router.add(mut raw, "GET", "/fonts/inter-latin.woff2", std.router.raw(
-        get_inter)))
-    result.unwrap(std.router.add(mut raw, "GET", "/fonts/archivo-black-latin.woff2", std.router.raw(
-        get_archivo)))
 }

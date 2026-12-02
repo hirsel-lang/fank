@@ -45,11 +45,20 @@ pub type RunEnd: codec + send = Success | Failure | Cancelled | TimedOut
 
 /// `NoPipeline`: the commit has no readable `.fank/pipeline.hirsel`. `Stopped`: its evaluation
 /// returned no plan. `BadPlan`: the plan it returned is not valid or not admissible.
-pub type RefusedWhy: codec + send = NoPipeline(String) | Stopped(evaluator.Stop) | BadPlan(
-    evaluator.Invalid)
+pub type RefusedWhy: codec + send =
+    NoPipeline(String)
+    | Stopped(evaluator.Stop)
+    | BadPlan(evaluator.Invalid)
 
-pub type RunState: codec + send = Evaluating | NeedsApproval(plan.Digest) | Admitted | Running
-    | Done(RunEnd) | Superseded(u64) | Cancelled(iface.Subject) | Refused(RefusedWhy)
+pub type RunState: codec + send =
+    Evaluating
+    | NeedsApproval(plan.Digest)
+    | Admitted
+    | Running
+    | Done(RunEnd)
+    | Superseded(u64)
+    | Cancelled(iface.Subject)
+    | Refused(RefusedWhy)
 
 pub type EventKind: codec + send = PushEvent | PullRequestEvent | ManualEvent | ScheduleEvent
 
@@ -107,8 +116,16 @@ pkg type Compiled {
 
 pub type SkipCause: codec + send = Dep(u32) | TaintedUpstream | RunEnded
 
-pub type StepState: codec + send = Blocked(u32) | Ready | Active(u32) | Done(iface.Exit) | Cached(
-    u64, u32) | Skipped(SkipCause) | Undecided(u32) | Held(u64) | Failed(String)
+pub type StepState: codec + send =
+    Blocked(u32)
+    | Ready
+    | Active(u32)
+    | Done(iface.Exit)
+    | Cached(u64, u32)
+    | Skipped(SkipCause)
+    | Undecided(u32)
+    | Held(u64)
+    | Failed(String)
 
 /// `first` is the attempt that admission or a person started; every attempt after it up to
 /// `attempt` is an automatic retry of a lost one (§3.4 rule 6).
@@ -121,14 +138,30 @@ pub type StepRow: codec + send {
 }
 
 /// The stored answer to "why is this waiting" (§3.4).
-pub type QueueReason: codec + send = Dependency(u32) | InGroup(String, u64) | Approval | Requested
-    | Slot(iface.WaitReason) | OldVm(u32)
+pub type QueueReason: codec + send =
+    Dependency(u32)
+    | InGroup(String, u64)
+    | Approval
+    | Requested
+    | Slot(iface.WaitReason)
+    | OldVm(u32)
 
-pub type LostCause: codec + send = NeverClaimed | LeaseExpired | VmLost | SlotStuck(String)
+pub type LostCause: codec + send =
+    NeverClaimed
+    | LeaseExpired
+    | VmLost
+    | SlotStuck(String)
     | AgentLeft
 
-pub type AttemptState: codec + send = Queued(QueueReason) | Offered | Started | Cancelling(
-    iface.Exit, u64) | Finished(iface.Exit) | Lost(LostCause) | Cancelled | Superseded
+pub type AttemptState: codec + send =
+    Queued(QueueReason)
+    | Offered
+    | Started
+    | Cancelling(iface.Exit, u64)
+    | Finished(iface.Exit)
+    | Lost(LostCause)
+    | Cancelled
+    | Superseded
 
 pub type Taint: codec + send = Shell(iface.Subject, u64)
 
@@ -146,8 +179,14 @@ pub type AttemptRow: codec + send {
     taint: Option[Taint]
 }
 
-pub type PackState: codec + send = Planned | Requested | Waiting(iface.WaitReason) | Up | Draining
-    | Destroyed | Lost
+pub type PackState: codec + send =
+    Planned
+    | Requested
+    | Waiting(iface.WaitReason)
+    | Up
+    | Draining
+    | Destroyed
+    | Lost
 
 pub type PackRow: codec + send {
     gen: u32,
