@@ -1,9 +1,11 @@
 # fank's bootstrap CI, until fank runs its own pipeline (docs/SPEC.md §8.5).
 name: laws
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+  schedule:
+    - cron: '25 1 * * *'
   workflow_dispatch:
 
 permissions:
@@ -14,26 +16,64 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  hirsel:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/hirsel
-          key: hirsel-${{ runner.os }}-${{ hashFiles('HIRSEL-PIN') }}
-      - name: Install the pinned Hirsel
-        run: |
-          if [[ -x "$RUNNER_TEMP/hirsel/hirsel" ]]; then
-            printf 'HIRSEL=%s\n' "$RUNNER_TEMP/hirsel/hirsel" >> "$GITHUB_ENV"
-          else
-            ci/install-hirsel.sh
-          fi
-      - name: Check and run laws
-        run: ci/laws.sh
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@c80739d56db14466115377517ea348059ed8fb93
+    with:
+      paths: |-
+        iface
+        plan
+        pipeline
+        kernel/repo
+        kernel/directory
+        evaluator
+        evaluator/corpus
+        logs
+        redact
+        boat
+        gitread
+        broker
+        webhook
+        cli
+        cli/main
+        ui
+        agent
+        laws
+        token
+        places/repo
+        places/repo/serving
+        places/repo/serve
+        places/directory
+        places/directory/work
+        places/directory/serve
+        laws/wire
+      tests: |-
+        iface
+        plan
+        evaluator
+        logs
+        boat
+        gitread
+        broker
+        webhook
+        ui
+        agent
+        laws
+        places/directory/serve
+        laws/wire
+      add-paths: ''
+      # Hirsel gap: compiling the `laws` member's tests peaks at 5.4G resident, past the
+      # compiler's default 4G limit. The key-encryption keys `places/directory/serve`'s signing
+      # law is granted are law constants, not secrets (TLS-5); a test's file Secret resolves
+      # against its fresh scratch directory, so they come from the environment.
+      setup: |
+        {
+          echo HIRSEL_MEMORY_LIMIT=8G
+          echo FANK_LAW_KEK=the-law-key-encryption-key-one..
+          echo FANK_LAW_OTHER_KEK=the-law-key-encryption-key-two..
+        } >> "$GITHUB_ENV"
+      checks: |
+        git ls-files -z '*.hcfg' | xargs -0 hirsel fmt --check --data
+        evaluator/refused.sh
 
   fcd:
     runs-on: ubuntu-24.04

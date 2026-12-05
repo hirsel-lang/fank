@@ -17,9 +17,9 @@ export HIRSEL=<dir>/hirsel
 
 The lane host keeps that bundle at `/workspace/code/fank-toolchain/<first 8 of HIRSEL-PIN>/`.
 
-Anywhere else, `ci/install-hirsel.sh` builds the pin with Hirsel's Cargo installer. That is what CI does.
+CI does not build the pin: it installs the newest qualified Hirsel release through the shared `package-laws.yml` workflow of `hirsel-lang/.github` and runs the laws on Cranelift and LLVM.
 
-Check and test the whole workspace (exactly what CI runs):
+Check and test the whole workspace (the checks and laws CI runs):
 
 ```sh
 TMPDIR=/dev/shm/fank-$USER HIRSEL=$HIRSEL ci/laws.sh   # from the repository root
